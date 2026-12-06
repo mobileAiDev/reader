@@ -82,15 +82,56 @@ class SourceSearchDispatchPolicyTest {
     }
 
     @Test
-    fun aLaneThatIsNotFullyDispatchedKeepsPriorityOverLaterLanes() {
-        val dispatch = state(sources(1, 20) + sources(2, 4, offset = 20), unlockWaitMs = 0L)
+    fun aLaneKeepsStrictPriorityBeforeItsUnlockWaitElapses() {
+        val dispatch = state(sources(1, 20) + sources(2, 4, offset = 20), unlockWaitMs = 4_000L)
         val first = dispatch.nextToDispatch(0L, inFlight = 0)
-        first.forEach { dispatch.onCompleted(it.key, 10L) }
+        assertEquals(16, first.size)
+        // Below unlockCompletionRatio (4/20 = 20% < 75%) and before unlockWaitMs (3_999 < 4_000).
+        first.take(4).forEach { dispatch.onCompleted(it.key, 10L) }
 
-        val second = dispatch.nextToDispatch(10_000L, inFlight = 0)
+        val second = dispatch.nextToDispatch(3_999L, inFlight = 12)
 
-        // Lane 1 still had 4 queued sources; they go first, then lane 2 (unlocked by ratio once drained).
-        assertEquals((16 until 20).map { "L1-$it" }, second.take(4).map { it.key })
+        assertFalse(dispatch.isUnlocked(2))
+        assertEquals(listOf("L1-16", "L1-17", "L1-18", "L1-19"), second.map { it.key })
+    }
+
+    @Test
+    fun stalledLargeLaneUnlocksAndInterleavesStartingWithNewLaneAfterWait() {
+        val dispatch = state(sources(1, 40) + sources(2, 10, offset = 40), maxConcurrency = 16, unlockWaitMs = 4_000L)
+        val first = dispatch.nextToDispatch(0L, inFlight = 0)
+        assertEquals((0 until 16).map { "L1-$it" }, first.map { it.key })
+        assertEquals(4_000L, dispatch.nextTimedUnlockAtMs())
+
+        val second = dispatch.nextToDispatch(4_000L, inFlight = 10)
+
+        assertTrue(dispatch.isUnlocked(2))
+        assertEquals(listOf(LaneUnlock(1, "initial", 40), LaneUnlock(2, "wait", 10)), dispatch.drainNewlyUnlocked())
+        assertEquals(listOf("L2-0", "L1-16", "L2-1", "L1-17", "L2-2", "L1-18"), second.map { it.key })
+    }
+
+    @Test
+    fun probationLaneWaitsUntilAllNonProbationLanesAreDrained() {
+        val dispatch = state(
+            sources(1, 20) + sources(2, 4, offset = 20) + sources(SourceSearchDispatchConfig.PROBATION_LANE, 5, offset = 24),
+            maxConcurrency = 16,
+            unlockWaitMs = 4_000L
+        )
+        dispatch.nextToDispatch(0L, inFlight = 0)
+        val atWait = dispatch.nextToDispatch(60_000L, inFlight = 10)
+        assertTrue(atWait.none { it.lane == SourceSearchDispatchConfig.PROBATION_LANE })
+        assertFalse(dispatch.isUnlocked(SourceSearchDispatchConfig.PROBATION_LANE))
+
+        // Drain the rest of non-probation queues; probation still unlocks only after unlockWaitMs past drain.
+        val drainTail = dispatch.nextToDispatch(60_001L, inFlight = 0)
+        assertTrue(drainTail.none { it.lane == SourceSearchDispatchConfig.PROBATION_LANE })
+        assertFalse(dispatch.isUnlocked(SourceSearchDispatchConfig.PROBATION_LANE))
+
+        assertTrue(dispatch.nextToDispatch(64_000L, inFlight = 0).isEmpty())
+        assertFalse(dispatch.isUnlocked(SourceSearchDispatchConfig.PROBATION_LANE))
+
+        val probation = dispatch.nextToDispatch(64_001L, inFlight = 0)
+        assertEquals(5, probation.size)
+        assertTrue(probation.all { it.lane == SourceSearchDispatchConfig.PROBATION_LANE })
     }
 
     @Test

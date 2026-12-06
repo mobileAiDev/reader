@@ -471,6 +471,8 @@ class SourceEngineReaderContentProvider internal constructor(
         var lastReadinessPromotionExactSourceCount = 0
         val progressRankGate = SearchProgressRankGate()
         val hasPublishedReadingReadyOutput = AtomicBoolean(false)
+        val readyStageSequence = AtomicInteger(0)
+        var lastReadyRankedCandidateCount = -1
 
         suspend fun publishSearchOutput(output: List<BookSearchResult>) {
             val readableCount = output.count { book -> book.readingReady }
@@ -674,6 +676,7 @@ class SourceEngineReaderContentProvider internal constructor(
             if (!progressive) return
             val snapshot = synchronized(candidates) { candidates.toList() }
             if (snapshot.isEmpty()) return
+            if (snapshot.size == lastReadyRankedCandidateCount && lastOutput.isNotEmpty()) return
             val readyOutput = searchOutputForCandidates(
                 keyword = keyword,
                 candidateSnapshot = snapshot,
@@ -686,6 +689,9 @@ class SourceEngineReaderContentProvider internal constructor(
                     SearchRankMode.PROGRESS
                 }
             )
+            if (readyOutput.isNotEmpty()) {
+                lastReadyRankedCandidateCount = snapshot.size
+            }
             val visibleReadyOutput = mergeProgressiveSearchOutput(lastOutput, readyOutput)
             val readyKey = searchOutputStateKey(visibleReadyOutput)
             if (visibleReadyOutput.isNotEmpty() && readyKey != lastEmittedKey) {
@@ -701,10 +707,15 @@ class SourceEngineReaderContentProvider internal constructor(
                 publishSearchOutput(visibleReadyOutput)
             }
         }
-        suspend fun emitReadyOutputForCurrentCandidates(stage: String, rankTimeoutMs: Long) {
+        suspend fun emitReadyOutputForCurrentCandidates(stage: String, rankTimeoutMs: Long, sequence: Int) {
             if (!progressive) return
             progressRankGate.runExclusive {
-                if (progressOutputReadyToStop(keyword, lastOutput)) return@runExclusive
+                if (readyStageSequence.get() != sequence ||
+                    synchronized(dispatchState) { dispatchState.isAllCompleted() } ||
+                    progressOutputReadyToStop(keyword, lastOutput)
+                ) {
+                    return@runExclusive
+                }
                 emitReadyOutputForCurrentCandidatesLocked(stage, rankTimeoutMs)
             }
         }
@@ -970,25 +981,31 @@ class SourceEngineReaderContentProvider internal constructor(
                             "elapsedMs" to (System.currentTimeMillis() - startedAt)
                         )
                     )
-                    if (progressive) {
-                        readyStageScope.launch {
-                            if (!progressOutputReadyToStop(keyword, lastOutput)) {
-                                emitReadyOutputForCurrentCandidates(
-                                    stage = "tier${lane}_ready",
-                                    rankTimeoutMs = searchTierReadyRankTimeoutMs(lane)
-                                )
-                            }
-                            completionSignals.trySend(Unit)
+                }
+                val allCompletedNow = synchronized(dispatchState) { dispatchState.isAllCompleted() }
+                if (progressive && step.third.isNotEmpty() && !allCompletedNow) {
+                    val latestLane = step.third.last()
+                    val sequence = readyStageSequence.incrementAndGet()
+                    readyStageScope.launch {
+                        if (readyStageSequence.get() != sequence ||
+                            synchronized(dispatchState) { dispatchState.isAllCompleted() }
+                        ) {
+                            return@launch
                         }
+                        if (!progressOutputReadyToStop(keyword, lastOutput)) {
+                            emitReadyOutputForCurrentCandidates(
+                                stage = "tier${latestLane}_ready",
+                                rankTimeoutMs = searchTierReadyRankTimeoutMs(latestLane),
+                                sequence = sequence
+                            )
+                        }
+                        completionSignals.trySend(Unit)
                     }
                 }
-                if (synchronized(dispatchState) { dispatchState.isAllCompleted() }) {
+                if (allCompletedNow) {
                     metrics.markReason("completed")
-                    // Every source answered: let queued lane-ready ranks finish (they are bounded by their
-                    // own rank timeouts) so their publications keep the same order as before.
-                    if (progressive) {
-                        readyStageSupervisor.children.toList().forEach { job -> job.join() }
-                    }
+                    // Every source answered: skip superseded lane-ready ranks and proceed directly to
+                    // completed_ready / completed (readyStageSupervisor is cancelled in finally).
                     break
                 }
                 val nextUnlockAt = synchronized(dispatchState) { dispatchState.nextTimedUnlockAtMs() }
@@ -1353,8 +1370,8 @@ class SourceEngineReaderContentProvider internal constructor(
         rankMode: SearchRankMode = SearchRankMode.COMPLETED,
         skipInlineTailProbe: Boolean = false
     ): List<BookSearchResult> {
-        searchRankStageLifecycle(stage, true)
         return try {
+            searchRankStageLifecycle(stage, true)
             searchOutputForCandidatesTracked(
                 keyword = keyword,
                 candidateSnapshot = candidateSnapshot,
@@ -1365,7 +1382,9 @@ class SourceEngineReaderContentProvider internal constructor(
                 skipInlineTailProbe = skipInlineTailProbe
             )
         } finally {
-            searchRankStageLifecycle(stage, false)
+            withContext(NonCancellable) {
+                searchRankStageLifecycle(stage, false)
+            }
         }
     }
 
@@ -1825,24 +1844,54 @@ class SourceEngineReaderContentProvider internal constructor(
         queryKey: String,
         scored: List<RankedSearchBook>
     ): List<SearchTitleGroup> {
-        val groups = ArrayList<MutableList<RankedSearchBook>>()
+        class ValidationGroup(
+            val items: MutableList<RankedSearchBook>,
+            val distinctKeys: MutableList<Pair<String, String>>,
+            val seenKeys: HashSet<Pair<String, String>>
+        )
+
+        fun authorKeysCompatible(left: String, right: String): Boolean {
+            if (left.isBlank() || right.isBlank()) return true
+            return left == right || left.contains(right) || right.contains(left)
+        }
+
+        val groups = ArrayList<ValidationGroup>()
         scored.sortedWith(rankedSearchComparator).forEach { ranked ->
-            val existing = groups.firstOrNull { group ->
-                group.any { current ->
-                    sameSearchValidationGroup(
-                        left = current.book,
-                        right = ranked.book
-                    )
+            val titleKey = searchRanker.canonicalTitleKey(ranked.book)
+            val authorKey = BookIdentity.canonicalAuthorKey(ranked.book.author)
+            val keyPair = titleKey to authorKey
+            val existing = if (titleKey.isBlank()) {
+                null
+            } else {
+                groups.firstOrNull { group ->
+                    group.distinctKeys.any { (existingTitle, existingAuthor) ->
+                        if (existingTitle.isBlank()) {
+                            false
+                        } else if (!authorKeysCompatible(existingAuthor, authorKey)) {
+                            false
+                        } else {
+                            existingTitle == titleKey || sameOrContainedSearchKey(existingTitle, titleKey)
+                        }
+                    }
                 }
             }
             if (existing == null) {
-                groups.add(mutableListOf(ranked))
+                groups.add(
+                    ValidationGroup(
+                        items = mutableListOf(ranked),
+                        distinctKeys = mutableListOf(keyPair),
+                        seenKeys = hashSetOf(keyPair)
+                    )
+                )
             } else {
-                existing.add(ranked)
+                existing.items.add(ranked)
+                if (existing.seenKeys.add(keyPair)) {
+                    existing.distinctKeys.add(keyPair)
+                }
             }
         }
         return groups.map { group ->
-            val sorted = group.sortedWith(rankedSearchComparator)
+            val sorted = group.items.sortedWith(rankedSearchComparator)
             val representative = representativeSearchBook(queryKey, sorted)
             val titleKey = searchRanker.canonicalTitleKey(representative)
             SearchTitleGroup(
@@ -1852,19 +1901,6 @@ class SourceEngineReaderContentProvider internal constructor(
                 authorConsensus = authorConsensusFor(sorted.map { ranked -> ranked.book })
             )
         }
-    }
-
-    private fun sameSearchValidationGroup(
-        left: SourceBook,
-        right: SourceBook
-    ): Boolean {
-        val leftTitle = searchRanker.canonicalTitleKey(left)
-        val rightTitle = searchRanker.canonicalTitleKey(right)
-        if (leftTitle.isBlank() || rightTitle.isBlank()) return false
-        val authorsCompatible = BookIdentity.authorsCompatible(left.author, right.author)
-        if (leftTitle == rightTitle) return authorsCompatible
-        if (sameOrContainedSearchKey(leftTitle, rightTitle)) return authorsCompatible
-        return false
     }
 
     private fun representativeSearchBook(
@@ -12313,11 +12349,11 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val SEARCH_VISIBLE_COMPLETED_RANK_TIMEOUT_MS = 20_000L
         private const val SEARCH_PROGRESS_GROUPS_VALIDATION_TOTAL_TIMEOUT_MS = 5_000L
         private const val SEARCH_PROGRESS_EXACT_GROUPS_VALIDATION_TOTAL_TIMEOUT_MS = 15_000L
-        // Lane unlock waits (measured from when a lane is fully dispatched). Unlocking never cancels work.
+        // Lane unlock waits (measured from when a static lane unlocked; probation waits from drain). Unlocking never cancels work.
         private const val SEARCH_TIER_ONE_SETTLE_TIMEOUT_MS = 4_000L
-        private const val SEARCH_TIER_TWO_SETTLE_TIMEOUT_MS = 8_000L
+        private const val SEARCH_TIER_TWO_SETTLE_TIMEOUT_MS = 6_000L
         private const val SEARCH_TIER_THREE_SETTLE_TIMEOUT_MS = 8_000L
-        private const val SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS = 15_000L
+        private const val SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS = 9_000L
         private const val SEARCH_TIER_ONE_READY_RANK_TIMEOUT_MS = 12_000L
         private const val SEARCH_TIER_TWO_READY_RANK_TIMEOUT_MS = 20_000L
         private const val SEARCH_TIER_THREE_READY_RANK_TIMEOUT_MS = 30_000L

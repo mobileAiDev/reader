@@ -129,14 +129,19 @@ internal class SourceSearchHealthTracker(
 
     fun orderingPenalty(sourceKey: String): Int {
         val health = health(sourceKey)
-        if (health.samples < MIN_SAMPLES_FOR_PENALTY) return 0
+        val recentFailurePenalty = when {
+            health.consecutiveFailures >= 2 -> REPEATED_FAILURE_PENALTY
+            health.consecutiveFailures == 1 -> RECENT_FAILURE_PENALTY
+            else -> 0
+        }
+        if (health.samples < MIN_SAMPLES_FOR_PENALTY) return recentFailurePenalty
         val latencyPenalty = when {
             health.ewmaLatencyMs > SLOW_LATENCY_MS -> SLOW_PENALTY
             health.ewmaLatencyMs > SLUGGISH_LATENCY_MS -> SLUGGISH_PENALTY
             else -> 0
         }
         val failurePenalty = if (health.ewmaSuccess < UNRELIABLE_SUCCESS) UNRELIABLE_PENALTY else 0
-        return latencyPenalty + failurePenalty
+        return latencyPenalty + maxOf(failurePenalty, recentFailurePenalty)
     }
 
     fun snapshot(sourceKey: String): SourceSearchHealth = health(sourceKey)
@@ -171,6 +176,8 @@ internal class SourceSearchHealthTracker(
         const val SLUGGISH_PENALTY = 300
         const val UNRELIABLE_SUCCESS = 0.3
         const val UNRELIABLE_PENALTY = 800
+        const val RECENT_FAILURE_PENALTY = 400
+        const val REPEATED_FAILURE_PENALTY = 800
 
         private fun defaultStorage(): SourceSearchHealthStorage {
             return runCatching { MmkvSourceSearchHealthStorage().also { it.read("probe") } }

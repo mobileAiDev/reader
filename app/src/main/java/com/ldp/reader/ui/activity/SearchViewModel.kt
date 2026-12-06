@@ -257,9 +257,9 @@ class SearchViewModel : ViewModel() {
     }
 
     /**
-     * Post-search reading-source preparation, driven by [SearchReadinessQueue]: a clicked book first, then the
-     * top visible books (foreground), other visible / off-screen books in the background, two at a time.
-     * A retry only backs off that one book; it never restarts the whole batch.
+     * Post-search reading-source preparation, driven by [SearchReadinessQueue]: only a clicked book runs at
+     * [SourceRequestPriority.FOREGROUND], while visible/offscreen background pre-fetch runs at
+     * [SourceRequestPriority.BACKGROUND] so foreground validation threads are never starved.
      */
     private fun startSearchContentTierFill(
         query: String,
@@ -352,9 +352,7 @@ class SearchViewModel : ViewModel() {
                                     book.routeId,
                                     book.toCollBookBean(),
                                     persist = true,
-                                    requestPriority = if (
-                                        priority == ReadinessPriority.CLICKED || priority == ReadinessPriority.VISIBLE_TOP
-                                    ) {
+                                    requestPriority = if (priority == ReadinessPriority.CLICKED) {
                                         SourceRequestPriority.FOREGROUND
                                     } else {
                                         SourceRequestPriority.BACKGROUND

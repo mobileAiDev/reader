@@ -6,6 +6,8 @@ object BookIdentity {
     private const val SOURCE_ENGINE_SHELF_PREFIX = "source_engine_shelf_"
     private const val MIN_MEANINGFUL_CHARS = 2
     private val anonymousAuthorKeys = setOf("佚名", "未知", "无名", "匿名", "不详", "佚名作者")
+    private val authorPrefixRegex = Regex("""作者[:：]\s*""")
+    private val noiseCharsRegex = Regex("""[\s\p{P}\p{S}]+""")
 
     @JvmStatic
     fun sourceEngineShelfId(title: String?, author: String?): String {
@@ -90,8 +92,8 @@ object BookIdentity {
     private fun normalizeToken(value: String?): String {
         return value.orEmpty()
             .lowercase(Locale.ROOT)
-            .replace(Regex("""作者[:：]\s*"""), "")
-            .replace(Regex("""[\s\p{P}\p{S}]+"""), "")
+            .replace(authorPrefixRegex, "")
+            .replace(noiseCharsRegex, "")
             .trim()
     }
 }

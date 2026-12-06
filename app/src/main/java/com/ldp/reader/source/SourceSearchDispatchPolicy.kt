@@ -6,11 +6,15 @@ package com.ldp.reader.source
  * Sources are grouped into priority lanes (0 = book personal tier, 1..3 = static quality tiers,
  * [SourceSearchDispatchConfig.PROBATION_LANE] = circuit-open sources that only get a few recovery probes).
  * Lanes are a priority queue, not barriers:
- *  - lane 0 and the first non-personal lane are unlocked at start, so the first full window is the
+ *  - lane 0 and the first static lane are unlocked at start, so the first full window is the
  *    prioritized head of the source list;
- *  - lane L+1 unlocks once lane L has been fully dispatched AND either enough of lane L completed
- *    ([SourceSearchDispatchConfig.unlockCompletionRatio]) or [SourceSearchDispatchConfig.unlockWaitMs]
- *    elapsed since lane L was fully dispatched;
+ *  - personal lane (0) drains first; static lanes (1..3) unlock when the previous lane hits both
+ *    queue exhaustion + [SourceSearchDispatchConfig.unlockCompletionRatio], OR when
+ *    [SourceSearchDispatchConfig.unlockWaitMs] has elapsed since the previous lane unlocked;
+ *  - unlocked static lanes interleave round-robin starting with any newly time-unlocked lane so a
+ *    large stalled lane cannot starve later tiers;
+ *  - [SourceSearchDispatchConfig.PROBATION_LANE] unlocks and dispatches only after every non-probation
+ *    lane queue has drained;
  *  - unlocking never cancels in-flight work. Per-request hard timeouts are owned by the runner.
  *
  * Not thread-safe; callers synchronize.
@@ -46,6 +50,8 @@ internal class SourceSearchDispatchState(
     startedAtMs: Long
 ) {
     private val lanes: List<Int>
+    private val staticLanes: List<Int>
+    private var nextStaticLanePos: Int = 0
     private val queues = LinkedHashMap<Int, ArrayDeque<LaneSource>>()
     private val laneTotals = HashMap<Int, Int>()
     private val laneCompleted = HashMap<Int, Int>()
@@ -76,6 +82,7 @@ internal class SourceSearchDispatchState(
             laneCompleted[lane] = 0
         }
         lanes = queues.keys.sorted()
+        staticLanes = lanes.filter { lane -> lane in 1 until SourceSearchDispatchConfig.PROBATION_LANE }
         // The personal lane (0) never gates the first static lane: both start together so the first
         // full window is the prioritized head of the source list.
         lanes.firstOrNull { lane -> lane > 0 }?.let { firstStaticLane ->
@@ -93,25 +100,64 @@ internal class SourceSearchDispatchState(
 
     fun isUnlocked(lane: Int): Boolean = lane in laneUnlockedAtMs
 
-    /** Sources to dispatch now, at most the free slots, in lane-priority then input order. */
+    /** Sources to dispatch now, at most the free slots: personal lane first, static lanes round-robin, probation last. */
     fun nextToDispatch(nowMs: Long, inFlight: Int): List<LaneSource> {
         refreshUnlocks(nowMs)
         var free = (config.maxConcurrency - inFlight).coerceAtLeast(0)
         if (free == 0) return emptyList()
         val output = ArrayList<LaneSource>(free)
-        for (lane in lanes) {
-            if (free == 0) break
-            if (lane !in laneUnlockedAtMs) break
-            val queue = queues.getValue(lane)
-            while (free > 0 && queue.isNotEmpty()) {
-                val source = queue.removeFirst()
-                laneByKey[source.key] = lane
+        queues[0]?.let { personalQueue ->
+            if (0 in laneUnlockedAtMs) {
+                while (free > 0 && personalQueue.isNotEmpty()) {
+                    val source = personalQueue.removeFirst()
+                    laneByKey[source.key] = 0
+                    output.add(source)
+                    dispatchedCount += 1
+                    free -= 1
+                }
+                if (personalQueue.isEmpty() && 0 !in laneDrainedAtMs) {
+                    laneDrainedAtMs[0] = nowMs
+                }
+            }
+        }
+        if (free > 0 && staticLanes.isNotEmpty()) {
+            var scanned = 0
+            while (free > 0 && scanned < staticLanes.size) {
+                val idx = nextStaticLanePos % staticLanes.size
+                nextStaticLanePos = (idx + 1) % staticLanes.size
+                val lane = staticLanes[idx]
+                if (lane in laneUnlockedAtMs) {
+                    val queue = queues.getValue(lane)
+                    if (queue.isNotEmpty()) {
+                        val source = queue.removeFirst()
+                        laneByKey[source.key] = lane
+                        output.add(source)
+                        dispatchedCount += 1
+                        free -= 1
+                        if (queue.isEmpty() && lane !in laneDrainedAtMs) {
+                            laneDrainedAtMs[lane] = nowMs
+                        }
+                        scanned = 0
+                        continue
+                    }
+                }
+                scanned += 1
+            }
+        }
+        if (free > 0 &&
+            SourceSearchDispatchConfig.PROBATION_LANE in laneUnlockedAtMs &&
+            allNonProbationQueuesEmpty()
+        ) {
+            val probationQueue = queues.getValue(SourceSearchDispatchConfig.PROBATION_LANE)
+            while (free > 0 && probationQueue.isNotEmpty()) {
+                val source = probationQueue.removeFirst()
+                laneByKey[source.key] = SourceSearchDispatchConfig.PROBATION_LANE
                 output.add(source)
                 dispatchedCount += 1
                 free -= 1
             }
-            if (queue.isEmpty() && lane !in laneDrainedAtMs) {
-                laneDrainedAtMs[lane] = nowMs
+            if (probationQueue.isEmpty() && SourceSearchDispatchConfig.PROBATION_LANE !in laneDrainedAtMs) {
+                laneDrainedAtMs[SourceSearchDispatchConfig.PROBATION_LANE] = nowMs
             }
         }
         refreshUnlocks(nowMs)
@@ -157,8 +203,14 @@ internal class SourceSearchDispatchState(
     fun nextTimedUnlockAtMs(): Long? {
         val nextLocked = nextLockedLane() ?: return null
         val previous = previousLane(nextLocked) ?: return null
-        val drainedAt = laneDrainedAtMs[previous] ?: return null
-        return drainedAt + config.unlockWaitMs(previous).coerceAtLeast(0L)
+        if (previous !in laneUnlockedAtMs) return null
+        val anchorMs = if (nextLocked == SourceSearchDispatchConfig.PROBATION_LANE) {
+            if (!allNonProbationQueuesEmpty()) return null
+            latestNonProbationDrainedAtMs()
+        } else {
+            laneUnlockedAtMs[previous]
+        } ?: return null
+        return anchorMs + config.unlockWaitMs(previous).coerceAtLeast(0L)
     }
 
     private fun refreshUnlocks(nowMs: Long) {
@@ -166,23 +218,54 @@ internal class SourceSearchDispatchState(
             val nextLocked = nextLockedLane() ?: return
             val previous = previousLane(nextLocked) ?: return
             if (previous !in laneUnlockedAtMs) return
-            if (queues.getValue(previous).isNotEmpty()) return
-            val drainedAt = laneDrainedAtMs[previous] ?: return
             val total = laneTotals[previous] ?: 0
             val completed = laneCompleted[previous] ?: 0
             val ratio = if (total <= 0) 1.0 else completed.toDouble() / total
-            val reason = when {
-                ratio >= config.unlockCompletionRatio -> "ratio"
-                nowMs - drainedAt >= config.unlockWaitMs(previous) -> "wait"
-                else -> return
+            val reason = if (nextLocked == SourceSearchDispatchConfig.PROBATION_LANE) {
+                if (!allNonProbationQueuesEmpty()) return
+                val drainedAt = latestNonProbationDrainedAtMs() ?: return
+                val allPreviousDoneRatioMet = lanes
+                    .filter { lane -> lane < SourceSearchDispatchConfig.PROBATION_LANE }
+                    .all { lane ->
+                        val t = laneTotals[lane] ?: 0
+                        val c = laneCompleted[lane] ?: 0
+                        t <= 0 || c.toDouble() / t >= config.unlockCompletionRatio
+                    }
+                when {
+                    allPreviousDoneRatioMet -> "ratio"
+                    nowMs - drainedAt >= config.unlockWaitMs(previous) -> "wait"
+                    else -> return
+                }
+            } else {
+                val unlockedAt = laneUnlockedAtMs[previous] ?: return
+                val previousQueue = queues.getValue(previous)
+                val previousEmpty = previousQueue.isEmpty()
+                val previousStarted = previousEmpty || previousQueue.size < total
+                when {
+                    previousEmpty && ratio >= config.unlockCompletionRatio -> "ratio"
+                    previousStarted && nowMs - unlockedAt >= config.unlockWaitMs(previous) -> "wait"
+                    else -> return
+                }
             }
             unlock(nextLocked, reason, nowMs)
         }
     }
 
+    private fun allNonProbationQueuesEmpty(): Boolean =
+        lanes.all { lane -> lane >= SourceSearchDispatchConfig.PROBATION_LANE || queues.getValue(lane).isEmpty() }
+
+    private fun latestNonProbationDrainedAtMs(): Long? =
+        lanes.filter { lane -> lane < SourceSearchDispatchConfig.PROBATION_LANE }
+            .mapNotNull { lane -> laneDrainedAtMs[lane] }
+            .maxOrNull()
+
     private fun unlock(lane: Int, reason: String, nowMs: Long) {
         if (lane in laneUnlockedAtMs) return
         laneUnlockedAtMs[lane] = nowMs
+        if (reason == "wait" && lane in 1 until SourceSearchDispatchConfig.PROBATION_LANE) {
+            val pos = staticLanes.indexOf(lane)
+            if (pos >= 0) nextStaticLanePos = pos
+        }
         pendingUnlocks.add(LaneUnlock(lane, reason, laneTotals[lane] ?: 0))
     }
 

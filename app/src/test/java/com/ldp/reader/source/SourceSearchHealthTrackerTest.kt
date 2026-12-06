@@ -71,6 +71,22 @@ class SourceSearchHealthTrackerTest {
     }
 
     @Test
+    fun singleFailurePenalizesInLaneOrderingWithoutOpeningCircuit() {
+        val health = tracker()
+        health.record("src", SourceSearchOutcome.FAILURE, 800)
+        assertFalse(health.isCircuitOpen("src"))
+        assertEquals(SourceSearchHealthTracker.RECENT_FAILURE_PENALTY, health.orderingPenalty("src"))
+
+        health.record("src", SourceSearchOutcome.TIMEOUT, 9_000)
+        assertFalse(health.isCircuitOpen("src"))
+        assertEquals(SourceSearchHealthTracker.REPEATED_FAILURE_PENALTY, health.orderingPenalty("src"))
+
+        health.record("src", SourceSearchOutcome.SUCCESS, 500)
+        assertFalse(health.isCircuitOpen("src"))
+        assertEquals(0, health.orderingPenalty("src"))
+    }
+
+    @Test
     fun stateSurvivesANewTrackerOnTheSameStorage() {
         val storage = InMemorySourceSearchHealthStorage()
         val first = tracker(storage)
