@@ -77,6 +77,7 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
     private var restoringSearchInput = false
     private var mediaSearchToken = 0
     private val searchScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var visibleRangeJob: Job? = null
     private var mediaSearchJob: Job? = null
     private var mediaSearchCancellationHandle: MediaSearchCancellationHandle? = null
     private var searchLoadingProgressJob: Job? = null
@@ -136,6 +137,12 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
         mMediaSearchAdapter = MediaSearchAdapter()
         mRvSearch!!.layoutManager = LinearLayoutManager(this)
         mRvSearch!!.addItemDecoration(DividerItemDecoration(this))
+        // Reading-source preparation follows what the user can see.
+        mRvSearch!!.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                reportVisibleRangeSoon()
+            }
+        })
     }
 
     override fun initClick() {
@@ -717,6 +724,19 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
         viewModel.openWhenReady.observe(this) { event -> handleOpenWhenReady(event) }
     }
 
+    private fun reportVisibleRangeSoon() {
+        visibleRangeJob?.cancel()
+        visibleRangeJob = searchScope.launch {
+            delay(VISIBLE_RANGE_DEBOUNCE_MS)
+            val recyclerView = mRvSearch ?: return@launch
+            if (recyclerView.adapter !is SearchBookAdapter) return@launch
+            val layoutManager = recyclerView.layoutManager as? LinearLayoutManager ?: return@launch
+            val first = layoutManager.findFirstVisibleItemPosition()
+            val last = layoutManager.findLastVisibleItemPosition()
+            if (first >= 0 && last >= first) viewModel.onVisibleRange(first, last)
+        }
+    }
+
     private fun handleOpenWhenReady(event: OpenWhenReadyEvent) {
         val decision = SearchFlowPolicy.openWhenReadyDecision(
             outcome = event.outcome,
@@ -828,6 +848,7 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
             }}"
         )
         mSearchAdapter!!.submitBooks(books, viewModel.preparingKeys.value.orEmpty())
+        reportVisibleRangeSoon()
         stopSearchLoadingProgress()
         if (books.size == 0) {
             hideBookSearchProgressBar()
@@ -1128,6 +1149,7 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
         private const val RESULT_STAGGER = 0.08f
         private const val TAG = "SearchActivity"
         private const val TAG_LIMIT = 8
+        private const val VISIBLE_RANGE_DEBOUNCE_MS = 200L
         private const val EXTRA_QUERY = "query"
         private const val EXTRA_SEARCH_QUERY = "searchQuery"
         private const val STATE_SEARCH_KIND = "search.kind"

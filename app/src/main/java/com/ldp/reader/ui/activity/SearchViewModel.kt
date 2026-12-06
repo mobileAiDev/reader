@@ -11,11 +11,13 @@ import com.ldp.reader.source.AiBridgeTrace
 import com.ldp.reader.source.BookContentProviderRouter
 import com.ldp.reader.source.SourceEngineBookRoute
 import com.ldp.reader.source.SourceContentTierPrepareResult
+import com.ldp.reader.source.SourceRequestPriority
 import com.ldp.reader.utils.BookCoverUrl
 import com.ldp.reader.utils.LogUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -87,7 +89,14 @@ class SearchViewModel : ViewModel() {
     private val _openWhenReady = MutableLiveData<OpenWhenReadyEvent>()
     private var openWhenReadyJob: Job? = null
     private var latestOpenWhenReadyKey: String? = null
+    private var openWhenReadyEmittedKey: String? = null
     private var openWhenReadySerial = 0
+    private var openWhenReadyStartedAtMs = 0L
+    private var readinessQueue = SearchReadinessQueue()
+    private var readinessRequestVersion = -1
+    private var readinessQuery: String? = null
+    private val readinessBooks = LinkedHashMap<String, BookSearchResult>()
+    private var readinessSignals = Channel<Unit>(Channel.CONFLATED)
 
     val preparingKeys: LiveData<Set<String>> = _preparingKeys
     internal val openWhenReady: LiveData<OpenWhenReadyEvent> = _openWhenReady
@@ -213,6 +222,11 @@ class SearchViewModel : ViewModel() {
             if (newKey == oldKey && newDisplayKey == oldDisplayKey && !final) return@withContext
             latestBookResults = visibleBooks
             _books.value = visibleBooks
+            latestOpenWhenReadyKey?.let { clickedKey ->
+                if (visibleBooks.any { book -> searchResultKey(book) == clickedKey && book.readingReady }) {
+                    emitOpenWhenReady(clickedKey, OpenWhenReadyOutcome.READY)
+                }
+            }
             val elapsedMs = (System.currentTimeMillis() - bookSearchStartedAtMs).coerceAtLeast(0)
             AiBridgeTrace.event(
                 "source_search_ui_publish",
@@ -242,6 +256,11 @@ class SearchViewModel : ViewModel() {
         }
     }
 
+    /**
+     * Post-search reading-source preparation, driven by [SearchReadinessQueue]: a clicked book first, then the
+     * top visible books (foreground), other visible / off-screen books in the background, two at a time.
+     * A retry only backs off that one book; it never restarts the whole batch.
+     */
     private fun startSearchContentTierFill(
         query: String,
         books: List<BookSearchResult>,
@@ -269,202 +288,199 @@ class SearchViewModel : ViewModel() {
             )
             return
         }
-        bookTierPreparing = true
-        bookTierReady = false
-        contentTierJob?.cancel()
         contentTierJobKey = tierKey
+        if (readinessRequestVersion != requestVersion || readinessQuery != query) {
+            resetReadiness(query, requestVersion)
+        }
+        sourceEngineBooks.forEach { book -> readinessBooks[searchResultKey(book)] = book }
+        readinessQueue.submitResults(sourceEngineBooks.map { book -> searchResultKey(book) })
+        bookTierPreparing = !readinessQueue.isIdle()
+        bookTierReady = false
         AiBridgeTrace.event(
             "source_search_tier_started",
             query,
-            AiBridgeTrace.fields("books" to sourceEngineBooks.size, "version" to requestVersion)
+            AiBridgeTrace.fields("books" to sourceEngineBooks.size, "version" to requestVersion, "queued" to readinessQueue.size())
         )
+        ensureReadinessRunner(query, requestVersion)
+        readinessSignals.trySend(Unit)
+    }
+
+    private fun resetReadiness(query: String, requestVersion: Int) {
+        contentTierJob?.cancel()
+        contentTierJob = null
+        readinessQueue = SearchReadinessQueue()
+        readinessRequestVersion = requestVersion
+        readinessQuery = query
+        readinessBooks.clear()
+        readinessSignals = Channel(Channel.CONFLATED)
+    }
+
+    /** Visible rows of the result list (from the screen), used to prioritise preparation. */
+    fun onVisibleRange(first: Int, last: Int) {
+        readinessQueue.onVisibleRange(first, last)
+        readinessSignals.trySend(Unit)
+    }
+
+    private fun ensureReadinessRunner(query: String, requestVersion: Int) {
+        if (contentTierJob?.isActive == true) return
+        val queue = readinessQueue
+        val signals = readinessSignals
         contentTierJob = viewModelScope.launch {
-            delay(CONTENT_TIER_BACKGROUND_START_DELAY_MS)
+            if (latestOpenWhenReadyKey == null) delay(CONTENT_TIER_BACKGROUND_START_DELAY_MS)
             val startedAt = System.currentTimeMillis()
-            var attempt = 0
-            withTimeoutOrNull(SEARCH_TIER_BACKGROUND_TIMEOUT_MS) {
-                var delayMs = CONTENT_TIER_INITIAL_BACKOFF_MS
-                while (
-                    requestVersion == bookRequestVersion &&
-                    activeBookQuery == query
-                ) {
-                    attempt += 1
-                    publishBookSearchProgress(
-                        query,
-                        latestBookResults.size,
-                        requestVersion,
-                        bookSearchFinal,
-                        phaseOverride = BookSearchProgressPhase.CHECKING_READING_SOURCE,
-                        attempt = attempt,
-                        targetCount = sourceEngineBooks.size
-                    )
-                    AiBridgeTrace.event(
-                        "source_search_tier_attempt",
-                        query,
-                        AiBridgeTrace.fields(
-                            "attempt" to attempt,
-                            "books" to sourceEngineBooks.size,
-                            "elapsedMs" to (System.currentTimeMillis() - startedAt)
-                        )
-                    )
-                    var checkedBooks = 0
-                    var readyBooks = 0
-                    var exhaustedBooks = 0
-                    var allReady = true
-                    var shouldRetry = false
-                    for ((index, book) in sourceEngineBooks.withIndex()) {
-                        publishBookSearchProgress(
-                            query,
-                            latestBookResults.size,
-                            requestVersion,
-                            bookSearchFinal,
-                            phaseOverride = BookSearchProgressPhase.CHECKING_READING_SOURCE,
-                            attempt = attempt,
-                            checkedCount = index,
-                            targetCount = sourceEngineBooks.size
-                        )
-                        val tierResult = try {
-                            BookContentProviderRouter.prepareBookContentTierResult(
-                                book.routeId,
-                                book.toCollBookBean(),
-                                persist = true
-                            )
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (error: Throwable) {
-                            LogUtils.e(error)
-                            SourceContentTierPrepareResult.RETRY_LATER
+            val running = HashMap<String, Job>()
+            fun current(): Boolean = requestVersion == bookRequestVersion && activeBookQuery == query && queue === readinessQueue
+            try {
+                while (current()) {
+                    val now = System.currentTimeMillis()
+                    val backgroundBudgetLeft = now - startedAt < SEARCH_TIER_BACKGROUND_TIMEOUT_MS
+                    val keys = queue.next(now).filter { key ->
+                        val allowed = backgroundBudgetLeft || queue.priorityOf(key) == ReadinessPriority.CLICKED
+                        // Past the background budget only a clicked book may still run; give the slot back.
+                        if (!allowed) queue.onCancelled(key)
+                        allowed
+                    }
+                    keys.forEach { key ->
+                        val book = readinessBooks[key] ?: run {
+                            queue.onResult(key, SourceContentTierPrepareResult.EXHAUSTED, now)
+                            return@forEach
                         }
-                        checkedBooks = index + 1
-                        publishBookSearchProgress(
-                            query,
-                            latestBookResults.size,
-                            requestVersion,
-                            bookSearchFinal,
-                            phaseOverride = BookSearchProgressPhase.CHECKING_READING_SOURCE,
-                            attempt = attempt,
-                            checkedCount = checkedBooks,
-                            targetCount = sourceEngineBooks.size
-                        )
-                        when (tierResult) {
-                            SourceContentTierPrepareResult.READY -> {
-                                readyBooks += 1
+                        val priority = queue.priorityOf(key)
+                        running[key] = launch {
+                            val result = try {
+                                BookContentProviderRouter.prepareBookContentTierResult(
+                                    book.routeId,
+                                    book.toCollBookBean(),
+                                    persist = true,
+                                    requestPriority = if (
+                                        priority == ReadinessPriority.CLICKED || priority == ReadinessPriority.VISIBLE_TOP
+                                    ) {
+                                        SourceRequestPriority.FOREGROUND
+                                    } else {
+                                        SourceRequestPriority.BACKGROUND
+                                    }
+                                )
+                            } catch (error: CancellationException) {
+                                queue.onCancelled(key)
+                                throw error
+                            } catch (error: Throwable) {
+                                LogUtils.e(error)
+                                SourceContentTierPrepareResult.RETRY_LATER
+                            }
+                            running.remove(key)
+                            if (!current()) return@launch
+                            queue.onResult(key, result, System.currentTimeMillis())
+                            AiBridgeTrace.event(
+                                "source_search_tier_book",
+                                query,
+                                AiBridgeTrace.fields(
+                                    "title" to book.title.orEmpty(),
+                                    "priority" to (priority?.name?.lowercase() ?: "none"),
+                                    "result" to result.name.lowercase(),
+                                    "state" to (queue.stateOf(key)?.name?.lowercase() ?: "none")
+                                )
+                            )
+                            if (result == SourceContentTierPrepareResult.READY) {
                                 publishPreparedSearchResult(query, book, requestVersion)
                             }
-                            SourceContentTierPrepareResult.EXHAUSTED -> {
-                                exhaustedBooks += 1
-                                allReady = false
-                            }
-                            SourceContentTierPrepareResult.RETRY_LATER -> {
-                                allReady = false
-                                shouldRetry = true
-                                break
-                            }
+                            onReadinessSettled(key, queue.stateOf(key))
+                            signals.trySend(Unit)
                         }
                     }
-                    if (!shouldRetry) {
-                        bookTierPreparing = false
-                        bookTierReady = allReady
-                        publishBookSearchProgress(query, latestBookResults.size, requestVersion, bookSearchFinal)
-                        AiBridgeTrace.state(
-                            if (allReady) "source_search_tier_ready" else "source_search_tier_exhausted",
-                            query,
-                            AiBridgeTrace.fields(
-                                "attempt" to attempt,
-                                "books" to sourceEngineBooks.size,
-                                "readyBooks" to readyBooks,
-                                "exhaustedBooks" to exhaustedBooks,
-                                "durationMs" to (System.currentTimeMillis() - startedAt)
-                            )
-                        )
-                        return@withTimeoutOrNull
-                    }
-                    AiBridgeTrace.event(
-                        "source_search_tier_retry",
-                        query,
-                        AiBridgeTrace.fields(
-                            "attempt" to attempt,
-                            "nextDelayMs" to delayMs,
-                            "elapsedMs" to (System.currentTimeMillis() - startedAt)
-                        )
-                    )
-                    publishBookSearchProgress(
-                        query,
-                        latestBookResults.size,
-                        requestVersion,
-                        bookSearchFinal,
-                        phaseOverride = BookSearchProgressPhase.WAITING_READING_SOURCE,
-                        attempt = attempt,
-                        nextDelayMs = delayMs,
-                        checkedCount = checkedBooks,
-                        targetCount = sourceEngineBooks.size
-                    )
-                    delaySearchTierRetry(
-                        query,
-                        requestVersion,
-                        delayMs,
-                        attempt,
-                        checkedBooks,
-                        sourceEngineBooks.size
-                    )
-                    delayMs = (delayMs * 2).coerceAtMost(CONTENT_TIER_MAX_BACKOFF_MS)
+                    publishReadinessProgress(query, requestVersion, queue)
+                    val budgetDone = !backgroundBudgetLeft && !queue.hasClickedWork()
+                    if (running.isEmpty() && (queue.isIdle() || budgetDone)) break
+                    val nextRetry = queue.nextRetryAtMs()?.let { retryAt -> retryAt - System.currentTimeMillis() }
+                    val waitMs = listOfNotNull(SEARCH_PROGRESS_WAIT_UPDATE_MS, nextRetry)
+                        .minOrNull()
+                        ?.coerceAtLeast(50L) ?: SEARCH_PROGRESS_WAIT_UPDATE_MS
+                    withTimeoutOrNull(waitMs) { signals.receive() }
                 }
+            } finally {
+                running.values.forEach { job -> job.cancel() }
             }
+            if (!current()) return@launch
+            bookTierPreparing = false
+            bookTierReady = queue.size() > 0 && queue.readyCount() == queue.size()
+            publishBookSearchProgress(query, latestBookResults.size, requestVersion, bookSearchFinal)
+            AiBridgeTrace.state(
+                if (bookTierReady) "source_search_tier_ready" else "source_search_tier_exhausted",
+                query,
+                AiBridgeTrace.fields(
+                    "books" to queue.size(),
+                    "readyBooks" to queue.readyCount(),
+                    "terminal" to queue.terminalCount(),
+                    "maxAttempts" to queue.maxAttemptsSeen(),
+                    "durationMs" to (System.currentTimeMillis() - startedAt)
+                )
+            )
             AiBridgeTrace.event(
                 "source_search_tier_finished",
                 query,
                 AiBridgeTrace.fields(
                     "version" to requestVersion,
-                    "attempts" to attempt,
+                    "attempts" to queue.maxAttemptsSeen(),
                     "durationMs" to (System.currentTimeMillis() - startedAt)
                 )
             )
-            if (!bookTierReady) {
-                bookTierPreparing = false
-                publishBookSearchProgress(query, latestBookResults.size, requestVersion, bookSearchFinal)
-            }
         }
     }
 
-    private suspend fun delaySearchTierRetry(
-        query: String,
-        requestVersion: Int,
-        totalDelayMs: Long,
-        attempt: Int,
-        checkedCount: Int,
-        targetCount: Int
-    ) {
-        var remainingMs = totalDelayMs
-        while (
-            remainingMs > 0L &&
-            requestVersion == bookRequestVersion &&
-            activeBookQuery == query &&
-            bookTierPreparing &&
-            !bookTierReady
-        ) {
-            val stepMs = remainingMs.coerceAtMost(SEARCH_PROGRESS_WAIT_UPDATE_MS)
-            delay(stepMs)
-            remainingMs -= stepMs
-            if (
-                remainingMs > 0L &&
-                requestVersion == bookRequestVersion &&
-                activeBookQuery == query &&
-                bookTierPreparing &&
-                !bookTierReady
-            ) {
-                publishBookSearchProgress(
-                    query,
-                    latestBookResults.size,
-                    requestVersion,
-                    bookSearchFinal,
-                    phaseOverride = BookSearchProgressPhase.WAITING_READING_SOURCE,
-                    attempt = attempt,
-                    nextDelayMs = remainingMs,
-                    checkedCount = checkedCount,
-                    targetCount = targetCount
-                )
-            }
+    private fun publishReadinessProgress(query: String, requestVersion: Int, queue: SearchReadinessQueue) {
+        if (queue.isIdle()) return
+        val nextRetryInMs = queue.nextRetryAtMs()?.let { retryAt -> (retryAt - System.currentTimeMillis()).coerceAtLeast(0L) }
+        val onlyWaiting = queue.runningCount() == 0 && nextRetryInMs != null
+        publishBookSearchProgress(
+            query,
+            latestBookResults.size,
+            requestVersion,
+            bookSearchFinal,
+            phaseOverride = if (onlyWaiting) {
+                BookSearchProgressPhase.WAITING_READING_SOURCE
+            } else {
+                BookSearchProgressPhase.CHECKING_READING_SOURCE
+            },
+            attempt = queue.maxAttemptsSeen(),
+            nextDelayMs = if (onlyWaiting) nextRetryInMs ?: 0L else 0L,
+            checkedCount = queue.terminalCount(),
+            targetCount = queue.size()
+        )
+    }
+
+    private fun onReadinessSettled(key: String, state: ReadinessState?) {
+        if (latestOpenWhenReadyKey != key) return
+        val outcome = when (state) {
+            ReadinessState.READY -> OpenWhenReadyOutcome.READY
+            ReadinessState.EXHAUSTED -> OpenWhenReadyOutcome.EXHAUSTED
+            else -> return
         }
+        emitOpenWhenReady(key, outcome)
+    }
+
+    private fun emitOpenWhenReady(key: String, outcome: OpenWhenReadyOutcome) {
+        val query = activeBookQuery ?: return
+        if (openWhenReadyEmittedKey == key) return
+        openWhenReadyEmittedKey = key
+        openWhenReadyJob?.cancel()
+        openWhenReadyJob = null
+        _preparingKeys.value = _preparingKeys.value.orEmpty() - key
+        val waitMs = System.currentTimeMillis() - openWhenReadyStartedAtMs
+        AiBridgeTrace.event(
+            "source_search_ui_open_when_ready",
+            query,
+            AiBridgeTrace.fields(
+                "result" to outcome.name.lowercase(),
+                "waitMs" to waitMs,
+                "title" to readinessBooks[key]?.title.orEmpty()
+            )
+        )
+        _openWhenReady.value = OpenWhenReadyEvent(
+            serial = ++openWhenReadySerial,
+            key = key,
+            routeId = latestBookResults.firstOrNull { searchResultKey(it) == key }?.routeId ?: readinessBooks[key]?.routeId,
+            outcome = outcome,
+            waitMs = waitMs
+        )
     }
 
     private fun publishBookSearchProgress(
@@ -613,7 +629,12 @@ class SearchViewModel : ViewModel() {
         openWhenReadyJob?.cancel()
         openWhenReadyJob = null
         latestOpenWhenReadyKey = null
+        openWhenReadyEmittedKey = null
         if (_preparingKeys.value.orEmpty().isNotEmpty()) _preparingKeys.value = emptySet()
+        readinessQueue = SearchReadinessQueue()
+        readinessRequestVersion = -1
+        readinessQuery = null
+        readinessBooks.clear()
         latestBookResults = emptyList()
         bookSearchFinal = false
         bookTierPreparing = false
@@ -631,66 +652,31 @@ class SearchViewModel : ViewModel() {
         val key = searchResultKey(book)
         val requestVersion = bookRequestVersion
         latestOpenWhenReadyKey = key
-        openWhenReadyJob?.cancel()
+        openWhenReadyEmittedKey = null
+        openWhenReadyStartedAtMs = System.currentTimeMillis()
         _preparingKeys.value = setOf(key)
-        val startedAt = System.currentTimeMillis()
         AiBridgeTrace.event(
             "source_search_ui_open_when_ready_started",
             query,
             AiBridgeTrace.fields("title" to book.title.orEmpty(), "route" to routeId.orEmpty())
         )
-        openWhenReadyJob = viewModelScope.launch {
-            val result = withTimeoutOrNull(OPEN_WHEN_READY_TIMEOUT_MS) {
-                prepareUntilSettled(routeId, book)
-            }
-            if (requestVersion != bookRequestVersion || activeBookQuery != query) return@launch
-            val outcome = when (result) {
-                SourceContentTierPrepareResult.READY -> OpenWhenReadyOutcome.READY
-                null -> OpenWhenReadyOutcome.TIMEOUT
-                else -> OpenWhenReadyOutcome.EXHAUSTED
-            }
-            if (outcome == OpenWhenReadyOutcome.READY) {
-                publishPreparedSearchResult(query, book, requestVersion)
-            }
-            _preparingKeys.value = _preparingKeys.value.orEmpty() - key
-            val waitMs = System.currentTimeMillis() - startedAt
-            AiBridgeTrace.event(
-                "source_search_ui_open_when_ready",
-                query,
-                AiBridgeTrace.fields(
-                    "result" to outcome.name.lowercase(),
-                    "waitMs" to waitMs,
-                    "title" to book.title.orEmpty()
-                )
-            )
-            _openWhenReady.value = OpenWhenReadyEvent(
-                serial = ++openWhenReadySerial,
-                key = key,
-                routeId = latestBookResults.firstOrNull { searchResultKey(it) == key }?.routeId ?: routeId,
-                outcome = outcome,
-                waitMs = waitMs
-            )
+        if (readinessRequestVersion != requestVersion || readinessQuery != query) {
+            resetReadiness(query, requestVersion)
         }
-    }
-
-    private suspend fun prepareUntilSettled(routeId: String?, book: BookSearchResult): SourceContentTierPrepareResult {
-        var attempt = 0
-        while (true) {
-            attempt += 1
-            val tierResult = try {
-                BookContentProviderRouter.prepareBookContentTierResult(
-                    routeId,
-                    book.toCollBookBean(),
-                    persist = true
-                )
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                LogUtils.e(error)
-                SourceContentTierPrepareResult.RETRY_LATER
+        if (key !in readinessBooks) {
+            readinessBooks[key] = book
+            readinessQueue.submitResults(readinessBooks.keys.toList())
+        }
+        readinessQueue.onClicked(key)
+        bookTierPreparing = true
+        ensureReadinessRunner(query, requestVersion)
+        readinessSignals.trySend(Unit)
+        openWhenReadyJob?.cancel()
+        openWhenReadyJob = viewModelScope.launch {
+            delay(OPEN_WHEN_READY_TIMEOUT_MS)
+            if (requestVersion == bookRequestVersion && activeBookQuery == query && latestOpenWhenReadyKey == key) {
+                emitOpenWhenReady(key, OpenWhenReadyOutcome.TIMEOUT)
             }
-            if (tierResult != SourceContentTierPrepareResult.RETRY_LATER) return tierResult
-            delay((OPEN_WHEN_READY_RETRY_DELAY_MS * attempt).coerceAtMost(OPEN_WHEN_READY_MAX_RETRY_DELAY_MS))
         }
     }
 
@@ -722,13 +708,9 @@ class SearchViewModel : ViewModel() {
         private const val SEARCH_PROGRESSIVE_VISIBLE_LIMIT = 30
         private const val SEARCH_TIER_BACKGROUND_TIMEOUT_MS = 180_000L
         private const val CONTENT_TIER_BACKGROUND_START_DELAY_MS = 1_500L
-        private const val CONTENT_TIER_INITIAL_BACKOFF_MS = 2_000L
-        private const val CONTENT_TIER_MAX_BACKOFF_MS = 30_000L
         private const val SEARCH_PROGRESS_WAIT_UPDATE_MS = 5_000L
         private const val KEYWORD_DEBOUNCE_MS = 250L
         private const val OPEN_WHEN_READY_TIMEOUT_MS = 20_000L
-        private const val OPEN_WHEN_READY_RETRY_DELAY_MS = 1_500L
-        private const val OPEN_WHEN_READY_MAX_RETRY_DELAY_MS = 5_000L
 
         internal fun searchResultsStateKey(books: List<BookSearchResult>): String {
             return books.joinToString("\n") { book ->
