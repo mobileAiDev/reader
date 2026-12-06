@@ -42,6 +42,15 @@ data class RetainedBookSearchState(
     val progress: BookSearchProgressState?
 )
 
+/** One-shot result of preparing a clicked, not-yet-readable book. */
+internal data class OpenWhenReadyEvent(
+    val serial: Int,
+    val key: String,
+    val routeId: String?,
+    val outcome: OpenWhenReadyOutcome,
+    val waitMs: Long
+)
+
 enum class BookSearchProgressPhase {
     SEARCHING,
     FOUND_SEARCHING,
@@ -74,7 +83,14 @@ class SearchViewModel : ViewModel() {
     private var bookSearchFinal = false
     private var bookTierPreparing = false
     private var bookTierReady = false
+    private val _preparingKeys = MutableLiveData<Set<String>>(emptySet())
+    private val _openWhenReady = MutableLiveData<OpenWhenReadyEvent>()
+    private var openWhenReadyJob: Job? = null
+    private var latestOpenWhenReadyKey: String? = null
+    private var openWhenReadySerial = 0
 
+    val preparingKeys: LiveData<Set<String>> = _preparingKeys
+    internal val openWhenReady: LiveData<OpenWhenReadyEvent> = _openWhenReady
     val hotWords: LiveData<List<String>> = _hotWords
     val keyWords: LiveData<KeywordSearchState> = _keyWords
     val books: LiveData<List<BookSearchResult>> = _books
@@ -109,6 +125,8 @@ class SearchViewModel : ViewModel() {
         keywordJob?.cancel()
         keywordJob = viewModelScope.launch {
             try {
+                // Debounce per-keystroke suggestion lookups; a newer keystroke cancels this job.
+                delay(KEYWORD_DEBOUNCE_MS)
                 val bean = BookContentProviderRouter.searchKeyWords(trimmedQuery)
                 Log.d("+bean", bean.toString())
                 if (requestVersion == keywordRequestVersion && activeBookQuery == null) {
@@ -188,7 +206,7 @@ class SearchViewModel : ViewModel() {
             if (final) bookSearchFinal = true
             val oldKey = searchResultsIdentityKey(latestBookResults)
             val oldDisplayKey = searchResultsStateKey(latestBookResults)
-            val visibleBooks = mergeVisibleSearchResults(latestBookResults, books)
+            val visibleBooks = mergeVisibleSearchResults(latestBookResults, books, query)
             val newKey = searchResultsIdentityKey(visibleBooks)
             val newDisplayKey = searchResultsStateKey(visibleBooks)
             if (newKey.isBlank() && !final) return@withContext
@@ -532,7 +550,7 @@ class SearchViewModel : ViewModel() {
                     activeBookQuery == query &&
                     searchResultsIdentityKey(latestBookResults) == searchResultsIdentityKey(books)
                 ) {
-                    val visibleRefreshed = mergeVisibleSearchResults(latestBookResults, refreshed)
+                    val visibleRefreshed = mergeVisibleSearchResults(latestBookResults, refreshed, query)
                     if (searchResultsStateKey(visibleRefreshed) != searchResultsStateKey(latestBookResults)) {
                         latestBookResults = visibleRefreshed
                         _books.value = visibleRefreshed
@@ -592,10 +610,95 @@ class SearchViewModel : ViewModel() {
         contentTierJob?.cancel()
         contentTierJob = null
         contentTierJobKey = ""
+        openWhenReadyJob?.cancel()
+        openWhenReadyJob = null
+        latestOpenWhenReadyKey = null
+        if (_preparingKeys.value.orEmpty().isNotEmpty()) _preparingKeys.value = emptySet()
         latestBookResults = emptyList()
         bookSearchFinal = false
         bookTierPreparing = false
         bookTierReady = false
+    }
+
+    /**
+     * The user tapped a result that is still loading: prepare that book now (ahead of the background
+     * batch) and report the outcome so the screen can open it automatically or explain why it cannot.
+     */
+    fun requestOpenWhenReady(book: BookSearchResult) {
+        val query = activeBookQuery ?: return
+        val routeId = book.routeId
+        if (!SourceEngineBookRoute.isBookId(routeId)) return
+        val key = searchResultKey(book)
+        val requestVersion = bookRequestVersion
+        latestOpenWhenReadyKey = key
+        openWhenReadyJob?.cancel()
+        _preparingKeys.value = setOf(key)
+        val startedAt = System.currentTimeMillis()
+        AiBridgeTrace.event(
+            "source_search_ui_open_when_ready_started",
+            query,
+            AiBridgeTrace.fields("title" to book.title.orEmpty(), "route" to routeId.orEmpty())
+        )
+        openWhenReadyJob = viewModelScope.launch {
+            val result = withTimeoutOrNull(OPEN_WHEN_READY_TIMEOUT_MS) {
+                prepareUntilSettled(routeId, book)
+            }
+            if (requestVersion != bookRequestVersion || activeBookQuery != query) return@launch
+            val outcome = when (result) {
+                SourceContentTierPrepareResult.READY -> OpenWhenReadyOutcome.READY
+                null -> OpenWhenReadyOutcome.TIMEOUT
+                else -> OpenWhenReadyOutcome.EXHAUSTED
+            }
+            if (outcome == OpenWhenReadyOutcome.READY) {
+                publishPreparedSearchResult(query, book, requestVersion)
+            }
+            _preparingKeys.value = _preparingKeys.value.orEmpty() - key
+            val waitMs = System.currentTimeMillis() - startedAt
+            AiBridgeTrace.event(
+                "source_search_ui_open_when_ready",
+                query,
+                AiBridgeTrace.fields(
+                    "result" to outcome.name.lowercase(),
+                    "waitMs" to waitMs,
+                    "title" to book.title.orEmpty()
+                )
+            )
+            _openWhenReady.value = OpenWhenReadyEvent(
+                serial = ++openWhenReadySerial,
+                key = key,
+                routeId = latestBookResults.firstOrNull { searchResultKey(it) == key }?.routeId ?: routeId,
+                outcome = outcome,
+                waitMs = waitMs
+            )
+        }
+    }
+
+    private suspend fun prepareUntilSettled(routeId: String?, book: BookSearchResult): SourceContentTierPrepareResult {
+        var attempt = 0
+        while (true) {
+            attempt += 1
+            val tierResult = try {
+                BookContentProviderRouter.prepareBookContentTierResult(
+                    routeId,
+                    book.toCollBookBean(),
+                    persist = true
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Throwable) {
+                LogUtils.e(error)
+                SourceContentTierPrepareResult.RETRY_LATER
+            }
+            if (tierResult != SourceContentTierPrepareResult.RETRY_LATER) return tierResult
+            delay((OPEN_WHEN_READY_RETRY_DELAY_MS * attempt).coerceAtMost(OPEN_WHEN_READY_MAX_RETRY_DELAY_MS))
+        }
+    }
+
+    internal fun isLatestOpenWhenReady(key: String): Boolean = latestOpenWhenReadyKey == key
+
+    /** Called once the screen handled an event so a replay (e.g. after rotation) cannot act twice. */
+    internal fun consumeOpenWhenReady(event: OpenWhenReadyEvent) {
+        if (latestOpenWhenReadyKey == event.key) latestOpenWhenReadyKey = null
     }
 
     private fun BookSearchResult.toCollBookBean(): CollBookBean {
@@ -622,6 +725,10 @@ class SearchViewModel : ViewModel() {
         private const val CONTENT_TIER_INITIAL_BACKOFF_MS = 2_000L
         private const val CONTENT_TIER_MAX_BACKOFF_MS = 30_000L
         private const val SEARCH_PROGRESS_WAIT_UPDATE_MS = 5_000L
+        private const val KEYWORD_DEBOUNCE_MS = 250L
+        private const val OPEN_WHEN_READY_TIMEOUT_MS = 20_000L
+        private const val OPEN_WHEN_READY_RETRY_DELAY_MS = 1_500L
+        private const val OPEN_WHEN_READY_MAX_RETRY_DELAY_MS = 5_000L
 
         internal fun searchResultsStateKey(books: List<BookSearchResult>): String {
             return books.joinToString("\n") { book ->
@@ -664,36 +771,59 @@ class SearchViewModel : ViewModel() {
             }
         }
 
+        /**
+         * Visible-list merge for progressive search.
+         *
+         * Rows the user can already see keep their relative order (only their fields are upgraded), so the
+         * list does not jump while results stream in. New books are appended, most corroborated first.
+         * The single exception: the first readable book whose title is exactly the query is promoted to
+         * the top once, because that is what the user is looking for.
+         */
         internal fun mergeVisibleSearchResults(
             previous: List<BookSearchResult>,
-            next: List<BookSearchResult>
+            next: List<BookSearchResult>,
+            query: String? = null
         ): List<BookSearchResult> {
-            if (previous.isEmpty()) return rankVisibleSearchResults(next).take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
-            if (next.isEmpty()) return rankVisibleSearchResults(previous).take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
-            val previousByKey = LinkedHashMap<String, BookSearchResult>()
-            previous.forEach { book ->
-                previousByKey[progressiveSearchResultKey(book)] = book
+            if (previous.isEmpty()) {
+                return promoteExactReadableResult(rankVisibleSearchResults(next), query, alreadyPromoted = false)
+                    .take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
             }
-            val nextKeys = next.mapTo(LinkedHashSet()) { book -> progressiveSearchResultKey(book) }
-            if (previousByKey.keys.none { key -> key in nextKeys }) {
-                return rankVisibleSearchResults(previous + next).take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
-            }
-            val merged = ArrayList<BookSearchResult>(previous.size + next.size)
-            val consumed = LinkedHashSet<String>()
+            if (next.isEmpty()) return previous.take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
+            val nextByKey = LinkedHashMap<String, BookSearchResult>()
             next.forEach { book ->
-                val key = progressiveSearchResultKey(book)
-                merged.add(previousByKey[key]?.let { previousBook ->
-                    stableVisibleSearchResult(previousBook, book)
-                } ?: book)
-                consumed.add(key)
+                nextByKey.putIfAbsent(progressiveSearchResultKey(book), book)
             }
+            val previousKeys = HashSet<String>()
+            val merged = ArrayList<BookSearchResult>(previous.size + next.size)
             previous.forEach { oldBook ->
                 val key = progressiveSearchResultKey(oldBook)
-                if (consumed.add(key)) {
-                    merged.add(previousByKey[key] ?: oldBook)
-                }
+                if (!previousKeys.add(key)) return@forEach
+                merged.add(nextByKey[key]?.let { incoming -> stableVisibleSearchResult(oldBook, incoming) } ?: oldBook)
             }
-            return rankVisibleSearchResults(merged).take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
+            val newBooks = nextByKey.filterKeys { key -> key !in previousKeys }.values.toList()
+            merged.addAll(rankVisibleSearchResults(newBooks))
+            return promoteExactReadableResult(
+                books = merged,
+                query = query,
+                alreadyPromoted = previous.any { book -> isExactReadableResult(book, query) }
+            ).take(SEARCH_PROGRESSIVE_VISIBLE_LIMIT)
+        }
+
+        private fun promoteExactReadableResult(
+            books: List<BookSearchResult>,
+            query: String?,
+            alreadyPromoted: Boolean
+        ): List<BookSearchResult> {
+            if (alreadyPromoted || query.isNullOrBlank()) return books
+            val index = books.indexOfFirst { book -> isExactReadableResult(book, query) }
+            if (index <= 0) return books
+            return listOf(books[index]) + books.filterIndexed { position, _ -> position != index }
+        }
+
+        private fun isExactReadableResult(book: BookSearchResult, query: String?): Boolean {
+            val queryKey = normalizeProgressiveSearchToken(query)
+            if (queryKey.isBlank()) return false
+            return book.readingReady && normalizeProgressiveSearchToken(book.title) == queryKey
         }
 
         private fun rankVisibleSearchResults(books: List<BookSearchResult>): List<BookSearchResult> {
@@ -786,6 +916,9 @@ class SearchViewModel : ViewModel() {
         private fun hasSearchResultCover(book: BookSearchResult): Boolean {
             return searchResultCoverScore(book) > 0
         }
+
+        /** Stable identity of a search row (normalized title + author), shared with the list adapter. */
+        internal fun searchResultKey(book: BookSearchResult): String = progressiveSearchResultKey(book)
 
         private fun progressiveSearchResultKey(book: BookSearchResult): String {
             val title = normalizeProgressiveSearchToken(book.title)

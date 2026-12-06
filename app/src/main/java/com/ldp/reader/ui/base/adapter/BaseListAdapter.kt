@@ -32,16 +32,22 @@ abstract class BaseListAdapter<T> : RecyclerView.Adapter<RecyclerView.ViewHolder
         itemHolder.onBind(getItem(position), position)
 
         holder.itemView.setOnClickListener { view ->
-            mClickListener?.onItemClick(view, position)
+            // Resolve the position at click time: incremental (DiffUtil) updates can move an item
+            // without rebinding it, so the bind-time position may be stale.
+            val clickPosition = holder.adapterPosition
+            if (clickPosition == RecyclerView.NO_POSITION) return@setOnClickListener
+            mClickListener?.onItemClick(view, clickPosition)
             itemHolder.onClick()
-            onItemClick(view, position)
+            onItemClick(view, clickPosition)
         }
         holder.itemView.setOnLongClickListener { view ->
+            val clickPosition = holder.adapterPosition
+            if (clickPosition == RecyclerView.NO_POSITION) return@setOnLongClickListener false
             var isClicked = false
             mLongClickListener?.let {
-                isClicked = it.onItemLongClick(view, position)
+                isClicked = it.onItemLongClick(view, clickPosition)
             }
-            onItemLongClick(view, position)
+            onItemLongClick(view, clickPosition)
             isClicked
         }
     }

@@ -15,6 +15,7 @@ import android.widget.ImageView
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -270,7 +271,9 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
                         "route" to bookId.orEmpty()
                     )
                 )
-                ToastUtils.show("这本书还在加载，请稍后再打开")
+                // Prepare this book ahead of the background batch and open it once it is readable.
+                viewModel.requestOpenWhenReady(book)
+                ToastUtils.show("正在为你准备这本书，准备好后会自动打开")
                 return@setOnItemClickListener
             }
             traceSearchUi(
@@ -710,6 +713,31 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
         viewModel.books.observe(this) { books -> finishBooks(books) }
         viewModel.bookSearchProgress.observe(this) { progress -> renderBookSearchProgress(progress) }
         viewModel.bookSearchErrors.observe(this) { errorBooks() }
+        viewModel.preparingKeys.observe(this) { keys -> mSearchAdapter?.updatePreparing(keys) }
+        viewModel.openWhenReady.observe(this) { event -> handleOpenWhenReady(event) }
+    }
+
+    private fun handleOpenWhenReady(event: OpenWhenReadyEvent) {
+        val decision = SearchFlowPolicy.openWhenReadyDecision(
+            outcome = event.outcome,
+            isLatestClickedBook = viewModel.isLatestOpenWhenReady(event.key),
+            screenResumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        )
+        viewModel.consumeOpenWhenReady(event)
+        when (decision) {
+            OpenWhenReadyDecision.OPEN -> {
+                traceSearchUi(
+                    "source_search_ui_result_clicked",
+                    activeBookSearchQuery,
+                    AiBridgeTrace.fields("route" to event.routeId.orEmpty(), "autoOpen" to true, "waitMs" to event.waitMs)
+                )
+                viewModel.cancelActiveBookWork()
+                hideBookSearchProgressBar()
+                startActivity(this, event.routeId)
+            }
+            OpenWhenReadyDecision.SHOW_UNAVAILABLE -> ToastUtils.show("暂时无法打开这本书，可以稍后重试")
+            OpenWhenReadyDecision.IGNORE -> Unit
+        }
     }
 
     private fun finishHotWords(hotWords: List<String>) {
@@ -799,7 +827,7 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
                 "${book.title.orEmpty()}/${book.author.orEmpty()}".traceToken()
             }}"
         )
-        mSearchAdapter!!.refreshItems(books)
+        mSearchAdapter!!.submitBooks(books, viewModel.preparingKeys.value.orEmpty())
         stopSearchLoadingProgress()
         if (books.size == 0) {
             hideBookSearchProgressBar()

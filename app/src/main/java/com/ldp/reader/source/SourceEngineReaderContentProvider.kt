@@ -446,7 +446,7 @@ class SourceEngineReaderContentProvider internal constructor(
         val firstExactCandidateTrace = AtomicReference<SearchSourceRequestTrace?>()
         val firstProgressPublishProfileLogged = AtomicBoolean(false)
         val semaphore = Semaphore(MAX_CONCURRENT_SEARCHES)
-        val sourceWaves = searchSourceTierWaves(sources)
+        val sourceWaves = searchSourceTierWaves(sources, keyword)
         var lastEmittedKey = ""
         var lastExactProgressKey = ""
         var lastBroadProgressCandidateCount = 0
@@ -1023,16 +1023,31 @@ class SourceEngineReaderContentProvider internal constructor(
         )
     }
 
-    private fun searchSourceTierWaves(sources: List<BookSource>): List<SearchSourceWave> {
+    private fun searchSourceTierWaves(sources: List<BookSource>, keyword: String): List<SearchSourceWave> {
         val indexedSources = sources.mapIndexed { index, source ->
             IndexedSearchSource(index, source)
         }
+        // Book-personal sources (proven readable for this exact title) must be searched in the first window,
+        // whatever their static seed tier is; otherwise an early stop after tier 1 can skip them entirely.
+        val personalKeys = sourceQualityRouter.personalWaterfallSourcesForBook(sources, keyword)
+            .mapTo(HashSet()) { source -> searchSourceIdentityKey(source) }
+        val personalSources = indexedSources.filter { indexed ->
+            searchSourceIdentityKey(indexed.source) in personalKeys
+        }
+        val staticSources = indexedSources.filterNot { indexed ->
+            searchSourceIdentityKey(indexed.source) in personalKeys
+        }
         return listOf(1, 2, 3).mapNotNull { tier ->
-            val tierSources = indexedSources.filter { indexed ->
+            val tierSources = staticSources.filter { indexed ->
                 sourceQualityRouter.sourceDebugSnapshot(indexed.source).tier == tier
             }
-            tierSources.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(tier, it) }
+            val waveSources = if (tier == 1) personalSources + tierSources else tierSources
+            waveSources.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(tier, it) }
         }
+    }
+
+    private fun searchSourceIdentityKey(source: BookSource): String {
+        return source.sourceUrl.ifBlank { source.sourceName }
     }
 
     private fun searchTierSettleTimeoutMs(tier: Int): Long {

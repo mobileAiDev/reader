@@ -37,6 +37,18 @@ public class SearchFlowUiContractTest {
     }
 
     @Test
+    public void novelSearchListUpdatesIncrementallyAndDebouncesSuggestions() throws IOException {
+        String activity = readSource("SearchActivity.kt");
+        String viewModel = readSource("SearchViewModel.kt");
+        String adapter = readFile("src/main/java/com/ldp/reader/ui/adapter/SearchBookAdapter.kt");
+
+        assertTrue(activity.contains("mSearchAdapter!!.submitBooks(books"));
+        assertTrue(activity.contains("viewModel.requestOpenWhenReady(book)"));
+        assertTrue(adapter.contains("DiffUtil.calculateDiff"));
+        assertTrue(viewModel.contains("delay(KEYWORD_DEBOUNCE_MS)"));
+    }
+
+    @Test
     public void mediaSearchCancellationReachesTheBlockingRepositoryWork() throws IOException {
         String activity = readSource("SearchActivity.kt");
         String repository = readFile("src/main/java/com/ldp/reader/media/MediaSourceRepository.kt");

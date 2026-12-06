@@ -11,7 +11,9 @@ import com.ldp.reader.ui.image.BookCoverLoader
 /**
  * Created by ldp on 17-6-2.
  */
-class SearchBookHolder : ViewHolderImpl<BookSearchResult>() {
+class SearchBookHolder(
+    private val isPreparing: (BookSearchResult) -> Boolean = { false }
+) : ViewHolderImpl<BookSearchResult>() {
     private lateinit var mIvCover: ImageView
     private lateinit var mTvName: TextView
     private lateinit var mTvBrief: TextView
@@ -33,8 +35,12 @@ class SearchBookHolder : ViewHolderImpl<BookSearchResult>() {
         val details = listOf(book.author, book.desc)
             .map { it?.trim().orEmpty() }
             .filter { it.isNotBlank() }
-        mTvBrief.text = (if (book.readingReady) details else listOf("这本书还在加载") + details)
-            .joinToString(" | ")
+        val status = when {
+            book.readingReady -> null
+            isPreparing(book) -> "正在准备阅读…"
+            else -> "这本书还在加载"
+        }
+        mTvBrief.text = (listOfNotNull(status) + details).joinToString(" | ")
     }
 
     override fun getItemLayoutId(): Int {

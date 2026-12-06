@@ -30,7 +30,44 @@ internal enum class NovelResultClickAction {
     WAIT_FOR_READING_CONTENT
 }
 
+/** Outcome of preparing a clicked, not-yet-readable search result. */
+internal enum class OpenWhenReadyOutcome {
+    READY,
+    EXHAUSTED,
+    TIMEOUT
+}
+
+internal enum class OpenWhenReadyDecision {
+    OPEN,
+    SHOW_UNAVAILABLE,
+    IGNORE
+}
+
 internal object SearchFlowPolicy {
+    /**
+     * What to do when a clicked book finishes (or fails) preparation. Only the latest clicked book of the
+     * current search may auto-open, and only while the search screen is in front.
+     */
+    fun openWhenReadyDecision(
+        outcome: OpenWhenReadyOutcome,
+        isLatestClickedBook: Boolean,
+        screenResumed: Boolean
+    ): OpenWhenReadyDecision {
+        if (!isLatestClickedBook) return OpenWhenReadyDecision.IGNORE
+        return when (outcome) {
+            OpenWhenReadyOutcome.READY -> if (screenResumed) {
+                OpenWhenReadyDecision.OPEN
+            } else {
+                OpenWhenReadyDecision.IGNORE
+            }
+            OpenWhenReadyOutcome.EXHAUSTED,
+            OpenWhenReadyOutcome.TIMEOUT -> if (screenResumed) {
+                OpenWhenReadyDecision.SHOW_UNAVAILABLE
+            } else {
+                OpenWhenReadyDecision.IGNORE
+            }
+        }
+    }
     fun tabStates(activeKind: ReaderMediaKind): List<SearchKindTabState> {
         return ReaderMediaKind.entries.map { kind ->
             SearchKindTabState(kind = kind, selected = kind == activeKind)

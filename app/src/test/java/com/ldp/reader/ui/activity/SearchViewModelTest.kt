@@ -283,7 +283,9 @@ class SearchViewModelTest {
     }
 
     @Test
-    fun visibleSearchResultsRankMoreSourcesFirst() {
+    fun visibleSearchResultsPromoteTheReadableExactTitleFirst() {
+        // V2: visible rows no longer re-sort by source count; the readable exact-title book is the one
+        // allowed exception (this was the original "仙都 shows 仙都传说 first" regression).
         val contained = searchResult(
             routeId = "source://xiandu-contained",
             title = "仙都传说",
@@ -299,7 +301,8 @@ class SearchViewModelTest {
 
         val merged = SearchViewModel.mergeVisibleSearchResults(
             previous = listOf(contained),
-            next = listOf(contained, exact)
+            next = listOf(contained, exact),
+            query = "仙都"
         )
 
         assertEquals(
@@ -307,6 +310,60 @@ class SearchViewModelTest {
             merged.map { it.title to it.author }
         )
         assertEquals(listOf(8, 1), merged.map { it.sourceCount })
+    }
+
+    @Test
+    fun visibleRowsKeepTheirPositionWhenALaterBookHasMoreSources() {
+        val first = searchResult(routeId = "source://a", title = "青山", author = "会说话的肘子", sourceCount = 2)
+        val second = searchResult(routeId = "source://b", title = "青山不改", author = "某作者", sourceCount = 1)
+        val popularNewcomer = searchResult(routeId = "source://c", title = "青山绿水", author = "另一作者", sourceCount = 9)
+        val firstMoreSources = searchResult(routeId = "source://a2", title = "青山", author = "会说话的肘子", sourceCount = 1)
+
+        val merged = SearchViewModel.mergeVisibleSearchResults(
+            previous = listOf(first, second),
+            next = listOf(popularNewcomer, second, firstMoreSources),
+            query = "青山绿"
+        )
+
+        assertEquals(
+            listOf("青山", "青山不改", "青山绿水"),
+            merged.map { it.title }
+        )
+        assertEquals(2, merged.first().sourceCount)
+    }
+
+    @Test
+    fun exactReadableTitleIsPromotedOnlyOnce() {
+        val other = searchResult(routeId = "source://other", title = "诡秘之主同人", author = "甲", sourceCount = 3)
+        val exactPending = searchResult(
+            routeId = "source://exact-pending",
+            title = "诡秘之主",
+            author = "爱潜水的乌贼",
+            readingReady = false
+        )
+        val exactReady = searchResult(routeId = "source://exact-ready", title = "诡秘之主", author = "爱潜水的乌贼")
+
+        val pendingMerge = SearchViewModel.mergeVisibleSearchResults(
+            previous = listOf(other),
+            next = listOf(other, exactPending),
+            query = "诡秘之主"
+        )
+        assertEquals(listOf("诡秘之主同人", "诡秘之主"), pendingMerge.map { it.title })
+
+        val readyMerge = SearchViewModel.mergeVisibleSearchResults(
+            previous = pendingMerge,
+            next = listOf(exactReady),
+            query = "诡秘之主"
+        )
+        assertEquals(listOf("诡秘之主", "诡秘之主同人"), readyMerge.map { it.title })
+
+        val laterNewcomer = searchResult(routeId = "source://new", title = "诡秘之主2", author = "乙", sourceCount = 10)
+        val stableMerge = SearchViewModel.mergeVisibleSearchResults(
+            previous = readyMerge,
+            next = listOf(laterNewcomer),
+            query = "诡秘之主"
+        )
+        assertEquals(listOf("诡秘之主", "诡秘之主同人", "诡秘之主2"), stableMerge.map { it.title })
     }
 
     private fun searchResult(

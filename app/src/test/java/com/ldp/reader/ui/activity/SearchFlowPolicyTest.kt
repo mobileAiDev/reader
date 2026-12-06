@@ -391,4 +391,32 @@ class SearchFlowPolicyTest {
             assertNull(presentation.percent)
         }
     }
+
+    @Test
+    fun openWhenReadyOnlyAutoOpensTheLatestClickedBookWhileTheScreenIsInFront() {
+        assertEquals(
+            OpenWhenReadyDecision.OPEN,
+            SearchFlowPolicy.openWhenReadyDecision(OpenWhenReadyOutcome.READY, isLatestClickedBook = true, screenResumed = true)
+        )
+        assertEquals(
+            OpenWhenReadyDecision.IGNORE,
+            SearchFlowPolicy.openWhenReadyDecision(OpenWhenReadyOutcome.READY, isLatestClickedBook = true, screenResumed = false)
+        )
+        assertEquals(
+            OpenWhenReadyDecision.IGNORE,
+            SearchFlowPolicy.openWhenReadyDecision(OpenWhenReadyOutcome.READY, isLatestClickedBook = false, screenResumed = true)
+        )
+        assertEquals(
+            OpenWhenReadyDecision.SHOW_UNAVAILABLE,
+            SearchFlowPolicy.openWhenReadyDecision(OpenWhenReadyOutcome.EXHAUSTED, isLatestClickedBook = true, screenResumed = true)
+        )
+        assertEquals(
+            OpenWhenReadyDecision.SHOW_UNAVAILABLE,
+            SearchFlowPolicy.openWhenReadyDecision(OpenWhenReadyOutcome.TIMEOUT, isLatestClickedBook = true, screenResumed = true)
+        )
+        assertEquals(
+            OpenWhenReadyDecision.IGNORE,
+            SearchFlowPolicy.openWhenReadyDecision(OpenWhenReadyOutcome.TIMEOUT, isLatestClickedBook = false, screenResumed = true)
+        )
+    }
 }
