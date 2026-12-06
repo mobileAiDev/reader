@@ -77,6 +77,27 @@
             <View style="@style/Ink.Divider.Inset" />
 
             <LinearLayout
+                android:id="@+id/about_version_code_row"
+                style="@style/Ink.Row"
+                android:background="@null"
+                android:clickable="false"
+                android:focusable="false">
+
+                <TextView
+                    style="@style/Ink.Row.Title"
+                    android:layout_width="0dp"
+                    android:layout_weight="1"
+                    android:text="@string/about_version_code_label" />
+
+                <TextView
+                    android:id="@+id/about_version_code"
+                    style="@style/Ink.Row.Value"
+                    android:layout_marginRight="4dp" />
+            </LinearLayout>
+
+            <View style="@style/Ink.Divider.Inset" />
+
+            <LinearLayout
                 style="@style/Ink.Row"
                 android:background="@null"
                 android:clickable="false"

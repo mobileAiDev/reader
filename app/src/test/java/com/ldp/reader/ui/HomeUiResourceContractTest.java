@@ -92,6 +92,9 @@ public class HomeUiResourceContractTest {
         assertNotEquals(0, R.id.reading_stats_week_value);
         assertNotEquals(0, R.layout.activity_about);
         assertNotEquals(0, R.id.about_version);
+        assertNotEquals(0, R.id.about_version_code);
+        assertNotEquals(0, R.id.about_version_row);
+        assertNotEquals(0, R.id.about_version_code_row);
         assertNotEquals(0, R.layout.view_ink_page_header);
         assertNotEquals(0, R.id.ink_header_back);
         assertNotEquals(0, R.id.ink_header_title);

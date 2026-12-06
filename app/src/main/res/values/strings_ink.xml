@@ -30,7 +30,8 @@
     <string name="settings_section_appearance">外观</string>
     <string name="settings_appearance_summary">水墨、现代、书房，以及深色模式</string>
     <string name="about_slogan">一叶墨舟，安静读书</string>
-    <string name="about_version_label">版本</string>
+    <string name="about_version_label">版本名称</string>
+    <string name="about_version_code_label">版本号</string>
     <string name="about_license_label">开源协议</string>
     <string name="about_footer">墨舟 · 为长时间阅读而设计</string>
     <string name="reading_stats_title">阅读时长</string>
