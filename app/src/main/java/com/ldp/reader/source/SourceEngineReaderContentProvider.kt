@@ -147,7 +147,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private val searchRankStageLifecycle: suspend (String, Boolean) -> Unit = { _, _ -> },
     private val searchSourceRequestHardTimeoutMs: Long = SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS,
     private val searchHealthTracker: SourceSearchHealthTracker = SourceSearchHealthTracker(),
-    private val searchValidationHints: SourceSearchValidationHints = SourceSearchValidationHints()
+    private val searchValidationHints: SourceSearchValidationHints = SourceSearchValidationHints(),
+    private val enableLegacyTailProbeOnly: Boolean = false
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -157,6 +158,12 @@ class SourceEngineReaderContentProvider internal constructor(
     private val tailBoundaryLocator = CatalogTailBoundaryLocator(MAX_CATALOG_TAIL_BACKTRACK_CHAPTERS)
     private val catalogTailProbeCache = Collections.synchronizedMap(mutableMapOf<String, CatalogTailProbeResult>())
     private val searchCoverCache = Collections.synchronizedMap(mutableMapOf<String, String>())
+    private val missingCoverCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, Long>(MAX_MISSING_COVER_CACHE_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean =
+                size > MAX_MISSING_COVER_CACHE_ENTRIES
+        }
+    )
     private val searchValidationCache = Collections.synchronizedMap(
         object : LinkedHashMap<String, ValidatedSearchCandidate>(MAX_SEARCH_VALIDATION_CACHE_ENTRIES, 0.75f, true) {
             override fun removeEldestEntry(
@@ -295,8 +302,13 @@ class SourceEngineReaderContentProvider internal constructor(
         key: String?,
         priority: SourceRequestPriority
     ) {
+        val maxWaitMs = when (priority) {
+            SourceRequestPriority.FOREGROUND -> 0L
+            SourceRequestPriority.BACKGROUND -> MAX_BACKGROUND_COROUTINE_IDLE_WAIT_MS
+            SourceRequestPriority.BACKGROUND_LOW -> MAX_BACKGROUND_LOW_COROUTINE_IDLE_WAIT_MS
+        }
         var waitedMs = 0L
-        while (SourceNetworkPriorityGate.higherPriorityCount(priority) > 0) {
+        while (SourceNetworkPriorityGate.higherPriorityCount(priority) > 0 && waitedMs < maxWaitMs) {
             if (waitedMs == 0L) {
                 AiBridgeTrace.event(
                     "source_low_priority_network_wait",
@@ -1080,28 +1092,36 @@ class SourceEngineReaderContentProvider internal constructor(
         )
         traceSearchSourceLatency(keyword, sourceRequestTraces)
         if (progressive) {
-            progressRankGate.runExclusive {
-                val readyOutput = searchOutputForCandidates(
-                    keyword = keyword,
-                    candidateSnapshot = candidateSnapshot,
-                    startedAt = startedAt,
-                    stage = "completed_ready",
-                    rankTimeoutMs = searchProgressGroupsValidationTimeoutMs,
-                    rankMode = SearchRankMode.PROGRESS
-                )
-                val visibleReadyOutput = mergeProgressiveSearchOutput(lastOutput, readyOutput)
-                val readyKey = searchOutputStateKey(visibleReadyOutput)
-                if (visibleReadyOutput.isNotEmpty() && readyKey != lastEmittedKey) {
-                    ensureSourceRequestActive()
-                    lastOutput = visibleReadyOutput
-                    lastEmittedKey = readyKey
-                    AiBridgeTrace.state(
-                        "source_search_completed_ready",
-                        keyword,
-                        "raw_${candidateCount}_count_${visibleReadyOutput.size}" +
-                            "_elapsedMs_${System.currentTimeMillis() - startedAt}"
+            val normalizedQuery = normalizeHint(keyword)
+            val alreadyPublishedExactReady = hasPublishedReadingReadyOutput.get() &&
+                candidateCount == lastReadyRankedCandidateCount &&
+                lastOutput.any { book ->
+                    normalizeHint(book.title.orEmpty()) == normalizedQuery && book.readingReady
+                }
+            if (!alreadyPublishedExactReady) {
+                progressRankGate.runExclusive {
+                    val readyOutput = searchOutputForCandidates(
+                        keyword = keyword,
+                        candidateSnapshot = candidateSnapshot,
+                        startedAt = startedAt,
+                        stage = "completed_ready",
+                        rankTimeoutMs = searchProgressGroupsValidationTimeoutMs,
+                        rankMode = SearchRankMode.PROGRESS
                     )
-                    publishSearchOutput(visibleReadyOutput)
+                    val visibleReadyOutput = mergeProgressiveSearchOutput(lastOutput, readyOutput)
+                    val readyKey = searchOutputStateKey(visibleReadyOutput)
+                    if (visibleReadyOutput.isNotEmpty() && readyKey != lastEmittedKey) {
+                        ensureSourceRequestActive()
+                        lastOutput = visibleReadyOutput
+                        lastEmittedKey = readyKey
+                        AiBridgeTrace.state(
+                            "source_search_completed_ready",
+                            keyword,
+                            "raw_${candidateCount}_count_${visibleReadyOutput.size}" +
+                                "_elapsedMs_${System.currentTimeMillis() - startedAt}"
+                        )
+                        publishSearchOutput(visibleReadyOutput)
+                    }
                 }
             }
         }
@@ -1663,7 +1683,7 @@ class SourceEngineReaderContentProvider internal constructor(
     override suspend fun refreshSearchCovers(
         query: String?,
         books: List<BookSearchResult>
-    ): List<BookSearchResult> = withSourceRequestScope("searchCoverRefresh", query) {
+    ): List<BookSearchResult> = withSourceRequestScope("searchCoverRefresh", query, priority = SourceRequestPriority.BACKGROUND) {
         withContext(activeSourceRequestDispatcher()) {
             if (books.isEmpty()) return@withContext books
             val updated = books.toMutableList()
@@ -1693,10 +1713,14 @@ class SourceEngineReaderContentProvider internal constructor(
                             )
                             return@async index to copySearchResultWithCover(book, cleaned, candidates, refreshedRouteId)
                         }
+                        if (missingCoverCache.containsKey(cacheKey)) return@async null
                         val cover = withTimeoutOrNull(BACKGROUND_COVER_REFRESH_ITEM_TIMEOUT_MS) {
                             findCoverFallback(sourceBook)
                         }
-                        if (!BookCoverUrl.isLikelyImage(cover)) return@async null
+                        if (!BookCoverUrl.isLikelyImage(cover)) {
+                            missingCoverCache[cacheKey] = System.currentTimeMillis()
+                            return@async null
+                        }
                         val cleaned = BookCoverUrl.clean(cover)
                         searchCoverCache[cacheKey] = cleaned
                         val candidates = coverCandidateUrls(
@@ -2945,7 +2969,7 @@ class SourceEngineReaderContentProvider internal constructor(
             SearchRankMode.EXACT_PROGRESS,
             SearchRankMode.READINESS_PROGRESS -> groups.take(MAX_EXACT_PROGRESS_VALIDATION_TITLE_GROUPS)
             SearchRankMode.PROGRESS -> groups.take(MAX_PROGRESS_VALIDATION_TITLE_GROUPS)
-            SearchRankMode.COMPLETED -> groups
+            SearchRankMode.COMPLETED -> groups.take(MAX_COMPLETED_VALIDATION_TITLE_GROUPS)
         }
     }
 
@@ -3797,6 +3821,35 @@ class SourceEngineReaderContentProvider internal constructor(
                     )
                 }
             }
+        } else if (!allowEarlyReturn) {
+            val allPlanned = plannedCandidateBatches.flatMap { batch -> batch.candidates }
+            val primaryCandidates = allPlanned.filter { ranked ->
+                searchRanker.canonicalTitleKey(ranked.book) == titleGroup.titleKey
+            }.ifEmpty { allPlanned }.take(maxValidationCandidates)
+            val subtitleCandidates = allPlanned.filter { ranked ->
+                searchRanker.canonicalTitleKey(ranked.book) != titleGroup.titleKey
+            }
+                .groupBy { ranked -> searchRanker.canonicalTitleKey(ranked.book) }
+                .entries
+                .filter { (subTitle, items) ->
+                    items.uniqueSearchSourceCount() >= FIRST_DISPLAY_TRUSTED_SOURCE_COUNT ||
+                        catalogAliasTitleMayNeedValidation(titleGroup.titleKey, subTitle)
+                }
+                .sortedByDescending { (_, items) -> items.uniqueSearchSourceCount() }
+                .take(MAX_COMPLETED_SUBTITLE_GROUPS)
+                .flatMap { (_, items) -> items.take(MAX_COMPLETED_SUBTITLE_VALIDATION_CANDIDATES) }
+            buildList {
+                addValidationCandidateBatches(
+                    label = "front-tier",
+                    candidates = primaryCandidates,
+                    batchSize = MAX_COMPLETED_VALIDATION_BATCH_SIZE
+                )
+                addValidationCandidateBatches(
+                    label = "subtitle",
+                    candidates = subtitleCandidates,
+                    batchSize = MAX_COMPLETED_VALIDATION_BATCH_SIZE
+                )
+            }
         } else {
             plannedCandidateBatches
         }
@@ -3834,7 +3887,11 @@ class SourceEngineReaderContentProvider internal constructor(
         var pending = mutableSetOf<SearchValidationCandidateTask>()
         try {
             val deadline = System.currentTimeMillis() + SEARCH_TITLE_GROUP_VALIDATION_TIMEOUT_MS
-            for (batch in candidateBatches) {
+            var primaryMergedReady = false
+            for ((batchIndex, batch) in candidateBatches.withIndex()) {
+                if (!allowEarlyReturn && primaryMergedReady && !batch.label.startsWith("subtitle")) {
+                    continue
+                }
                 if (System.currentTimeMillis() >= deadline) break
                 val batchDeadline = minOf(
                     deadline,
@@ -3974,15 +4031,20 @@ class SourceEngineReaderContentProvider internal constructor(
                         "_durationMs_${System.currentTimeMillis() - groupStartedAt}"
                 )
                 if (merged != null && !allowEarlyReturn) {
-                    AiBridgeTrace.event(
-                        "source_search_validation_group_finished",
-                        titleGroup.identityKey.replace('\n', '@'),
-                        "outcome_ready_batch_${batch.label}" +
-                            "_completed_${completed.size}" +
-                            "_merged_${merged.book.name.debugToken()}/${merged.chapterCount}/${merged.validation}" +
-                            "_durationMs_${System.currentTimeMillis() - groupStartedAt}"
-                    )
-                    return@supervisorScope completed.toList()
+                    primaryMergedReady = true
+                    val hasPendingSubtitleBatch = candidateBatches.drop(batchIndex + 1)
+                        .any { remaining -> remaining.label.startsWith("subtitle") }
+                    if (!hasPendingSubtitleBatch) {
+                        AiBridgeTrace.event(
+                            "source_search_validation_group_finished",
+                            titleGroup.identityKey.replace('\n', '@'),
+                            "outcome_ready_batch_${batch.label}" +
+                                "_completed_${completed.size}" +
+                                "_merged_${merged.book.name.debugToken()}/${merged.chapterCount}/${merged.validation}" +
+                                "_durationMs_${System.currentTimeMillis() - groupStartedAt}"
+                        )
+                        return@supervisorScope completed.toList()
+                    }
                 }
             }
             groupRequestScope?.let { cancelSourceRequests(it) }
@@ -4119,9 +4181,15 @@ class SourceEngineReaderContentProvider internal constructor(
         queryKey: String,
         allowEarlyReturn: Boolean
     ): Int {
-        if (!allowEarlyReturn) return Int.MAX_VALUE
-        val sourceCount = titleGroup.candidates.uniqueSearchSourceCount()
         val isExactTitle = titleGroup.titleKey == queryKey
+        if (!allowEarlyReturn) {
+            return if (isExactTitle) {
+                MAX_SEARCH_VALIDATION_CANDIDATES_PER_TITLE
+            } else {
+                MAX_COMPLETED_RELATED_VALIDATION_CANDIDATES_PER_TITLE
+            }
+        }
+        val sourceCount = titleGroup.candidates.uniqueSearchSourceCount()
         return if (isExactTitle && sourceCount >= SEARCH_PROGRESS_EXPANDED_VALIDATION_MIN_SOURCES) {
             MAX_EXPANDED_PROGRESS_SEARCH_VALIDATION_CANDIDATES_PER_TITLE
         } else {
@@ -4287,11 +4355,7 @@ class SourceEngineReaderContentProvider internal constructor(
         candidates: List<RankedSearchBook>,
         allowEarlyReturn: Boolean
     ): List<RankedSearchBook> {
-        return if (allowEarlyReturn) {
-            candidates.distinctBy { ranked -> searchValidationSourceKey(ranked) }
-        } else {
-            candidates
-        }
+        return candidates.distinctBy { ranked -> searchValidationSourceKey(ranked) }
     }
 
     private fun validationCandidatesForTitle(group: List<RankedSearchBook>): List<RankedSearchBook> {
@@ -5668,7 +5732,9 @@ class SourceEngineReaderContentProvider internal constructor(
         sourceBook: SourceBook,
         policy: FallbackSearchPolicy = FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
         globalSearchWhenPersonalBelow: Int = 1,
-        globalSearchNames: List<String> = emptyList()
+        globalSearchNames: List<String> = emptyList(),
+        maxGlobalSources: Int = MAX_DETAIL_FALLBACK_SOURCES,
+        globalTargetCandidates: Int = 0
     ): List<RankedSearchBook> {
         val allSources = sourceProvider()
         val personalSources = personalWaterfallSourcesForBook(allSources, sourceBook)
@@ -5687,7 +5753,9 @@ class SourceEngineReaderContentProvider internal constructor(
             sourceBook = sourceBook,
             sources = globalWaterfallSourcesForBook(allSources, sourceBook),
             stage = "global",
-            searchNames = globalFallbackSearchNames(sourceBook, globalSearchNames)
+            searchNames = globalFallbackSearchNames(sourceBook, globalSearchNames),
+            maxSources = maxGlobalSources,
+            targetCandidates = globalTargetCandidates
         )
         val merged = mergeFallbackCandidates(personalCandidates, globalCandidates)
         AiBridgeTrace.event(
@@ -5732,9 +5800,11 @@ class SourceEngineReaderContentProvider internal constructor(
         sourceBook: SourceBook,
         sources: List<BookSource>,
         stage: String,
-        searchNames: List<String> = listOf(sourceBook.name)
+        searchNames: List<String> = listOf(sourceBook.name),
+        maxSources: Int = MAX_DETAIL_FALLBACK_SOURCES,
+        targetCandidates: Int = 0
     ): List<RankedSearchBook> {
-        val searchSources = sources.take(MAX_DETAIL_FALLBACK_SOURCES)
+        val searchSources = sources.take(maxSources.coerceAtLeast(1))
         val searchQueries = searchNames
             .map { name -> name.trim() }
             .filter { name -> name.isNotBlank() }
@@ -5754,6 +5824,8 @@ class SourceEngineReaderContentProvider internal constructor(
             return emptyList()
         }
         val candidates = Collections.synchronizedList(ArrayList<SearchCandidate>())
+        val acceptedSourceKeys = Collections.synchronizedSet(HashSet<String>())
+        val earlyStopTriggered = AtomicBoolean(false)
         val semaphore = Semaphore(MAX_DETAIL_FALLBACK_CONCURRENT_SEARCHES)
         // The stage runs in its own child request scope so cancelling stage stragglers cannot
         // poison the caller's scope: SourceRequestScope cancellation is permanent, and the
@@ -5762,32 +5834,88 @@ class SourceEngineReaderContentProvider internal constructor(
         val searchScope = CoroutineScope(
             SourceNetworkDispatchers.forScope(stageScope) + SupervisorJob() + sourceRequestContext(stageScope)
         )
+        val watchdogSupervisor = SupervisorJob(coroutineContext[Job])
+        val watchdogScope = CoroutineScope(Dispatchers.Default + watchdogSupervisor)
         try {
-            val jobs = searchSources.flatMapIndexed { sourceIndex, source ->
-                searchQueries.mapIndexed { queryIndex, searchQuery ->
-                    searchScope.async {
-                        semaphore.withPermit {
-                            val search = when (
-                                val value = searchEngine.search(
-                                    sources = listOf(source),
-                                    keyword = searchQuery,
-                                    maxSources = 1,
-                                    maxResultsPerSource = MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE
-                                )
-                            ) {
-                                is EngineResult.Success -> value.value
-                                is EngineResult.Failure -> return@withPermit
+            val jobs = searchSources.mapIndexed { sourceIndex, source ->
+                searchScope.async {
+                    if (earlyStopTriggered.get()) return@async
+                    semaphore.withPermit {
+                        if (earlyStopTriggered.get()) return@withPermit
+                        val itemScope = newSourceRequestScope(
+                            operation = "fallbackSearchSource",
+                            key = sourceLabel(source),
+                            parent = stageScope
+                        )
+                        val itemStartedAt = System.currentTimeMillis()
+                        val finished = AtomicBoolean(false)
+                        val timedOut = AtomicBoolean(false)
+                        val watchdog = watchdogScope.launch {
+                            delay(searchSourceRequestHardTimeoutMs)
+                            if (!finished.get()) {
+                                timedOut.set(true)
+                                cancelSourceRequests(itemScope)
                             }
-                            search.books.take(MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE).forEachIndexed { resultIndex, book ->
-                                if (isSameTitleCandidate(sourceBook, acceptedTitleKeys, book)) {
-                                    candidates.add(
-                                        SearchCandidate(
-                                            book = book,
-                                            sourceIndex = sourceIndex,
-                                            resultIndex = queryIndex * MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE + resultIndex,
-                                            searchQuery = searchQuery
+                        }
+                        var itemCompleted = false
+                        var itemSucceeded = false
+                        var acceptedHere = 0
+                        try {
+                            withContext(sourceRequestContext(itemScope)) {
+                                for ((queryIndex, searchQuery) in searchQueries.withIndex()) {
+                                    if (earlyStopTriggered.get()) break
+                                    val search = when (
+                                        val value = searchEngine.search(
+                                            sources = listOf(source),
+                                            keyword = searchQuery,
+                                            maxSources = 1,
+                                            maxResultsPerSource = MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE
                                         )
-                                    )
+                                    ) {
+                                        is EngineResult.Success -> {
+                                            itemCompleted = true
+                                            itemSucceeded = true
+                                            value.value
+                                        }
+                                        is EngineResult.Failure -> continue
+                                    }
+                                    search.books.take(MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE).forEachIndexed { resultIndex, book ->
+                                        if (isSameTitleCandidate(sourceBook, acceptedTitleKeys, book)) {
+                                            acceptedHere += 1
+                                            candidates.add(
+                                                SearchCandidate(
+                                                    book = book,
+                                                    sourceIndex = sourceIndex,
+                                                    resultIndex = queryIndex * MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE + resultIndex,
+                                                    searchQuery = searchQuery
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            finished.set(true)
+                            watchdog.cancel()
+                            val durationMs = System.currentTimeMillis() - itemStartedAt
+                            val cancelled = !timedOut.get() &&
+                                (itemScope.isCancelledInChain() || coroutineContext[Job]?.isCancelled == true)
+                            recordSearchSourceHealth(
+                                source = source,
+                                completed = itemCompleted,
+                                succeeded = itemSucceeded,
+                                timedOut = timedOut.get(),
+                                cancelled = cancelled,
+                                durationMs = durationMs
+                            )
+                            if (acceptedHere > 0) {
+                                acceptedSourceKeys.add(searchSourceIdentityKey(source))
+                                if (targetCandidates > 0 &&
+                                    acceptedSourceKeys.size >= targetCandidates &&
+                                    earlyStopTriggered.compareAndSet(false, true)
+                                ) {
+                                    cancelSourceRequests(stageScope)
+                                    searchScope.coroutineContext.cancelChildren()
                                 }
                             }
                         }
@@ -5798,6 +5926,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 jobs.awaitAll()
             }
         } finally {
+            watchdogSupervisor.cancel()
             cancelSourceRequests(stageScope)
             searchScope.coroutineContext.cancelChildren()
         }
@@ -6313,7 +6442,23 @@ class SourceEngineReaderContentProvider internal constructor(
     }
 
     private suspend fun findCoverFallback(sourceBook: SourceBook): String? {
-        val candidates = fallbackCandidatesFor(sourceBook).take(MAX_COVER_FALLBACK_CANDIDATES)
+        val waterfall = rememberBookContentWaterfall(sourceBook)
+        val memoryCover = buildList {
+            verifiedBooksSnapshot(waterfall).forEach { resolved ->
+                add(resolved.detail.coverUrl)
+                add(resolved.book.coverUrl)
+            }
+            synchronized(waterfall.candidates) { waterfall.candidates.toList() }.forEach { ranked ->
+                add(ranked.book.coverUrl)
+            }
+        }.map { url -> BookCoverUrl.clean(url) }
+            .firstOrNull { url -> BookCoverUrl.isLikelyImage(url) && inspectCoverUrl(url).usable }
+        if (memoryCover != null) return memoryCover
+        val candidates = fallbackCandidatesFor(
+            sourceBook = sourceBook,
+            maxGlobalSources = MAX_COVER_FALLBACK_SEARCH_SOURCES,
+            globalTargetCandidates = MAX_COVER_FALLBACK_SEARCH_TARGETS
+        ).take(MAX_COVER_FALLBACK_CANDIDATES)
         if (candidates.isEmpty()) return null
         val probeScope = CoroutineScope(activeSourceRequestDispatcher() + SupervisorJob() + activeSourceRequestContext())
         val semaphore = Semaphore(MAX_COVER_FALLBACK_CONCURRENT_PROBES)
@@ -7277,7 +7422,9 @@ class SourceEngineReaderContentProvider internal constructor(
                         sourceBook,
                         FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
                         BOOK_CONTENT_TIER_GLOBAL_SEARCH_PERSONAL_THRESHOLD,
-                        globalSearchNames = globalSearchNames
+                        globalSearchNames = globalSearchNames,
+                        maxGlobalSources = MAX_TIER_GLOBAL_FALLBACK_SOURCES,
+                        globalTargetCandidates = MAX_TIER_GLOBAL_FALLBACK_TARGETS
                     )
                     fillBookContentTierOnce(
                         waterfall,
@@ -7301,7 +7448,9 @@ class SourceEngineReaderContentProvider internal constructor(
                                 sourceBook,
                                 FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
                                 BOOK_CONTENT_TIER_GLOBAL_SEARCH_PERSONAL_THRESHOLD,
-                                globalSearchNames = globalSearchNames
+                                globalSearchNames = globalSearchNames,
+                                maxGlobalSources = MAX_TIER_GLOBAL_FALLBACK_SOURCES,
+                                globalTargetCandidates = MAX_TIER_GLOBAL_FALLBACK_TARGETS
                             )
                             fillBookContentTierOnce(
                                 waterfall,
@@ -9907,13 +10056,17 @@ class SourceEngineReaderContentProvider internal constructor(
         sourceBook: SourceBook,
         policy: FallbackSearchPolicy = FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
         globalSearchWhenPersonalBelow: Int = 1,
-        globalSearchNames: List<String> = emptyList()
+        globalSearchNames: List<String> = emptyList(),
+        maxGlobalSources: Int = MAX_DETAIL_FALLBACK_SOURCES,
+        globalTargetCandidates: Int = 0
     ): BookContentWaterfall {
         val candidates = fallbackCandidatesFor(
             sourceBook,
             policy,
             globalSearchWhenPersonalBelow,
-            globalSearchNames
+            globalSearchNames,
+            maxGlobalSources = maxGlobalSources,
+            globalTargetCandidates = globalTargetCandidates
         )
         return rememberBookContentWaterfall(sourceBook, candidates)
     }
@@ -10243,7 +10396,16 @@ class SourceEngineReaderContentProvider internal constructor(
         sourceBook: SourceBook
     ): List<BookSource> {
         val personalSourceKeys = personalSourceKeysForBook(sources, sourceBook)
-        return sourceQualityRouter.waterfallSources(sources.filterNot { source -> sourceKey(source) in personalSourceKeys })
+        val routed = sourceQualityRouter.waterfallSources(
+            sources.filterNot { source -> sourceKey(source) in personalSourceKeys }
+        )
+        val healthy = routed.filterNot { source ->
+            searchHealthTracker.isCircuitOpen(searchSourceIdentityKey(source))
+        }
+        val pool = if (healthy.isNotEmpty()) healthy else routed.take(MAX_FALLBACK_PROBATION_SOURCES)
+        return pool.sortedBy { source ->
+            searchHealthTracker.orderingPenalty(searchSourceIdentityKey(source))
+        }
     }
 
     private fun personalTierBookNamesFor(sourceBook: SourceBook): List<String> {
@@ -11510,6 +11672,13 @@ class SourceEngineReaderContentProvider internal constructor(
                 method = "reading-light-skip"
             )
         }
+        if (!enableLegacyTailProbeOnly) {
+            return CatalogTailProbeResult(
+                keepUntil = chapters.size,
+                checkedCount = 0,
+                method = "disabled-probe-only"
+            )
+        }
         val cacheKey = tailProbeCacheKey(resolved)
         catalogTailProbeCache[cacheKey]?.let { result -> return result }
         val lock = synchronized(catalogTailProbeLocks) {
@@ -12336,7 +12505,10 @@ class SourceEngineReaderContentProvider internal constructor(
         // A search job parses its response synchronously. Keep a prioritized head wide enough
         // for source consensus without making dozens of rule evaluators compete at once.
         private const val MAX_CONCURRENT_SEARCHES = 16
-        private const val MAX_SEARCH_VALIDATION_CACHE_ENTRIES = 64
+        private const val MAX_SEARCH_VALIDATION_CACHE_ENTRIES = 192
+        private const val MAX_MISSING_COVER_CACHE_ENTRIES = 256
+        private const val MAX_BACKGROUND_COROUTINE_IDLE_WAIT_MS = 10_000L
+        private const val MAX_BACKGROUND_LOW_COROUTINE_IDLE_WAIT_MS = 20_000L
         private const val MAX_REQUEST_CATALOG_MEMO_RECENT = 2
         private const val SEARCH_TIMEOUT_MS = 20_000L
         private const val SEARCH_PROGRESSIVE_TOTAL_TIMEOUT_MS = 180_000L
@@ -12379,7 +12551,12 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val MAX_DETAIL_FALLBACK_SOURCES = 10_000
         private const val MAX_DETAIL_FALLBACK_CANDIDATES = 32
         private const val MAX_DETAIL_FALLBACK_RESULTS_PER_SOURCE = 16
-        private const val MAX_DETAIL_FALLBACK_CONCURRENT_SEARCHES = 48
+        private const val MAX_DETAIL_FALLBACK_CONCURRENT_SEARCHES = 12
+        private const val MAX_FALLBACK_PROBATION_SOURCES = 8
+        private const val MAX_COVER_FALLBACK_SEARCH_SOURCES = 12
+        private const val MAX_COVER_FALLBACK_SEARCH_TARGETS = 6
+        private const val MAX_TIER_GLOBAL_FALLBACK_SOURCES = 36
+        private const val MAX_TIER_GLOBAL_FALLBACK_TARGETS = 16
         // A full detail probe materializes and normalizes the candidate's entire catalog.
         // Keeping dozens of those catalogs live at once can exhaust the native ICU/regex heap
         // before the first fresh candidate is selected.
@@ -12469,11 +12646,16 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val MAX_PREFERRED_TAIL_TRIM_CHAPTERS = 40
         private const val MIN_PREFERRED_READABLE_PERCENT = 92
         private const val MAX_PROGRESS_VALIDATION_TITLE_GROUPS = 8
+        private const val MAX_COMPLETED_VALIDATION_TITLE_GROUPS = 24
+        private const val MAX_COMPLETED_SUBTITLE_GROUPS = 4
+        private const val MAX_COMPLETED_SUBTITLE_VALIDATION_CANDIDATES = 4
         private const val MAX_EXACT_PROGRESS_VALIDATION_TITLE_GROUPS = 1
         private const val MAX_VALIDATION_PER_TITLE = 5
         private const val MAX_VALIDATION_PRIORITY_PER_TITLE = 12
         private const val MAX_VALIDATION_COVER_FALLBACK_PER_TITLE = 3
         private const val MAX_SEARCH_VALIDATION_CANDIDATES_PER_TITLE = 16
+        private const val MAX_COMPLETED_RELATED_VALIDATION_CANDIDATES_PER_TITLE = 8
+        private const val MAX_COMPLETED_VALIDATION_BATCH_SIZE = 6
         private const val MAX_PROGRESS_SEARCH_VALIDATION_CANDIDATES_PER_TITLE = 6
         private const val MAX_EXPANDED_PROGRESS_SEARCH_VALIDATION_CANDIDATES_PER_TITLE = 8
         private const val SEARCH_PROGRESS_EXPANDED_VALIDATION_MIN_SOURCES = 12

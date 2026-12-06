@@ -265,6 +265,59 @@ class SourceNetworkPriorityGateTest {
         }
     }
 
+    @Test
+    fun waitForHigherPriorityIdleBlockingWakesWhenForegroundExits() = runBlocking {
+        SourceNetworkPriorityGate.enterForeground()
+        val waitingStarted = CountDownLatch(1)
+        val woke = CountDownLatch(1)
+        val waiter = Thread {
+            waitingStarted.countDown()
+            SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(SourceRequestPriority.BACKGROUND)
+            woke.countDown()
+        }
+        try {
+            waiter.start()
+            assertTrue(waitingStarted.await(1, TimeUnit.SECONDS))
+            Thread.sleep(20)
+            assertEquals(1, woke.count)
+
+            val exitedAt = System.currentTimeMillis()
+            SourceNetworkPriorityGate.exitForeground()
+            assertTrue(woke.await(1, TimeUnit.SECONDS))
+            val wakeupMs = System.currentTimeMillis() - exitedAt
+            assertTrue("expected prompt notifyAll wakeup, got ${wakeupMs}ms", wakeupMs < 500)
+        } finally {
+            SourceNetworkPriorityGate.exitForeground()
+            waiter.join(1_000)
+        }
+    }
+
+    @Test
+    fun cancelledScopeAbortsWaitForHigherPriorityIdleBlockingImmediately() {
+        val fetcher = OkHttpSourceEngineFetcher(
+            connectTimeoutMillis = 1_000,
+            readTimeoutMillis = 10_000
+        )
+        val backgroundScope = SourceRequestScope(
+            id = 3,
+            name = "cancelled-wait",
+            priority = SourceRequestPriority.BACKGROUND
+        )
+        SourceNetworkPriorityGate.enterForeground()
+        fetcher.cancel(backgroundScope)
+        try {
+            val failure = runCatching {
+                SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(
+                    SourceRequestPriority.BACKGROUND,
+                    backgroundScope
+                )
+            }
+            assertTrue(failure.exceptionOrNull() is IOException)
+        } finally {
+            SourceNetworkPriorityGate.exitForeground()
+        }
+    }
+
     private class ScriptedCalls {
         private val requests = CopyOnWriteArrayList<Request>()
         val firstAccepted = CountDownLatch(1)

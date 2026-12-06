@@ -250,7 +250,9 @@ class SearchViewModel : ViewModel() {
                     "${book.title.orEmpty()}/${book.author.orEmpty()}".traceToken()
                 }}"
             )
-            refreshSearchCovers(query, visibleBooks, requestVersion)
+            if (final && visibleBooks.take(SEARCH_COVER_CHECK_LIMIT).any { book -> !hasSearchResultCover(book) }) {
+                refreshSearchCovers(query, visibleBooks, requestVersion)
+            }
             startSearchContentTierFill(query, visibleBooks, requestVersion)
             publishBookSearchProgress(query, visibleBooks.size, requestVersion, final)
         }
@@ -707,6 +709,7 @@ class SearchViewModel : ViewModel() {
         private const val SEARCH_TIER_BACKGROUND_TIMEOUT_MS = 180_000L
         private const val CONTENT_TIER_BACKGROUND_START_DELAY_MS = 1_500L
         private const val SEARCH_PROGRESS_WAIT_UPDATE_MS = 5_000L
+        private const val SEARCH_COVER_CHECK_LIMIT = 8
         private const val KEYWORD_DEBOUNCE_MS = 250L
         private const val OPEN_WHEN_READY_TIMEOUT_MS = 20_000L
 

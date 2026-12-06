@@ -13,6 +13,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.nio.charset.Charset
 import java.util.Collections
 import java.util.Locale
@@ -409,6 +410,8 @@ private data class SourceNetworkSlowSample(
 
 internal object SourceNetworkPriorityGate {
     private const val BACKGROUND_POLL_INTERVAL_MS = 200L
+    private const val MAX_BACKGROUND_IDLE_WAIT_MS = 10_000L
+    private const val MAX_BACKGROUND_LOW_IDLE_WAIT_MS = 20_000L
     private const val NETWORK_SLOT_CANCEL_POLL_INTERVAL_MS = 25L
     private const val GLOBAL_MAX_CONCURRENT_REQUESTS = 48
     private const val LOW_PRIORITY_MAX_CONCURRENT_REQUESTS = 16
@@ -417,13 +420,19 @@ internal object SourceNetworkPriorityGate {
     private val globalNetworkPermits = Semaphore(GLOBAL_MAX_CONCURRENT_REQUESTS, true)
     private val lowPriorityPermits = Semaphore(LOW_PRIORITY_MAX_CONCURRENT_REQUESTS, true)
     private val backgroundPreemptors = CopyOnWriteArrayList<(SourceRequestPriority) -> Int>()
+    private val priorityMonitor = Object()
 
     fun enterForeground() {
         foregroundRequests.incrementAndGet()
     }
 
     fun exitForeground() {
-        foregroundRequests.updateAndGet { value -> (value - 1).coerceAtLeast(0) }
+        val remaining = foregroundRequests.updateAndGet { value -> (value - 1).coerceAtLeast(0) }
+        if (remaining == 0) {
+            synchronized(priorityMonitor) {
+                priorityMonitor.notifyAll()
+            }
+        }
     }
 
     fun foregroundCount(): Int {
@@ -456,7 +465,12 @@ internal object SourceNetworkPriorityGate {
     }
 
     fun exitBackground() {
-        backgroundRequests.updateAndGet { value -> (value - 1).coerceAtLeast(0) }
+        val remaining = backgroundRequests.updateAndGet { value -> (value - 1).coerceAtLeast(0) }
+        if (remaining == 0) {
+            synchronized(priorityMonitor) {
+                priorityMonitor.notifyAll()
+            }
+        }
     }
 
     fun acquireNetworkSlot(scope: SourceRequestScope?, priority: SourceRequestPriority): SourceNetworkPermitWait {
@@ -490,13 +504,31 @@ internal object SourceNetworkPriorityGate {
         globalNetworkPermits.release()
     }
 
-    fun acquireLowPrioritySlot(priority: SourceRequestPriority = SourceRequestPriority.BACKGROUND) {
+    fun acquireLowPrioritySlot(
+        priority: SourceRequestPriority = SourceRequestPriority.BACKGROUND,
+        scope: SourceRequestScope? = null
+    ) {
         while (true) {
-            waitForHigherPriorityIdleBlocking(priority)
-            lowPriorityPermits.acquire()
-            if (higherPriorityCount(priority) == 0) return
+            waitForHigherPriorityIdleBlocking(priority, scope)
+            if (scope?.isCancelledInChain() == true) {
+                throw IOException("Source request scope cancelled while acquiring low-priority slot.")
+            }
+            val acquired = try {
+                lowPriorityPermits.tryAcquire(NETWORK_SLOT_CANCEL_POLL_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Interrupted while acquiring low-priority slot.").apply {
+                    initCause(error)
+                }
+            }
+            if (!acquired) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw InterruptedIOException("Interrupted while acquiring low-priority slot.")
+                }
+                continue
+            }
+            if (higherPriorityCount(priority) == 0 && scope?.isCancelledInChain() != true) return
             lowPriorityPermits.release()
-            Thread.sleep(BACKGROUND_POLL_INTERVAL_MS)
         }
     }
 
@@ -508,9 +540,46 @@ internal object SourceNetworkPriorityGate {
         waitForHigherPriorityIdleBlocking(SourceRequestPriority.BACKGROUND)
     }
 
-    fun waitForHigherPriorityIdleBlocking(priority: SourceRequestPriority) {
+    fun waitForHigherPriorityIdleBlocking(
+        priority: SourceRequestPriority,
+        scope: SourceRequestScope? = null
+    ) {
+        val maxWaitMs = maxIdleWaitMs(priority)
+        if (maxWaitMs <= 0L) return
+        val deadline = System.currentTimeMillis() + maxWaitMs
         while (higherPriorityCount(priority) > 0) {
-            Thread.sleep(BACKGROUND_POLL_INTERVAL_MS)
+            if (scope?.isCancelledInChain() == true) {
+                throw IOException("Source request scope cancelled while waiting for higher-priority idle.")
+            }
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedIOException("Interrupted while waiting for higher-priority idle.")
+            }
+            val remainingMs = deadline - System.currentTimeMillis()
+            if (remainingMs <= 0L) {
+                throw InterruptedIOException(
+                    "Timed out after ${maxWaitMs}ms waiting for higher-priority idle (priority=$priority)."
+                )
+            }
+            try {
+                synchronized(priorityMonitor) {
+                    if (higherPriorityCount(priority) > 0) {
+                        priorityMonitor.wait(remainingMs.coerceAtMost(BACKGROUND_POLL_INTERVAL_MS))
+                    }
+                }
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Interrupted while waiting for higher-priority idle.").apply {
+                    initCause(error)
+                }
+            }
+        }
+    }
+
+    private fun maxIdleWaitMs(priority: SourceRequestPriority): Long {
+        return when (priority) {
+            SourceRequestPriority.FOREGROUND -> 0L
+            SourceRequestPriority.BACKGROUND -> MAX_BACKGROUND_IDLE_WAIT_MS
+            SourceRequestPriority.BACKGROUND_LOW -> MAX_BACKGROUND_LOW_IDLE_WAIT_MS
         }
     }
 
@@ -528,6 +597,9 @@ internal object SourceNetworkPriorityGate {
             lowPriorityPermits.release()
         }
         backgroundPreemptors.clear()
+        synchronized(priorityMonitor) {
+            priorityMonitor.notifyAll()
+        }
     }
 
     fun higherPriorityCount(priority: SourceRequestPriority): Int {
@@ -739,7 +811,7 @@ internal class OkHttpSourceEngineFetcher(
                 }
                 if (lowPriority) {
                     val lowPriorityStartedAt = System.currentTimeMillis()
-                    SourceNetworkPriorityGate.acquireLowPrioritySlot(priority)
+                    SourceNetworkPriorityGate.acquireLowPrioritySlot(priority, scope)
                     lowPriorityWaitMs = System.currentTimeMillis() - lowPriorityStartedAt
                     lowPrioritySlot = true
                 }
@@ -782,7 +854,7 @@ internal class OkHttpSourceEngineFetcher(
                 errorName = error.javaClass.simpleName
                 val failedCall = call
                 if (failedCall != null && lowPriority && preemptedCalls.remove(failedCall)) {
-                    SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority)
+                    SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority, scope)
                     if (scope?.isCancelledInChain() != true) {
                         continue
                     }
