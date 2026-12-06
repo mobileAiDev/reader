@@ -1508,6 +1508,126 @@ class SourceEngineReaderContentProviderTest {
     }
 
     @Test
+    fun persistedTitleMismatchHintSkipsRevalidatingThatCandidateInTheNextSearch() = runBlocking {
+        val goodA = changduSource("提示可信源A", "https://hint-good-a.example")
+        val goodB = changduSource("提示可信源B", "https://hint-good-b.example")
+        val mismatch = changduSource("提示错书源", "https://hint-mismatch.example")
+        val sources = listOf(goodA, goodB, mismatch)
+        val mismatchSearch = "${mismatch.sourceUrl}/modules/article/search.php"
+        val responses = trustedBookFixture(goodA.sourceUrl, "玄鉴仙族", "季越人", "第1497章 庙语", 1_497) +
+            trustedBookFixture(goodB.sourceUrl, "玄鉴仙族", "季越人", "第1497章 庙语", 1_497) +
+            trustedBookFixture(mismatch.sourceUrl, "玄鉴仙族", "季越人", "第1497章 庙语", 1_497) +
+            trustedBookFixture(mismatch.sourceUrl, "完全不同的书", "别人", "第9章 别的", 9)
+                .filterKeys { url -> url != mismatchSearch }
+        val mismatchDetailFetches = AtomicInteger(0)
+        val engine = LegadoSourceEngine(
+            MapFetcher(responses, onFetch = { url ->
+                if (url == "${mismatch.sourceUrl}/books/1/") mismatchDetailFetches.incrementAndGet()
+            })
+        )
+        val hintStorage = InMemorySourceSearchValidationHintStorage()
+        fun provider() = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { sources },
+            sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
+            searchValidationHints = SourceSearchValidationHints(storage = hintStorage)
+        )
+
+        provider().searchBooks("玄鉴仙族")
+        val firstSearchFetches = mismatchDetailFetches.get()
+        // A fresh provider (empty in-memory cache) simulates a later app session sharing persisted hints.
+        provider().searchBooks("玄鉴仙族")
+
+        assertTrue("the mismatching candidate must be validated in the first search", firstSearchFetches > 0)
+        assertEquals(
+            "a persisted title-mismatch hint must skip re-validating the candidate",
+            firstSearchFetches,
+            mismatchDetailFetches.get()
+        )
+    }
+
+    @Test
+    fun persistedPositiveHintPrioritizesCandidateValidationAheadOfUnhintedHigherPrioritySource() = runBlocking {
+        val highSource = changduSource("55读书", "https://pos-high.example")
+        val hintedSource = changduSource("普通提示源", "https://pos-hinted.example")
+        val mirrorSource = changduSource("普通镜像源", "https://pos-mirror.example")
+        val warmupSources = listOf(hintedSource, mirrorSource)
+        val engine = LegadoSourceEngine(
+            MapFetcher(
+                trustedBookFixture(highSource.sourceUrl, "玄鉴仙族", "季越人", "第1497章 庙语", 1_497) +
+                    trustedBookFixture(hintedSource.sourceUrl, "玄鉴仙族", "季越人", "第1497章 庙语", 1_497) +
+                    trustedBookFixture(mirrorSource.sourceUrl, "玄鉴仙族", "季越人", "第1497章 庙语", 1_497)
+            )
+        )
+        val hintStorage = InMemorySourceSearchValidationHintStorage()
+        val warmupProvider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { warmupSources },
+            sourceFinder = { sourceUrl -> warmupSources.first { it.sourceUrl == sourceUrl } },
+            searchValidationHints = SourceSearchValidationHints(storage = hintStorage)
+        )
+
+        warmupProvider.searchBooks("玄鉴仙族")
+
+        val allSources = listOf(highSource, hintedSource, mirrorSource)
+        val freshProvider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { allSources },
+            sourceFinder = { sourceUrl -> allSources.first { it.sourceUrl == sourceUrl } },
+            searchValidationHints = SourceSearchValidationHints(storage = hintStorage)
+        )
+        val highCandidate = rankedSearchBook(
+            sourceName = highSource.sourceName,
+            sourceUrl = highSource.sourceUrl,
+            title = "玄鉴仙族",
+            author = "季越人",
+            score = 20_000,
+            sourceIndex = 0
+        )
+        val hintedCandidate = rankedSearchBook(
+            sourceName = hintedSource.sourceName,
+            sourceUrl = hintedSource.sourceUrl,
+            title = "玄鉴仙族",
+            author = "季越人",
+            score = 10_000,
+            sourceIndex = 10
+        )
+        val method = freshProvider.javaClass.getDeclaredMethod(
+            "orderedValidationCandidatesForTitle",
+            List::class.java,
+            Integer.TYPE,
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            java.lang.Boolean.TYPE
+        )
+        method.isAccessible = true
+
+        @Suppress("UNCHECKED_CAST")
+        val ordered = method.invoke(
+            freshProvider,
+            listOf(highCandidate, hintedCandidate),
+            2,
+            "玄鉴仙族",
+            "季越人",
+            "玄鉴仙族",
+            true
+        ) as List<RankedSearchBook>
+
+        assertEquals(
+            "positively hinted candidate should validate before unhinted higher-priority source",
+            listOf(hintedSource.sourceUrl, highSource.sourceUrl),
+            ordered.map { it.book.source.sourceUrl }
+        )
+    }
+
+    @Test
     fun searchBooksPublishesCatalogVerifiedResultWhenTailProbeIsSlow() = runBlocking {
         val sourceA = changduSource("目录可信源A", "https://catalog-tail-slow-a.example")
         val sourceB = changduSource("目录可信源B", "https://catalog-tail-slow-b.example")

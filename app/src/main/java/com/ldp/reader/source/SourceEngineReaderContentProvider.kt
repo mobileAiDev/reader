@@ -146,7 +146,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private val searchProgressPollIntervalMs: Long = SEARCH_PROGRESS_POLL_INTERVAL_MS,
     private val searchRankStageLifecycle: suspend (String, Boolean) -> Unit = { _, _ -> },
     private val searchSourceRequestHardTimeoutMs: Long = SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS,
-    private val searchHealthTracker: SourceSearchHealthTracker = SourceSearchHealthTracker()
+    private val searchHealthTracker: SourceSearchHealthTracker = SourceSearchHealthTracker(),
+    private val searchValidationHints: SourceSearchValidationHints = SourceSearchValidationHints()
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -4296,6 +4297,7 @@ class SourceEngineReaderContentProvider internal constructor(
                     targetAuthor,
                     normalizedQuery
                 ),
+                hasPositiveHint = searchValidationHints.hasFreshPositive(searchValidationCacheKey(ranked.book)),
                 sourcePriority = sourcePriorityIndex(ranked.book.source, ranked.book.name),
                 score = ranked.score,
                 sourceIndex = ranked.sourceIndex,
@@ -4305,6 +4307,7 @@ class SourceEngineReaderContentProvider internal constructor(
             )
         }.sortedWith(
             compareBy<SearchValidationOrderSnapshot> { snapshot -> snapshot.identityPriority }
+                .thenByDescending { snapshot -> snapshot.hasPositiveHint }
                 .thenBy { snapshot -> snapshot.sourcePriority }
                 .thenByDescending { snapshot -> snapshot.score }
                 .thenBy { snapshot -> snapshot.sourceIndex }
@@ -4465,6 +4468,19 @@ class SourceEngineReaderContentProvider internal constructor(
                 )
                 return@withLock rebaseValidatedSearchCandidate(cached, ranked, authorConsensus)
             }
+            if (!displayPreviewOnly) {
+                searchValidationHints.freshNegative(cacheKey)?.let { validation ->
+                    AiBridgeTrace.event(
+                        "source_search_validation_hint_skip",
+                        ranked.book.name,
+                        AiBridgeTrace.fields(
+                            "source" to sourceLabel(ranked.book).debugToken(),
+                            "validation" to validation
+                        )
+                    )
+                    return@withLock negativeHintValidatedSearchCandidate(ranked, authorConsensus, validation)
+                }
+            }
             val validated = validateSearchCandidateUncached(
                 ranked,
                 authorConsensus,
@@ -4473,11 +4489,18 @@ class SourceEngineReaderContentProvider internal constructor(
                 displayPreviewOnly,
                 skipInlineTailProbe
             )
+            val requestActive = coroutineContext[Job]?.isActive != false &&
+                currentSourceRequestScope()?.isCancelledInChain() != true
             if (!displayPreviewOnly && !skipInlineTailProbe && validated.cacheableSearchValidation()) {
-                val requestActive = coroutineContext[Job]?.isActive != false &&
-                    currentSourceRequestScope()?.isCancelledInChain() != true
                 if (requestActive) {
                     searchValidationCache[cacheKey] = validated
+                }
+            }
+            if (!displayPreviewOnly && requestActive) {
+                if (validated.validation in SourceSearchValidationHints.NEGATIVE_VALIDATIONS) {
+                    searchValidationHints.recordNegative(cacheKey, validated.validation)
+                } else if (searchCatalogValidated(validated.chapterCount, validated.validation)) {
+                    searchValidationHints.recordPositive(cacheKey, validated.validation, validated.chapterCount)
                 }
             }
             validated
@@ -4493,7 +4516,9 @@ class SourceEngineReaderContentProvider internal constructor(
         skipInlineTailProbe: Boolean = false
     ): ValidatedSearchCandidate {
         val validationStartedAt = System.currentTimeMillis()
-        val fallback = fallbackValidatedSearchCandidate(ranked, authorConsensus)
+        // Lazy: building the fallback records "unvalidated" quality evidence, which must only happen when the
+        // fallback is actually the outcome (it used to be recorded for every validation, successful or not).
+        val fallback by lazy { fallbackValidatedSearchCandidate(ranked, authorConsensus) }
         val validated = withTimeoutOrNull(searchValidationTimeoutMs) {
             val detailStartedAt = System.currentTimeMillis()
             val detailResult = if (displayPreviewOnly) {
@@ -4831,6 +4856,40 @@ class SourceEngineReaderContentProvider internal constructor(
     private fun ValidatedSearchCandidate.cacheableSearchValidation(): Boolean {
         return validation != "unvalidated" &&
             validation != SEARCH_DETAIL_DISPLAY_PREVIEW_VALIDATION
+    }
+
+    /**
+     * Same outcome a fresh failed validation would produce (see validateSearchCandidateUncached), rebuilt from a
+     * persisted negative hint. Quality evidence is not recorded again: the failure was already counted once.
+     */
+    private fun negativeHintValidatedSearchCandidate(
+        ranked: RankedSearchBook,
+        authorConsensus: Int,
+        validation: String
+    ): ValidatedSearchCandidate {
+        val hasCoverUrl = BookCoverUrl.isLikelyImage(ranked.book.coverUrl)
+        val unvalidatedScore = ranked.score - UNVALIDATED_RESULT_PENALTY + sourceQualityRouter.routeScoreBoost(ranked.book)
+        return ValidatedSearchCandidate(
+            ranked = ranked,
+            book = ranked.book,
+            score = when (validation) {
+                "detail-title-mismatch" -> 0
+                else -> unvalidatedScore - DETAIL_FAILURE_PENALTY
+            },
+            chapterCount = 0,
+            freshnessHint = 0,
+            duplicateCount = 0,
+            coverQuality = if (hasCoverUrl) {
+                CoverQuality(true, MIN_COVER_WIDTH, MIN_COVER_HEIGHT, "url-only")
+            } else {
+                CoverQuality(false, 0, 0, "unvalidated")
+            },
+            authorConsensus = authorConsensus,
+            validation = validation,
+            resolved = null,
+            pageCatalog = false,
+            coverCandidates = coverCandidateUrls(ranked.book.coverUrl)
+        )
     }
 
     private fun fallbackValidatedSearchCandidate(
@@ -11943,6 +12002,7 @@ class SourceEngineReaderContentProvider internal constructor(
     private data class SearchValidationOrderSnapshot(
         val ranked: RankedSearchBook,
         val identityPriority: Int,
+        val hasPositiveHint: Boolean = false,
         val sourcePriority: Int,
         val score: Int,
         val sourceIndex: Int,
@@ -12240,7 +12300,7 @@ class SourceEngineReaderContentProvider internal constructor(
         // A search job parses its response synchronously. Keep a prioritized head wide enough
         // for source consensus without making dozens of rule evaluators compete at once.
         private const val MAX_CONCURRENT_SEARCHES = 16
-        private const val MAX_SEARCH_VALIDATION_CACHE_ENTRIES = 16
+        private const val MAX_SEARCH_VALIDATION_CACHE_ENTRIES = 64
         private const val MAX_REQUEST_CATALOG_MEMO_RECENT = 2
         private const val SEARCH_TIMEOUT_MS = 20_000L
         private const val SEARCH_PROGRESSIVE_TOTAL_TIMEOUT_MS = 180_000L
