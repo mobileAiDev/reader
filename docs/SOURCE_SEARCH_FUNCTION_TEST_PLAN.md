@@ -145,6 +145,32 @@ For every P0/P1 UI search:
 - Rapidly starting a second search should emit cancellation for the old query
   and must not show stale results from the old query.
 
+### V2 Waterfall Assertions
+
+- **Lane dispatch & hard request timeout**: `source_search_tier_wave_started`
+  unlocks static lanes via `reason_initial`, `reason_ratio`, or `reason_wait`
+  without cancelling healthy in-flight requests; stuck sockets abort via
+  `source_search_request_timeout` at `9_000ms` so `source_search_summary`
+  emits cleanly instead of stalling past `120s`.
+- **Health tracking & 1-failure reorder**: After repeated consecutive
+  failures/timeouts (`FAILURE_THRESHOLD = 3`), `source_search_health_window`
+  shows broken sources opened (`open > 0`) and isolated into the capped
+  probation lane (`tier=4`) behind healthy sources; even a single prior
+  failure demotes a slow/dead source within its lane on the next search.
+- **Validation hint reuse**: `source_search_validation_hint_skip` skips
+  candidates with recent negative validation hints (`detail-title-mismatch` /
+  `detail-failed`), while positive hints prioritize proven readable candidates
+  within the same title group.
+- **Fixed visible order & click-to-prepare**: Progressive
+  `source_search_ui_publish` updates append newcomer books without reordering
+  already-shown rows (apart from a single promotion of the first exact readable
+  match when ready). Clicking an unready item shows preparing state (`正在准备阅读…`)
+  and auto-opens as soon as readiness succeeds.
+- **Background `contentTier` priority isolation**: Only `CLICKED` book
+  preparation runs at `SourceRequestPriority.FOREGROUND`; `VISIBLE_TOP`,
+  `VISIBLE`, and `OFFSCREEN` pre-fetch run at `SourceRequestPriority.BACKGROUND`
+  so search and validation foreground threads are never starved.
+
 For detail/catalog entry on safe samples:
 
 - Opening the first displayed result reaches detail without crash.
