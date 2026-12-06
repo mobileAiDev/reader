@@ -73,7 +73,13 @@ class V8PsbmtDetector(
         val support = V8Support(semanticSpace, identitySketch, config)
         val calibration = calibrateReference(support, semanticSpace.referenceWindows)
         val currentWindows = indexedWindows(current.body)
-            .map { window -> window.withSupport(support.membership(window.text), support.identity(window.text)) }
+            .map { window ->
+                window.withSupport(
+                    support = support.membership(window.text),
+                    identity = support.identity(window.text),
+                    semantic = support.semantic(window.text)
+                )
+            }
         val future = buildFutureEvidence(futureTexts, support, calibration)
         val candidates = scanCandidates(current.body, currentWindows, support, calibration, future)
         val whole = wholeChapter(currentWindows, future, calibration, support)
@@ -121,39 +127,75 @@ class V8PsbmtDetector(
 
             val suffixText = text.substring(offset, min(text.length, offset + config.maxFragmentChars))
             val suffixSupports = postWindows.map { window -> window.support }
+            val suffixSemantics = postWindows.map { window -> window.semantic }
             val suffixIdentities = postWindows.map { window -> window.identity }
             val suffixMedian = suffixSupports.median()
+            val suffixSemanticMedian = suffixSemantics.median()
+            val suffixIdentityMedian = suffixIdentities.median()
             val suffixLowRatio = suffixSupports.count { value -> value < calibration.lowThreshold }
                 .toDouble() / suffixSupports.size.coerceAtLeast(1)
+            val suffixSemanticLowRatio = suffixSemantics.count { value -> value < calibration.semanticLowThreshold }
+                .toDouble() / suffixSemantics.size.coerceAtLeast(1)
             val longestLowRun = suffixSupports.longestRun { value -> value < calibration.lowThreshold }
-            val suffixIdentityLowRatio = suffixIdentities.count { value -> value < config.identityLowThreshold }
+            val suffixIdentityLowRatio = suffixIdentities.count { value -> value < calibration.identityLowThreshold }
                 .toDouble() / suffixIdentities.size.coerceAtLeast(1)
             val futureSupport = future.suffixSupport(postWindows, support)
             val futureIdentitySupport = future.suffixIdentitySupport(postWindows)
             val localRupture = localRupture(text, offset)
             val suffixRepeatRatio = v8RepeatedNgramRatio(suffixText)
-            val fragmentTail = offset <= config.maxFragmentOffset &&
+            val rawFragmentTail = offset <= config.maxFragmentOffset &&
                 suffixText.length >= config.minFragmentChars &&
                 suffixRepeatRatio <= config.fragmentRepeatRatio &&
                 localRupture >= config.fragmentLocalRupture &&
                 !isDialogueContinuationSplit(text, offset)
-            val futureRescue = future.trusted &&
-                futureSupport >= config.futureRescueThreshold &&
+            val postOffsetDiverges = suffixLowRatio >= config.fragmentCorroborationLowRatio ||
+                suffixSemanticMedian < calibration.semanticLowThreshold ||
+                (calibration.identityReliable &&
+                    suffixIdentityLowRatio >= config.fragmentCorroborationIdentityLowRatio &&
+                    suffixIdentityMedian < calibration.identityLowThreshold)
+            val fragmentTail = rawFragmentTail && postOffsetDiverges
+            val futureRescue = isFutureRescue(future, futureSupport, futureIdentitySupport, calibration) &&
                 !(fragmentTail && future.fragmentRisk)
             val tailRisk = !future.trusted &&
                 future.available &&
                 futureSupport >= config.tailClusterFutureThreshold &&
-                futureIdentitySupport >= config.tailClusterFutureIdentityThreshold &&
-                (suffixLowRatio >= config.tailClusterLowRatio ||
-                    suffixIdentityLowRatio >= config.tailClusterIdentityLowRatio)
+                (
+                    futureSupport > suffixSemanticMedian + config.tailClusterSemanticGain ||
+                        (calibration.identityReliable &&
+                            futureIdentitySupport >= calibration.futureIdentityThreshold &&
+                            suffixIdentityMedian < calibration.identityLowThreshold)
+                    ) &&
+                (
+                    suffixLowRatio >= config.tailClusterLowRatio ||
+                        (suffixSemanticLowRatio >= config.tailClusterLowRatio &&
+                            (!calibration.identityReliable || suffixIdentityLowRatio >= config.tailClusterIdentityLowRatio))
+                    )
             val suffixSafe = suffixLowRatio <= config.safeSuffixLowRatio &&
                 suffixMedian >= calibration.lowThreshold &&
                 (futureRescue || suffixMedian >= calibration.normalThreshold)
             val persistentLow = suffixLowRatio >= config.wrongSuffixLowRatio &&
                 longestLowRun >= config.wrongLongestLowRun
             val suffixAbsolutelyLow = suffixMedian < calibration.lowThreshold && persistentLow
+            val suffixDualStrongLow = postWindows.size >= 2 &&
+                suffixSemanticMedian < calibration.semanticNormalThreshold &&
+                suffixSemanticLowRatio >= config.wrongSuffixSemanticLowRatio &&
+                calibration.identityReliable &&
+                suffixIdentityMedian < calibration.identityLowThreshold &&
+                suffixIdentityLowRatio >= config.wrongSuffixIdentityLowRatio &&
+                (!future.trusted || futureIdentitySupport < calibration.futureIdentityThreshold)
+            val dualStrongWrong = calibration.semanticMedian >= config.minDualWrongSemanticMedian && (
+                suffixDualStrongLow ||
+                    (suffixAbsolutelyLow && (!calibration.identityReliable || suffixIdentityLowRatio >= config.wrongSuffixIdentityLowRatio)) ||
+                    (fragmentTail &&
+                        suffixSemanticMedian < calibration.semanticNormalThreshold &&
+                        (!calibration.identityReliable ||
+                            (suffixIdentityMedian < calibration.identityLowThreshold &&
+                                suffixIdentityLowRatio >= config.wrongSuffixIdentityLowRatio)) &&
+                        (!future.trusted || futureIdentitySupport < calibration.futureIdentityThreshold))
+                )
             val needsPrefixSemantic = !futureRescue && !tailRisk && !suffixSafe && (
                 suffixAbsolutelyLow ||
+                    suffixDualStrongLow ||
                     fragmentTail ||
                     (
                         offset <= config.maxFragmentOffset &&
@@ -207,7 +249,10 @@ class V8PsbmtDetector(
                 prefixSupport = prefixSupport,
                 prefixIdentity = prefixIdentity,
                 suffixSupportMedian = suffixMedian,
+                suffixSemanticMedian = suffixSemanticMedian,
+                suffixIdentityMedian = suffixIdentityMedian,
                 suffixLowRatio = suffixLowRatio,
+                suffixSemanticLowRatio = suffixSemanticLowRatio,
                 longestLowRun = longestLowRun,
                 suffixIdentityLowRatio = suffixIdentityLowRatio,
                 localRupture = localRupture,
@@ -224,9 +269,13 @@ class V8PsbmtDetector(
                 prefixBelongs = prefixBelongs,
                 fragmentPrefixBelongs = fragmentPrefixBelongs,
                 suffixAbsolutelyLow = suffixAbsolutelyLow,
+                suffixDualStrongLow = suffixDualStrongLow,
+                dualStrongWrong = dualStrongWrong,
                 fragmentTail = fragmentTail,
                 lowThreshold = calibration.lowThreshold,
                 normalThreshold = calibration.normalThreshold,
+                semanticLowThreshold = calibration.semanticLowThreshold,
+                identityLowThreshold = calibration.identityLowThreshold,
                 referenceMedian = calibration.median
             )
         }
@@ -236,7 +285,7 @@ class V8PsbmtDetector(
         val wrong = candidates
             .filter { candidate ->
                 (candidate.prefixBelongs || candidate.fragmentPrefixBelongs) &&
-                    (candidate.suffixAbsolutelyLow || candidate.fragmentTail) &&
+                    (candidate.suffixAbsolutelyLow || candidate.suffixDualStrongLow || candidate.fragmentTail) &&
                     !candidate.futureRescue &&
                     !candidate.tailRisk &&
                     !candidate.suffixSafe
@@ -247,8 +296,10 @@ class V8PsbmtDetector(
                 status = V8PsbmtStatus.WRONG_CONFIRMED,
                 type = V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT,
                 offset = wrong.offset,
-                confidence = wrong.score,
-                evidence = wrong.toEvidence()
+                confidence = if (wrong.dualStrongWrong) max(wrong.score, 0.72) else wrong.score,
+                evidence = wrong.toEvidence() +
+                    whole.toEvidence("whole") +
+                    mapOf("dualStrongWrong" to wrong.dualStrongWrong)
             )
         }
 
@@ -282,11 +333,21 @@ class V8PsbmtDetector(
                 type = V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT,
                 offset = suspect.offset,
                 confidence = suspect.score,
-                evidence = suspect.toEvidence()
+                evidence = suspect.toEvidence() + whole.toEvidence("whole")
             )
         }
 
-        if (whole.lowRatio >= config.wholeChapterWrongLowRatio && !whole.futureRescue) {
+        if (whole.dualStrongWrong) {
+            return V8Decision(
+                status = V8PsbmtStatus.WRONG_CONFIRMED,
+                type = V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT,
+                offset = null,
+                confidence = max(whole.score, 0.72),
+                evidence = whole.toEvidence("whole") + mapOf("dualStrongWrong" to true)
+            )
+        }
+
+        if (whole.suspectWrong) {
             return V8Decision(
                 status = V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED,
                 type = V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT,
@@ -304,6 +365,23 @@ class V8PsbmtDetector(
             confidence = 1.0 - (best?.score ?: 0.0),
             evidence = (best?.toEvidence() ?: emptyMap()) + whole.toEvidence("whole")
         )
+    }
+
+    private fun isFutureRescue(
+        future: V8FutureEvidence,
+        futureSupport: Double,
+        futureIdentitySupport: Double,
+        calibration: V8Calibration
+    ): Boolean {
+        if (!future.trusted) return false
+        val effectiveThreshold = max(config.futureRescueThreshold, calibration.semanticNormalThreshold)
+        val identityAligned = !calibration.identityReliable ||
+            futureIdentitySupport >= calibration.futureIdentityThreshold
+        val semanticAlignedRescue = futureSupport >= effectiveThreshold && identityAligned
+        val strongIdentityRescue = calibration.identityReliable &&
+            futureIdentitySupport >= calibration.futureIdentityStrongThreshold &&
+            futureSupport >= calibration.semanticLowThreshold
+        return semanticAlignedRescue || strongIdentityRescue
     }
 
     private fun candidateScore(
@@ -346,23 +424,81 @@ class V8PsbmtDetector(
         support: V8Support
     ): V8WholeChapter {
         if (windows.isEmpty()) {
-            return V8WholeChapter(0.0, 0.0, 0.0, false, false)
+            return V8WholeChapter(
+                score = 0.0,
+                supportMedian = 0.0,
+                lowRatio = 0.0,
+                semanticMedian = 0.0,
+                semanticLowRatio = 0.0,
+                identityMedian = 0.0,
+                identityLowRatio = 0.0,
+                futureIdentitySupport = 0.0,
+                futureRescue = false,
+                tailRisk = false,
+                dualStrongWrong = false,
+                suspectWrong = false
+            )
         }
         val supports = windows.map { window -> window.support }
+        val semantics = windows.map { window -> window.semantic }
+        val identities = windows.map { window -> window.identity }
         val median = supports.median()
+        val semanticMedian = semantics.median()
+        val identityMedian = identities.median()
         val lowRatio = supports.count { value -> value < calibration.lowThreshold }.toDouble() / supports.size
-        val futureSupport = future.suffixSupport(windows.take(config.maxSuffixWindows), support)
-        val futureRescue = future.trusted &&
-            futureSupport >= config.futureRescueThreshold
-        val tailRisk = !future.trusted && future.available && futureSupport >= config.tailClusterFutureThreshold && lowRatio >= config.tailClusterLowRatio
-        val weak = ((calibration.lowThreshold - median) / calibration.lowThreshold.coerceAtLeast(0.001)).coerceIn(0.0, 1.0)
+        val semanticLowRatio = semantics.count { value -> value < calibration.semanticLowThreshold }.toDouble() / semantics.size
+        val identityLowRatio = identities.count { value -> value < calibration.identityLowThreshold }.toDouble() / identities.size
+        val futureWindows = windows.take(config.maxSuffixWindows)
+        val futureSupport = future.suffixSupport(futureWindows, support)
+        val futureIdentitySupport = future.suffixIdentitySupport(futureWindows)
+        val futureRescue = isFutureRescue(future, futureSupport, futureIdentitySupport, calibration)
+        val futureCloserThanRefs = futureSupport > semanticMedian + config.tailClusterSemanticGain ||
+            (calibration.identityReliable &&
+                futureIdentitySupport >= calibration.futureIdentityThreshold &&
+                identityMedian < calibration.identityLowThreshold)
+        val wholeDivergesFromRefs = lowRatio >= config.tailClusterLowRatio ||
+            (semanticLowRatio >= config.tailClusterLowRatio &&
+                (!calibration.identityReliable || identityLowRatio >= config.tailClusterIdentityLowRatio))
+        val tailRisk = !future.trusted &&
+            future.available &&
+            futureSupport >= config.tailClusterFutureThreshold &&
+            futureCloserThanRefs &&
+            wholeDivergesFromRefs
+        val dualStrongWrong = !futureRescue &&
+            calibration.semanticMedian >= config.minDualWrongSemanticMedian &&
+            ((semanticLowRatio >= config.wholeDualWrongSemanticLowRatio && semanticMedian < calibration.semanticNormalThreshold) ||
+                lowRatio >= config.wholeChapterWrongLowRatio) &&
+            calibration.identityReliable &&
+            identityLowRatio >= config.wholeDualWrongIdentityLowRatio &&
+            identityMedian < calibration.identityLowThreshold &&
+            (!future.trusted || futureIdentitySupport < calibration.futureIdentityThreshold)
+        val suspectWrong = !futureRescue && (
+            lowRatio >= config.wholeChapterWrongLowRatio ||
+                (semanticLowRatio >= config.wholeSuspectSemanticLowRatio &&
+                    (!calibration.identityReliable || identityLowRatio >= config.wholeSuspectIdentityLowRatio))
+            )
+        val weak = max(
+            ((calibration.lowThreshold - median) / calibration.lowThreshold.coerceAtLeast(0.001)).coerceIn(0.0, 1.0),
+            ((calibration.semanticLowThreshold - semanticMedian) / calibration.semanticLowThreshold.coerceAtLeast(0.001)).coerceIn(0.0, 1.0)
+        )
+        val baseScore = 0.55 * max(lowRatio, semanticLowRatio) +
+            0.25 * weak +
+            0.15 * (if (calibration.identityReliable) identityLowRatio else 0.0) +
+            (if (tailRisk) 0.10 else 0.0) -
+            (if (futureRescue) 0.35 else 0.0)
         return V8WholeChapter(
-            score = (0.60 * lowRatio + 0.30 * weak + (if (tailRisk) 0.10 else 0.0) - (if (futureRescue) 0.35 else 0.0))
-                .coerceIn(0.0, 1.0),
+            score = (if (dualStrongWrong) max(baseScore, 0.72) else baseScore).coerceIn(0.0, 1.0),
             supportMedian = median,
             lowRatio = lowRatio,
+            semanticMedian = semanticMedian,
+            semanticLowRatio = semanticLowRatio,
+            identityMedian = identityMedian,
+            identityLowRatio = identityLowRatio,
+            futureIdentitySupport = futureIdentitySupport,
             futureRescue = futureRescue,
-            tailRisk = tailRisk
+            tailRisk = tailRisk,
+            dualStrongWrong = dualStrongWrong,
+            suspectWrong = suspectWrong
         )
     }
 
@@ -374,10 +510,15 @@ class V8PsbmtDetector(
         val text = futureTexts.joinToString("")
         if (text.length < config.minFutureChapterChars) return V8FutureEvidence.Unavailable
         val windows = indexedWindows(text).map { window ->
-            window.withSupport(support.membership(window.text), support.identity(window.text))
+            window.withSupport(
+                support = support.membership(window.text),
+                identity = support.identity(window.text),
+                semantic = support.semantic(window.text)
+            )
         }
         if (windows.isEmpty()) return V8FutureEvidence.Unavailable
         val trust = windows.map { window -> window.support }.median()
+        val trustIdentity = windows.map { window -> window.identity }.median()
         val fragmentRisk = hasEarlyFragmentRisk(text)
         return V8FutureEvidence.Available(
             windows = windows,
@@ -385,7 +526,8 @@ class V8PsbmtDetector(
             sketch = support.sketch(text.take(config.maxFutureCharsForTrust)),
             trust = trust,
             fragmentRisk = fragmentRisk,
-            trusted = trust >= calibration.futureTrustThreshold
+            trusted = trust >= calibration.futureTrustThreshold &&
+                (!calibration.identityReliable || trustIdentity >= calibration.identityLowThreshold)
         )
     }
 
@@ -400,8 +542,15 @@ class V8PsbmtDetector(
     }
 
     private fun calibrateReference(support: V8Support, referenceWindows: List<String>): V8Calibration {
-        val values = referenceWindows.mapIndexedNotNull { index, window ->
-            support.referenceMembership(window, index).takeIf { value -> value > 0.0 }
+        val values = ArrayList<Double>(referenceWindows.size)
+        val semanticValues = ArrayList<Double>(referenceWindows.size)
+        val identityValues = ArrayList<Double>(referenceWindows.size)
+        referenceWindows.forEachIndexed { index, window ->
+            val mem = support.referenceMembership(window, index)
+            if (mem > 0.0) values.add(mem)
+            val sem = support.referenceSemantic(window, index)
+            if (sem > 0.0) semanticValues.add(sem)
+            identityValues.add(support.referenceIdentity(window, index))
         }
         val median = values.median()
         val mad = values.map { value -> abs(value - median) }.median()
@@ -410,13 +559,49 @@ class V8PsbmtDetector(
         val normalThreshold = (median - max(config.normalThresholdMinDrop, config.normalThresholdMadMultiplier * mad))
             .coerceAtLeast(lowThreshold + config.minNormalThresholdGap)
             .coerceAtMost(config.maxNormalThreshold)
+
+        val semanticMedian = semanticValues.median()
+        val semanticMad = semanticValues.map { value -> abs(value - semanticMedian) }.median()
+        val semanticLowThreshold = (semanticMedian - max(config.semanticLowMinDrop, config.semanticLowMadMultiplier * semanticMad))
+            .coerceAtLeast(0.0)
+        val semanticNormalThreshold = (semanticMedian - max(config.semanticNormalMinDrop, config.semanticNormalMadMultiplier * semanticMad))
+            .coerceAtLeast(semanticLowThreshold)
+
+        val identityMedian = identityValues.median()
+        val identityMad = identityValues.map { value -> abs(value - identityMedian) }.median()
+        val identityReliable = identityMedian >= config.minReliableIdentityMedian
+        val identityLowThreshold = if (identityReliable) {
+            min(config.identityLowThreshold, max(identityMedian * config.identityLowThresholdRatio, 0.0015))
+        } else {
+            config.identityLowThreshold
+        }
+        val futureIdentityThreshold = if (identityReliable) {
+            min(config.tailClusterFutureIdentityThreshold, max(config.futureIdentityMinThreshold, identityLowThreshold * config.futureIdentityRatio))
+        } else {
+            config.tailClusterFutureIdentityThreshold
+        }
+        val futureIdentityStrongThreshold = min(
+            config.tailClusterFutureIdentityThreshold,
+            futureIdentityThreshold * config.futureIdentityStrongMultiplier
+        )
+
         return V8Calibration(
             median = median,
             mad = mad,
             lowThreshold = lowThreshold,
             normalThreshold = normalThreshold,
             prefixThreshold = (normalThreshold * config.prefixThresholdRatio).coerceAtLeast(lowThreshold),
-            futureTrustThreshold = (normalThreshold * config.futureTrustThresholdRatio).coerceAtLeast(lowThreshold)
+            futureTrustThreshold = (normalThreshold * config.futureTrustThresholdRatio).coerceAtLeast(lowThreshold),
+            semanticMedian = semanticMedian,
+            semanticMad = semanticMad,
+            semanticLowThreshold = semanticLowThreshold,
+            semanticNormalThreshold = semanticNormalThreshold,
+            identityMedian = identityMedian,
+            identityMad = identityMad,
+            identityLowThreshold = identityLowThreshold,
+            identityReliable = identityReliable,
+            futureIdentityThreshold = futureIdentityThreshold,
+            futureIdentityStrongThreshold = futureIdentityStrongThreshold
         )
     }
 
@@ -591,7 +776,7 @@ data class V8PsbmtConfig(
     val minReferenceChapterChars: Int = 300,
     val minFutureChapterChars: Int = 220,
     val minReferenceChapters: Int = 2,
-    val maxReferenceChapters: Int = 3,
+    val maxReferenceChapters: Int = 5,
     val maxFutureChapters: Int = 1,
     val maxReferenceCharsPerChapter: Int = 2_600,
     val minReferenceWindows: Int = 6,
@@ -624,11 +809,11 @@ data class V8PsbmtConfig(
     val maxFutureCharsForTrust: Int = 3_200,
     val minLowThreshold: Double = 0.35,
     val maxLowThreshold: Double = 0.72,
-    val lowThresholdMinDrop: Double = 0.18,
-    val lowThresholdMadMultiplier: Double = 3.0,
-    val normalThresholdMinDrop: Double = 0.10,
-    val normalThresholdMadMultiplier: Double = 2.0,
-    val minNormalThresholdGap: Double = 0.06,
+    val lowThresholdMinDrop: Double = 0.015,
+    val lowThresholdMadMultiplier: Double = 1.8,
+    val normalThresholdMinDrop: Double = 0.007,
+    val normalThresholdMadMultiplier: Double = 1.0,
+    val minNormalThresholdGap: Double = 0.006,
     val maxNormalThreshold: Double = 0.86,
     val prefixThresholdRatio: Double = 0.82,
     val futureTrustThresholdRatio: Double = 0.92,
@@ -646,13 +831,32 @@ data class V8PsbmtConfig(
     val localRuptureChars: Int = 192,
     val suspectLocalRupture: Double = 0.86,
     val fragmentLocalRupture: Double = 0.86,
-    val fragmentRepeatRatio: Double = 0.11,
+    val fragmentRepeatRatio: Double = 0.125,
     val suspectFragmentRepeatRatio: Double = 0.11,
     val maxFragmentOffset: Int = 320,
     val minFragmentPrefixChars: Int = 48,
     val fragmentPrefixThresholdRatio: Double = 0.55,
-    val wholeChapterWrongLowRatio: Double = 0.95,
-    val maxReturnedCandidates: Int = 12
+    val wholeChapterWrongLowRatio: Double = 0.70,
+    val maxReturnedCandidates: Int = 12,
+    val semanticLowMinDrop: Double = 0.008,
+    val semanticLowMadMultiplier: Double = 1.1,
+    val semanticNormalMinDrop: Double = 0.004,
+    val semanticNormalMadMultiplier: Double = 0.7,
+    val minReliableIdentityMedian: Double = 0.004,
+    val identityLowThresholdRatio: Double = 0.40,
+    val futureIdentityMinThreshold: Double = 0.004,
+    val futureIdentityRatio: Double = 0.65,
+    val futureIdentityStrongMultiplier: Double = 1.8,
+    val wholeDualWrongSemanticLowRatio: Double = 0.45,
+    val wholeDualWrongIdentityLowRatio: Double = 0.55,
+    val wholeSuspectSemanticLowRatio: Double = 0.40,
+    val wholeSuspectIdentityLowRatio: Double = 0.55,
+    val wrongSuffixSemanticLowRatio: Double = 0.50,
+    val wrongSuffixIdentityLowRatio: Double = 0.65,
+    val fragmentCorroborationLowRatio: Double = 0.30,
+    val fragmentCorroborationIdentityLowRatio: Double = 0.55,
+    val tailClusterSemanticGain: Double = 0.008,
+    val minDualWrongSemanticMedian: Double = 0.45
 )
 
 data class V8PsbmtInput(
@@ -728,7 +932,10 @@ data class V8Candidate(
     val prefixSupport: Double,
     val prefixIdentity: Double,
     val suffixSupportMedian: Double,
+    val suffixSemanticMedian: Double,
+    val suffixIdentityMedian: Double,
     val suffixLowRatio: Double,
+    val suffixSemanticLowRatio: Double,
     val longestLowRun: Int,
     val suffixIdentityLowRatio: Double,
     val localRupture: Double,
@@ -745,9 +952,13 @@ data class V8Candidate(
     val prefixBelongs: Boolean,
     val fragmentPrefixBelongs: Boolean,
     val suffixAbsolutelyLow: Boolean,
+    val suffixDualStrongLow: Boolean,
+    val dualStrongWrong: Boolean,
     val fragmentTail: Boolean,
     val lowThreshold: Double,
     val normalThreshold: Double,
+    val semanticLowThreshold: Double,
+    val identityLowThreshold: Double,
     val referenceMedian: Double
 ) {
     fun toEvidence(): Map<String, Any?> {
@@ -757,7 +968,10 @@ data class V8Candidate(
             "prefixSupport" to prefixSupport,
             "prefixIdentity" to prefixIdentity,
             "suffixSupportMedian" to suffixSupportMedian,
+            "suffixSemanticMedian" to suffixSemanticMedian,
+            "suffixIdentityMedian" to suffixIdentityMedian,
             "suffixLowRatio" to suffixLowRatio,
+            "suffixSemanticLowRatio" to suffixSemanticLowRatio,
             "longestLowRun" to longestLowRun,
             "suffixIdentityLowRatio" to suffixIdentityLowRatio,
             "localRupture" to localRupture,
@@ -774,9 +988,13 @@ data class V8Candidate(
             "prefixBelongs" to prefixBelongs,
             "fragmentPrefixBelongs" to fragmentPrefixBelongs,
             "suffixAbsolutelyLow" to suffixAbsolutelyLow,
+            "suffixDualStrongLow" to suffixDualStrongLow,
+            "dualStrongWrong" to dualStrongWrong,
             "fragmentTail" to fragmentTail,
             "lowThreshold" to lowThreshold,
             "normalThreshold" to normalThreshold,
+            "semanticLowThreshold" to semanticLowThreshold,
+            "identityLowThreshold" to identityLowThreshold,
             "referenceMedian" to referenceMedian
         )
     }
@@ -787,13 +1005,18 @@ private class V8Support(
     private val identitySketch: V8IdentitySketch,
     private val config: V8PsbmtConfig
 ) {
+    private val semanticCache = LinkedHashMap<String, Double>()
     private val membershipCache = LinkedHashMap<String, Double>()
     private val identityCache = LinkedHashMap<String, Double>()
 
+    fun semantic(segment: String): Double {
+        return semanticCache.getOrPut(segment) { semanticSpace.referenceSupport(segment) }
+    }
+
     fun membership(segment: String): Double {
         return membershipCache.getOrPut(segment) {
-            config.semanticWeight * semanticSpace.referenceSupport(segment) +
-                config.identityWeight * identitySketch.support(segment)
+            config.semanticWeight * semantic(segment) +
+                config.identityWeight * identity(segment)
         }
     }
 
@@ -801,9 +1024,17 @@ private class V8Support(
         return identityCache.getOrPut(segment) { identitySketch.support(segment) }
     }
 
+    fun referenceSemantic(window: String, referenceWindowIndex: Int): Double {
+        return semanticSpace.referenceSelfSupport(window, referenceWindowIndex)
+    }
+
+    fun referenceIdentity(window: String, referenceWindowIndex: Int): Double {
+        return identitySketch.supportExcludingChapter(window, semanticSpace.referenceChapterIndex(referenceWindowIndex))
+    }
+
     fun referenceMembership(window: String, referenceWindowIndex: Int): Double {
-        return config.semanticWeight * semanticSpace.referenceSelfSupport(window, referenceWindowIndex) +
-            config.identityWeight * identitySketch.support(window)
+        return config.semanticWeight * referenceSemantic(window, referenceWindowIndex) +
+            config.identityWeight * referenceIdentity(window, referenceWindowIndex)
     }
 
     fun vectors(text: String): List<V8SparseVector> {
@@ -876,23 +1107,46 @@ private data class V8Calibration(
     val lowThreshold: Double,
     val normalThreshold: Double,
     val prefixThreshold: Double,
-    val futureTrustThreshold: Double
+    val futureTrustThreshold: Double,
+    val semanticMedian: Double,
+    val semanticMad: Double,
+    val semanticLowThreshold: Double,
+    val semanticNormalThreshold: Double,
+    val identityMedian: Double,
+    val identityMad: Double,
+    val identityLowThreshold: Double,
+    val identityReliable: Boolean,
+    val futureIdentityThreshold: Double,
+    val futureIdentityStrongThreshold: Double
 )
 
 private data class V8WholeChapter(
     val score: Double,
     val supportMedian: Double,
     val lowRatio: Double,
+    val semanticMedian: Double,
+    val semanticLowRatio: Double,
+    val identityMedian: Double,
+    val identityLowRatio: Double,
+    val futureIdentitySupport: Double,
     val futureRescue: Boolean,
-    val tailRisk: Boolean
+    val tailRisk: Boolean,
+    val dualStrongWrong: Boolean,
+    val suspectWrong: Boolean
 ) {
     fun toEvidence(prefix: String): Map<String, Any?> {
         return mapOf(
             "${prefix}Score" to score,
             "${prefix}SupportMedian" to supportMedian,
             "${prefix}LowRatio" to lowRatio,
+            "${prefix}SemanticMedian" to semanticMedian,
+            "${prefix}SemanticLowRatio" to semanticLowRatio,
+            "${prefix}IdentityMedian" to identityMedian,
+            "${prefix}IdentityLowRatio" to identityLowRatio,
+            "${prefix}FutureIdentitySupport" to futureIdentitySupport,
             "${prefix}FutureRescue" to futureRescue,
-            "${prefix}TailRisk" to tailRisk
+            "${prefix}TailRisk" to tailRisk,
+            "${prefix}DualStrongWrong" to dualStrongWrong
         )
     }
 }
@@ -902,10 +1156,11 @@ private data class V8Window(
     val end: Int,
     val text: String,
     val support: Double = 0.0,
-    val identity: Double = 0.0
+    val identity: Double = 0.0,
+    val semantic: Double = 0.0
 ) {
-    fun withSupport(support: Double, identity: Double): V8Window {
-        return copy(support = support, identity = identity)
+    fun withSupport(support: Double, identity: Double, semantic: Double): V8Window {
+        return copy(support = support, identity = identity, semantic = semantic)
     }
 }
 

@@ -41,7 +41,8 @@ class V8ReferenceSemanticCacheTest {
             referenceVectors = first.referenceVectors,
             idf = emptyMap(),
             vectorizer = vectorizer,
-            config = config
+            config = config,
+            referenceWindowChapterIndexes = first.referenceWindowChapterIndexes
         )
         val cachedSpace = V8SemanticSpace(
             referenceWindows = first.referenceWindows,
@@ -49,7 +50,8 @@ class V8ReferenceSemanticCacheTest {
             idf = emptyMap(),
             vectorizer = vectorizer,
             config = config,
-            referenceSelfSupports = first.referenceSelfSupports
+            referenceSelfSupports = first.referenceSelfSupports,
+            referenceWindowChapterIndexes = first.referenceWindowChapterIndexes
         )
         val beforeCachedCalibration = vectorizations
         val cachedValues = first.referenceWindows.mapIndexed { index, window ->

@@ -213,6 +213,7 @@ class V8SourceChapterValidator(
             add("v8 status=${result.status} type=${result.type} offset=${result.offset}")
             add("v8 confidence=${"%.4f".format(result.confidence)} ms=${result.ms}")
             if (result.cacheHit) add("v8 detectorCacheHit=true")
+            if (result.evidence["dualStrongWrong"] == true) add("v8 dualStrongWrong=true")
             result.evidence["suffixRepeatRatio"]?.let { value -> add("v8 suffixRepeatRatio=$value") }
             result.evidence["localRupture"]?.let { value -> add("v8 localRupture=$value") }
             result.evidence["futureRescue"]?.let { value -> add("v8 futureRescue=$value") }

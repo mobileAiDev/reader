@@ -3,10 +3,14 @@ package com.ldp.reader.sourceengine.content.v8
 object V8TailBoundarySelector {
     fun stabilize(marks: List<V8ChapterMarkResult>): List<V8ChapterMarkResult> {
         val boundary = firstCredibleBadTailIndex(marks) ?: return marks.map { mark ->
-            if (mark.state == V8ChapterMarkState.WRONG) mark.downgradeIsolatedWrong() else mark
+            if (mark.state == V8ChapterMarkState.WRONG && !mark.isDualStrongWrong()) {
+                mark.downgradeIsolatedWrong()
+            } else {
+                mark
+            }
         }
         val boundaryStable = marks.map { mark ->
-            if (mark.chapterIndex < boundary && mark.state == V8ChapterMarkState.WRONG) {
+            if (mark.chapterIndex < boundary && mark.state == V8ChapterMarkState.WRONG && !mark.isDualStrongWrong()) {
                 mark.downgradeIsolatedWrong()
             } else {
                 mark
@@ -89,11 +93,17 @@ object V8TailBoundarySelector {
         return state.isBadForTail || isTailClusterSuspect()
     }
 
+    private fun V8ChapterMarkResult.isDualStrongWrong(): Boolean {
+        return state == V8ChapterMarkState.WRONG &&
+            reasons.any { reason -> reason.trim() == DUAL_STRONG_WRONG_REASON }
+    }
+
     private fun V8ChapterMarkResult.isTailClusterSuspect(): Boolean {
         return state == V8ChapterMarkState.INCONCLUSIVE &&
             reasons.any { reason ->
                 reason.contains("status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}") &&
-                    reason.contains("type=${V8PsbmtType.POSSIBLE_TAIL_CLUSTER}")
+                    (reason.contains("type=${V8PsbmtType.POSSIBLE_TAIL_CLUSTER}") ||
+                        reason.contains("type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT}"))
             }
     }
 
@@ -107,6 +117,7 @@ object V8TailBoundarySelector {
     }
 
     private const val CLEAN_GUARD_CHAPTERS = 8
+    private const val DUAL_STRONG_WRONG_REASON = "v8 dualStrongWrong=true"
     private const val MIN_CLEAN_GUARD_MARKS = 6
     private const val MIN_CLEAN_GUARD_NORMALS = 6
     private const val MIN_NEAR_TAIL_BAD_MARKS = 2

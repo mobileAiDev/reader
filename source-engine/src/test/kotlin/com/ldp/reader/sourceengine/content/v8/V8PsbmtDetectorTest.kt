@@ -70,6 +70,198 @@ class V8PsbmtDetectorTest {
     }
 
     @Test
+    fun leaveOneChapterOutCalibrationEliminatesSameChapterLeakage() {
+        val ch0Unique = buildString {
+            repeat(8) { append("顾南衣在黑水崖练成凌霜剑气，青羊玉符悬浮石台之上，众弟子屏息观摩。") }
+        }
+        val ch1Unique = buildString {
+            repeat(8) { append("沈听澜于白鹿书院翻阅星辰密录，赤铜罗盘转动不止，城头号角骤然吹响。") }
+        }
+        val config = V8PsbmtConfig(minIdentityWeight = 0.5, windowSize = 128, windowStride = 64, minWindowChars = 48)
+        val denseLikeModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = ArrayList<String>()
+                val chIdx = ArrayList<Int>()
+                referenceTexts.forEachIndexed { idx, txt ->
+                    v8SlidingWindows(txt, config.windowSize, config.windowStride, config.minWindowChars).forEach {
+                        windows.add(it)
+                        chIdx.add(idx)
+                    }
+                }
+                fun vec(s: String): Map<String, Double> =
+                    if (s.contains("顾南衣") || s.contains("黑水崖")) mapOf("ch0" to 1.0) else mapOf("ch1" to 1.0)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = emptyMap(),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx.toIntArray()
+                )
+            }
+        }
+        val space = denseLikeModel.build(listOf(ch0Unique, ch1Unique), ch0Unique, emptyList(), config)
+        val sketch = V8IdentitySketch.build(listOf(ch0Unique, ch1Unique), emptyMap(), config)
+
+        // Window from ch0 has overlapping windows in ch0 (cosine=1.0), but zero overlap with ch1 -> leave-one-out must be 0.0
+        assertEquals(0.0, space.referenceSelfSupport(space.referenceWindows.first(), 0), 1e-6)
+        assertTrue(sketch.support("顾南衣持凌霜剑气破黑水崖") > 0.05)
+        assertEquals(0.0, sketch.supportExcludingChapter("顾南衣持凌霜剑气破黑水崖", 0), 1e-6)
+        assertTrue(sketch.supportExcludingChapter("顾南衣持凌霜剑气破黑水崖", 1) > 0.05)
+    }
+
+    @Test
+    fun uncorroboratedFragmentTailStaysNormalWhenPostSuffixMatchesReferences() {
+        val book = bookChapters()
+        val matchingModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = ArrayList<String>()
+                val chIdx = ArrayList<Int>()
+                referenceTexts.forEachIndexed { idx, txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars).forEach {
+                        windows.add(it)
+                        chIdx.add(idx)
+                    }
+                }
+                val matchVec = mapOf("domain" to 1.0)
+                val allWindows = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map { matchVec },
+                    idf = v8BuildIdf(allWindows, config),
+                    vectorizer = { matchVec },
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx.toIntArray()
+                )
+            }
+        }
+        val localDetector = V8PsbmtDetector(
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.90,
+                lowThresholdMinDrop = 0.08,
+                normalThresholdMinDrop = 0.04,
+                minNormalThresholdGap = 0.01,
+                semanticWeight = 0.95,
+                identityWeight = 0.05,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.99
+            ),
+            semanticModel = matchingModel
+        )
+        // Non-repeating varied clean continuation mentioning existing story characters -> low repeat & high local rupture,
+        // yet matching semantic + identity support so postOffsetDiverges=false suppresses false fragmentTail.
+        val variedCleanSuffix = buildString {
+            val baseChars = ('\u4e00'..'\u4fff').toList()
+            val anchors = listOf("顾南衣", "沈听澜", "三江盟", "伏虎劲", "黑水寨", "碎玉步", "青砖", "丹田", "铜钟", "拳谱")
+            var charCursor = 0
+            repeat(18) { step ->
+                append(anchors[step % anchors.size])
+                repeat(28) {
+                    append(baseChars[charCursor % baseChars.size])
+                    charCursor += 1
+                }
+                append("。")
+            }
+        }
+        val current = chapterText(book[0]).take(136) + variedCleanSuffix
+        val result = localDetector.detect(
+            V8PsbmtInput(
+                previousChapters = book.take(3).mapIndexed { i, t -> V8ChapterContext(i, "p-$i", chapterText(t)) },
+                current = V8ChapterContext(3, "c-3", current),
+                nextChapters = listOf(V8ChapterContext(4, "n-4", chapterText(book[4])))
+            )
+        )
+        assertTrue(brief(result), (result.evidence["localRupture"] as Number).toDouble() >= 0.86)
+        assertTrue(brief(result), (result.evidence["suffixRepeatRatio"] as Number).toDouble() <= 0.125)
+        assertEquals(brief(result), V8PsbmtStatus.NORMAL, result.status)
+        assertEquals(brief(result), false, result.evidence["fragmentTail"])
+    }
+
+    @Test
+    fun dualStrongWholeChapterForeignPromotesToWrongConfirmedWithValidatorReason() {
+        val book = bookChapters()
+        val foreignSentences = foreignChapters()[2]
+        val foreign = buildString {
+            repeat(8) { round ->
+                foreignSentences.forEach { sentence ->
+                    append(sentence).append("星历").append(round + 100).append("号记录。")
+                }
+            }
+        }
+        val coherentSemanticModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = ArrayList<String>()
+                val chIdx = ArrayList<Int>()
+                referenceTexts.forEachIndexed { idx, txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars).forEach {
+                        windows.add(it)
+                        chIdx.add(idx)
+                    }
+                }
+                fun vec(s: String): Map<String, Double> {
+                    return if (s.contains("韩砚") || s.contains("太空港") || s.contains("第九殖民区")) {
+                        mapOf("story" to 0.30, "foreign" to 0.9539)
+                    } else {
+                        mapOf("story" to 0.91, "shared" to 0.4146)
+                    }
+                }
+                val allWindows = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = v8BuildIdf(allWindows, config),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx.toIntArray()
+                )
+            }
+        }
+        val prev = book.take(3).mapIndexed { i, t -> V8ChapterContext(i, "第${i + 1}章", chapterText(t)) }
+        val next = listOf(V8ChapterContext(4, "第5章", chapterText(book[4])))
+        val detectorResult = V8PsbmtDetector(semanticModel = coherentSemanticModel).detect(
+            V8PsbmtInput(
+                previousChapters = prev,
+                current = V8ChapterContext(3, "第4章", foreign),
+                nextChapters = next
+            )
+        )
+        assertEquals(brief(detectorResult), V8PsbmtStatus.WRONG_CONFIRMED, detectorResult.status)
+        assertEquals(brief(detectorResult), V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT, detectorResult.type)
+        assertEquals(brief(detectorResult), true, detectorResult.evidence["dualStrongWrong"])
+
+        val validatorResult = V8SourceChapterValidator(semanticModel = coherentSemanticModel).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "src-dual",
+                chapters = prev.map { V8ChapterInput(it.index, it.title, it.text) } +
+                    listOf(V8ChapterInput(3, "第4章", foreign), V8ChapterInput(4, "第5章", chapterText(book[4]))),
+                markableChapterIndexes = setOf(3),
+                contextChapterIndexes = setOf(0, 1, 2)
+            )
+        )
+        val mark = validatorResult.marks.single()
+        assertEquals(V8ChapterMarkState.WRONG, mark.state)
+        assertTrue(mark.reasons.toString(), mark.reasons.any { it == "v8 dualStrongWrong=true" })
+    }
+
+    @Test
     fun localRuptureCueDoesNotBypassMembershipGate() {
         val detector = V8PsbmtDetector(
             config = V8PsbmtConfig(
@@ -508,7 +700,10 @@ class V8PsbmtDetectorTest {
         val model = File(modelDir, "model_quantized.onnx")
         val data = File(modelDir, "model_quantized.onnx_data")
         val vocab = File(modelDir, "vocab.txt")
-        assumeTrue("missing BGE model asset: ${modelDir.absolutePath}", model.isFile && data.isFile && vocab.isFile)
+        assumeTrue(
+            "missing BGE model asset: ${modelDir.absolutePath}",
+            model.isFile && (data.isFile || model.length() > 1_000_000L) && vocab.isFile
+        )
         return V8BgeSemanticModel(model, vocab, maxTokens = 160, maxEmbeddingCacheEntries = 2048)
     }
 

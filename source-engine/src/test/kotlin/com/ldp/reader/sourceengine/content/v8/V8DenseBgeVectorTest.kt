@@ -68,7 +68,7 @@ class V8DenseBgeVectorTest {
         val vocabFile = File(modelDir, "vocab.txt")
         assumeTrue(
             "missing BGE test assets: ${modelDir.absolutePath}",
-            modelFile.isFile && modelDataFile.isFile && vocabFile.isFile
+            modelFile.isFile && (modelDataFile.isFile || modelFile.length() > 1_000_000L) && vocabFile.isFile
         )
 
         val cacheDir = Files.createTempDirectory("v8-dense-bge-cache").toFile()

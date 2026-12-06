@@ -16,7 +16,7 @@ class V8BgeRealModelBenchmarkTest {
         val vocabFile = File(dir, "vocab.txt")
         assumeTrue(
             "missing BGE ONNX assets at ${dir.absolutePath}",
-            modelFile.isFile && dataFile.isFile && vocabFile.isFile
+            modelFile.isFile && (dataFile.isFile || modelFile.length() > 1_000_000L) && vocabFile.isFile
         )
         return dir
     }

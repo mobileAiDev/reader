@@ -183,6 +183,53 @@ class V8TailBoundarySelectorTest {
         )
     }
 
+    @Test
+    fun promotesWholeChapterForeignSuspectWhenSustainedInTailCluster() {
+        val marks = (0..5).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            (6..9).map { idx ->
+                mark(idx, V8ChapterMarkState.INCONCLUSIVE).copy(
+                    suggestionState = V8NovelStateOutputType.UNCERTAIN,
+                    action = V8CleanAction.KEEP,
+                    reasons = listOf(
+                        "v8 status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED} " +
+                            "type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT} offset=null",
+                        "v8 confidence=0.4500 ms=8"
+                    )
+                )
+            }
+
+        val stable = V8TailBoundarySelector.stabilize(marks)
+
+        assertEquals(7, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+        (6..9).forEach { idx ->
+            assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == idx }.state)
+        }
+    }
+
+    @Test
+    fun exemptsIsolatedDualStrongWrongWhileDowngradingOrdinaryIsolatedWrong() {
+        val dualWrong = mark(3, V8ChapterMarkState.WRONG).copy(
+            reasons = listOf(
+                "v8 status=${V8PsbmtStatus.WRONG_CONFIRMED} type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT} offset=null",
+                "v8 dualStrongWrong=true"
+            )
+        )
+        val ordinaryWrong = mark(5, V8ChapterMarkState.WRONG).copy(
+            reasons = listOf(
+                "v8 status=${V8PsbmtStatus.WRONG_CONFIRMED} type=${V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT} offset=160"
+            )
+        )
+        val marks = (0..2).map { mark(it, V8ChapterMarkState.NORMAL) } +
+            listOf(dualWrong, mark(4, V8ChapterMarkState.NORMAL), ordinaryWrong) +
+            (6..8).map { mark(it, V8ChapterMarkState.NORMAL) }
+
+        val stable = V8TailBoundarySelector.stabilize(marks)
+
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 3 }.state)
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, stable.single { it.chapterIndex == 5 }.state)
+        assertEquals(null, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+    }
+
     private fun tailClusterSuspect(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,

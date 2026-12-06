@@ -99,7 +99,13 @@ internal object SourceEngineV8BgeModelProvider {
 
     private fun ensureAssetsUpToDate(context: Context, modelDir: File) {
         val stampFile = File(modelDir, ASSET_STAMP_FILE)
-        val hasAllFiles = ASSET_FILES.all { name ->
+        val assetEntries = runCatching { context.assets.list(ASSET_DIR)?.toSet().orEmpty() }.getOrDefault(emptySet())
+        val expectedFiles = if (assetEntries.contains(MODEL_DATA_FILE)) {
+            ASSET_FILES + MODEL_DATA_FILE
+        } else {
+            ASSET_FILES
+        }
+        val hasAllFiles = expectedFiles.all { name ->
             val file = File(modelDir, name)
             file.isFile && file.length() > 0L
         }
@@ -107,7 +113,10 @@ internal object SourceEngineV8BgeModelProvider {
             stampFile.isFile &&
             runCatching { stampFile.readText(Charsets.UTF_8).trim() == ASSET_BUNDLE_STAMP }.getOrDefault(false)
         if (stampMatches) return
-        ASSET_FILES.forEach { name ->
+        if (!assetEntries.contains(MODEL_DATA_FILE)) {
+            File(modelDir, MODEL_DATA_FILE).delete()
+        }
+        expectedFiles.forEach { name ->
             copyAssetOverwrite(context, "$ASSET_DIR/$name", File(modelDir, name))
         }
         runCatching { stampFile.writeText(ASSET_BUNDLE_STAMP, Charsets.UTF_8) }
@@ -127,17 +136,17 @@ internal object SourceEngineV8BgeModelProvider {
     }
 
     private const val ASSET_DIR = "bge-small-zh-v1.5-onnx"
-    private const val CACHE_DIR_NAME = "source_engine_bge_small_zh_v1_5_v2"
-    private const val EMBEDDING_CACHE_DIR_NAME = "source_engine_bge_embeddings_v2"
+    private const val CACHE_DIR_NAME = "source_engine_bge_small_zh_v1_5_v3"
+    private const val EMBEDDING_CACHE_DIR_NAME = "source_engine_bge_embeddings_v3"
     private const val BGE_MAX_TOKENS = 224
     private const val ASSET_STAMP_FILE = ".asset_stamp"
-    private const val ASSET_BUNDLE_STAMP = "bge-v2-maxTokens224"
+    private const val ASSET_BUNDLE_STAMP = "bge-v3-real-v1.5-maxTokens224"
     private const val MODEL_FILE = "model_quantized.onnx"
     private const val MODEL_DATA_FILE = "model_quantized.onnx_data"
     private const val VOCAB_FILE = "vocab.txt"
     private const val CONFIG_FILE = "config.json"
     private const val IDLE_RELEASE_MS = 60_000L
-    private val ASSET_FILES = listOf(MODEL_FILE, MODEL_DATA_FILE, VOCAB_FILE, CONFIG_FILE)
+    private val ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
 
     private data class Holder(
         val model: V8BgeSemanticModel,

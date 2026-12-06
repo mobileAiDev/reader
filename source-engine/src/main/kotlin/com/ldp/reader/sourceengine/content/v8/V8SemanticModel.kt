@@ -57,9 +57,7 @@ class V8SparseSemanticModel : V8SemanticModel {
         futureTexts: List<String>,
         config: V8PsbmtConfig
     ): V8SemanticSpace {
-        val referenceWindows = referenceTexts.flatMap { text ->
-            v8SlidingWindows(text.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
-        }
+        val (referenceWindows, chapterIndexes) = v8ChapterWindows(referenceTexts, config)
         val allWindows = referenceWindows +
             v8SlidingWindows(currentText.take(2_800), config.windowSize, config.windowStride, config.minWindowChars) +
             futureTexts.flatMap { text ->
@@ -74,7 +72,8 @@ class V8SparseSemanticModel : V8SemanticModel {
             referenceVectors = referenceVectors,
             idf = idf,
             vectorizer = { text -> v8SparseVector(text, idf, config.semanticMinGram, config.semanticMaxGram) },
-            config = config
+            config = config,
+            referenceWindowChapterIndexes = chapterIndexes
         )
     }
 }
@@ -87,7 +86,7 @@ class V8BgeSemanticModel(
     private val diskCacheDir: File? = null,
     private val maxDiskCacheEntries: Int = 50_000,
     private val maxDiskCacheBytes: Long = 512L * 1024L * 1024L,
-    private val cacheNamespace: String = "v8-bge-embedding-v2"
+    private val cacheNamespace: String = "v8-bge-embedding-v3"
 ) : V8SemanticModel, V8SemanticCacheStatsProvider, AutoCloseable {
     private val environment: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession = environment.createSession(modelFile.absolutePath, OrtSession.SessionOptions())
@@ -130,7 +129,8 @@ class V8BgeSemanticModel(
             idf = idf,
             vectorizer = ::embed,
             config = config,
-            referenceSelfSupports = reference.referenceSelfSupports
+            referenceSelfSupports = reference.referenceSelfSupports,
+            referenceWindowChapterIndexes = reference.referenceWindowChapterIndexes
         )
     }
 
@@ -323,8 +323,8 @@ class V8BgeSemanticModel(
                 val names = session.outputNames
                 val selectedName = when {
                     names.contains("sentence_embedding") -> "sentence_embedding"
-                    names.contains("pooler_output") -> "pooler_output"
                     names.contains("last_hidden_state") -> "last_hidden_state"
+                    names.contains("pooler_output") -> "pooler_output"
                     else -> names.first()
                 }
                 v8NormalizedDenseBgeVector(readEmbedding(output[selectedName].get().value))
@@ -380,6 +380,7 @@ class V8BgeSemanticModel(
 internal data class V8ReferenceSemanticBundle(
     val referenceWindows: List<String>,
     val referenceVectors: List<V8SparseVector>,
+    val referenceWindowChapterIndexes: IntArray,
     val referenceSelfSupports: DoubleArray
 )
 
@@ -405,14 +406,13 @@ internal class V8ReferenceSemanticCache(
             return cached.bundle
         }
 
-        val referenceWindows = referenceTexts.flatMap { text ->
-            v8SlidingWindows(text.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
-        }
+        val (referenceWindows, chapterIndexes) = v8ChapterWindows(referenceTexts, config)
         val referenceVectors = referenceWindows.map(vectorizer)
         val bundle = V8ReferenceSemanticBundle(
             referenceWindows = referenceWindows,
             referenceVectors = referenceVectors,
-            referenceSelfSupports = v8ReferenceSelfSupports(referenceVectors)
+            referenceWindowChapterIndexes = chapterIndexes,
+            referenceSelfSupports = v8ReferenceSelfSupports(referenceVectors, chapterIndexes)
         )
         return synchronized(lock) {
             entry?.takeIf { cached -> cached.key == key }?.bundle
@@ -441,9 +441,14 @@ class V8SemanticSpace(
     val idf: Map<String, Double>,
     private val vectorizer: (String) -> V8SparseVector,
     private val config: V8PsbmtConfig,
-    private val referenceSelfSupports: DoubleArray? = null
+    private val referenceSelfSupports: DoubleArray? = null,
+    private val referenceWindowChapterIndexes: IntArray = IntArray(referenceVectors.size) { -1 }
 ) {
     private val vectorCache = LinkedHashMap<String, V8SparseVector>()
+
+    fun referenceChapterIndex(referenceWindowIndex: Int): Int {
+        return referenceWindowChapterIndexes.getOrElse(referenceWindowIndex) { -1 }
+    }
 
     fun referenceSupport(segment: String): Double {
         val vectors = segmentVectors(segment)
@@ -466,7 +471,9 @@ class V8SemanticSpace(
             vector = vector,
             candidates = referenceVectors,
             limit = 8,
-            excludedIndex = referenceWindowIndex
+            excludedIndex = referenceWindowIndex,
+            excludedChapterIndexes = referenceWindowChapterIndexes,
+            excludedChapter = referenceChapterIndex(referenceWindowIndex)
         )
     }
 
@@ -488,13 +495,34 @@ class V8SemanticSpace(
     }
 }
 
-private fun v8ReferenceSelfSupports(referenceVectors: List<V8SparseVector>): DoubleArray {
+private fun v8ChapterWindows(
+    referenceTexts: List<String>,
+    config: V8PsbmtConfig
+): Pair<List<String>, IntArray> {
+    val windows = ArrayList<String>()
+    val chapterIndexes = ArrayList<Int>()
+    referenceTexts.forEachIndexed { chapterIndex, text ->
+        val sliced = v8SlidingWindows(text.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+        sliced.forEach { window ->
+            windows.add(window)
+            chapterIndexes.add(chapterIndex)
+        }
+    }
+    return windows to chapterIndexes.toIntArray()
+}
+
+private fun v8ReferenceSelfSupports(
+    referenceVectors: List<V8SparseVector>,
+    referenceWindowChapterIndexes: IntArray
+): DoubleArray {
     return DoubleArray(referenceVectors.size) { referenceWindowIndex ->
         v8TopCosineMean(
             vector = referenceVectors[referenceWindowIndex],
             candidates = referenceVectors,
             limit = 8,
-            excludedIndex = referenceWindowIndex
+            excludedIndex = referenceWindowIndex,
+            excludedChapterIndexes = referenceWindowChapterIndexes,
+            excludedChapter = referenceWindowChapterIndexes.getOrElse(referenceWindowIndex) { -1 }
         )
     }
 }
@@ -502,7 +530,8 @@ private fun v8ReferenceSelfSupports(referenceVectors: List<V8SparseVector>): Dou
 class V8IdentitySketch private constructor(
     private val weights: Map<String, Double>,
     private val idf: Map<String, Double>,
-    private val config: V8PsbmtConfig
+    private val config: V8PsbmtConfig,
+    private val excludedChapterWeights: List<Map<String, Double>> = emptyList()
 ) {
     private val supportCache = LinkedHashMap<String, Double>()
 
@@ -511,17 +540,26 @@ class V8IdentitySketch private constructor(
 
     fun support(segment: String): Double {
         return supportCache.getOrPut(segment) {
-            val grams = v8CharNgramCounts(v8Compact(segment), config.identityMinGram, config.identityMaxGram, chineseOnly = true)
-            var shared = 0.0
-            var total = 0.0
-            grams.forEach { (gram, count) ->
-                val base = sqrt(gram.length.toDouble()) * (idf[gram] ?: 0.2) * count
-                total += base
-                val weight = weights[gram]
-                if (weight != null) shared += min(base, weight * count)
-            }
-            if (total <= 0.0) 0.0 else (shared / total).coerceIn(0.0, 1.0)
+            scoreSegment(segment, weights)
         }
+    }
+
+    fun supportExcludingChapter(segment: String, excludedChapterIndex: Int): Double {
+        val activeWeights = excludedChapterWeights.getOrNull(excludedChapterIndex) ?: return support(segment)
+        return scoreSegment(segment, activeWeights)
+    }
+
+    private fun scoreSegment(segment: String, activeWeights: Map<String, Double>): Double {
+        val grams = v8CharNgramCounts(v8Compact(segment), config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+        var shared = 0.0
+        var total = 0.0
+        grams.forEach { (gram, count) ->
+            val base = sqrt(gram.length.toDouble()) * (idf[gram] ?: 0.2) * count
+            total += base
+            val weight = activeWeights[gram]
+            if (weight != null) shared += min(base, weight * count)
+        }
+        return if (total <= 0.0) 0.0 else (shared / total).coerceIn(0.0, 1.0)
     }
 
     companion object {
@@ -530,10 +568,12 @@ class V8IdentitySketch private constructor(
             idf: Map<String, Double>,
             config: V8PsbmtConfig
         ): V8IdentitySketch {
+            val chapterCounts = referenceTexts.map { text ->
+                v8CharNgramCounts(v8Compact(text.take(5_000)), config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+            }
             val frequency = LinkedHashMap<String, Int>()
             val coverage = LinkedHashMap<String, Int>()
-            referenceTexts.forEach { text ->
-                val counts = v8CharNgramCounts(v8Compact(text.take(5_000)), config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+            chapterCounts.forEach { counts ->
                 counts.forEach { (gram, count) -> frequency[gram] = (frequency[gram] ?: 0) + count }
                 counts.keys.forEach { gram -> coverage[gram] = (coverage[gram] ?: 0) + 1 }
             }
@@ -546,7 +586,27 @@ class V8IdentitySketch private constructor(
                     sqrt(gram.length.toDouble())
                 if (weight >= config.minIdentityWeight) weights[gram] = weight
             }
-            return V8IdentitySketch(weights, idf, config)
+            val excludedWeights = if (chapterCounts.size >= 2) {
+                chapterCounts.map { excluded ->
+                    val subWeights = LinkedHashMap<String, Double>()
+                    frequency.forEach { (gram, totalCount) ->
+                        val remainingCount = totalCount - (excluded[gram] ?: 0)
+                        val remainingCoverage = (coverage[gram] ?: 0) - if (excluded.containsKey(gram)) 1 else 0
+                        if (remainingCount > 0 && remainingCoverage > 0) {
+                            val rarity = idf[gram] ?: 0.2
+                            val weight = ln(1.0 + remainingCount) *
+                                ln(1.0 + remainingCoverage) *
+                                rarity *
+                                sqrt(gram.length.toDouble())
+                            if (weight >= config.minIdentityWeight) subWeights[gram] = weight
+                        }
+                    }
+                    subWeights
+                }
+            } else {
+                emptyList()
+            }
+            return V8IdentitySketch(weights, idf, config, excludedWeights)
         }
     }
 }
@@ -735,12 +795,24 @@ private fun v8TopCosineMean(
     vector: V8SparseVector,
     candidates: List<V8SparseVector>,
     limit: Int,
-    excludedIndex: Int = -1
+    excludedIndex: Int = -1,
+    excludedChapterIndexes: IntArray? = null,
+    excludedChapter: Int = -1
 ): Double {
+    val useChapterExclusion = excludedChapter >= 0 &&
+        excludedChapterIndexes != null &&
+        excludedChapterIndexes.size == candidates.size &&
+        excludedChapterIndexes.any { candidateChapter -> candidateChapter != excludedChapter }
     return v8TopMeanBounded(
         valueCount = candidates.size,
         limit = limit,
-        excludedIndex = excludedIndex
+        isExcluded = { index ->
+            if (useChapterExclusion) {
+                excludedChapterIndexes!![index] == excludedChapter
+            } else {
+                index == excludedIndex
+            }
+        }
     ) { index ->
         v8Cosine(vector, candidates[index])
     }
@@ -754,9 +826,13 @@ private inline fun v8TopMeanBounded(
     valueCount: Int,
     limit: Int,
     excludedIndex: Int = -1,
+    crossinline isExcluded: (Int) -> Boolean = { index -> index == excludedIndex },
     valueAt: (Int) -> Double
 ): Double {
-    val candidateCount = valueCount - if (excludedIndex in 0 until valueCount) 1 else 0
+    var candidateCount = 0
+    for (index in 0 until valueCount) {
+        if (!isExcluded(index)) candidateCount += 1
+    }
     if (candidateCount == 0) return 0.0
     require(limit >= 0) { "Requested element count $limit is less than zero." }
     if (limit == 0) return Double.NaN
@@ -764,7 +840,7 @@ private inline fun v8TopMeanBounded(
     val top = DoubleArray(min(limit, candidateCount))
     var topSize = 0
     for (index in 0 until valueCount) {
-        if (index == excludedIndex) continue
+        if (isExcluded(index)) continue
         val value = valueAt(index)
         var insertionIndex = topSize
         while (
