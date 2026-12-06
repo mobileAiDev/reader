@@ -2239,7 +2239,9 @@ class SourceEngineReaderContentProviderTest {
     }
 
     @Test
-    fun progressiveSearchStartsTier2OnlyAfterTier1SearchTimeout() = runBlocking {
+    fun progressiveSearchStartsTier2AfterTheTier1UnlockWaitWithoutWaitingForTheSlowTier1Source() = runBlocking {
+        // V2 lanes: tier 2 unlocks once tier 1 is fully dispatched and its unlock wait (4s) elapsed; it no
+        // longer waits for the slow tier-1 request (12s) nor the old 10s tier barrier.
         val tier1 = changduSource("瀑布慢T1", "https://waterfall-slow-tier1.example")
         val tier2A = changduSource("瀑布快T2A", "https://waterfall-fast-tier2-a.example")
         val tier2B = changduSource("瀑布快T2B", "https://waterfall-fast-tier2-b.example")
@@ -2302,8 +2304,12 @@ class SourceEngineReaderContentProviderTest {
 
         assertTrue("expected tier2 fetches", tier2FetchTimes.isNotEmpty())
         assertTrue(
-            "tier2 started too early: $tier2FetchTimes",
-            tier2FetchTimes.minOrNull()!! >= 9_500L
+            "tier2 started before the tier-1 unlock wait: $tier2FetchTimes",
+            tier2FetchTimes.minOrNull()!! >= 3_500L
+        )
+        assertTrue(
+            "tier2 must not wait for the slow tier-1 source: $tier2FetchTimes",
+            tier2FetchTimes.minOrNull()!! < 9_500L
         )
         assertEquals("瀑布测试书", books.first().title)
     }
@@ -6179,10 +6185,15 @@ class SourceEngineReaderContentProviderTest {
         assertTrue("expected progressive updates, got none", updates.isNotEmpty())
         assertEquals("凡人修仙传", books.first().title)
         assertEquals("忘语", books.first().author)
-        assertTrue(
-            "expected related result to stay visible after exact result arrives, got ${books.map { it.title to it.author }}",
-            books.any { it.title == "小小凡人修仙传" && it.author == "至尊小宝" }
-        )
+        // V2 lanes may let the later-tier exact result arrive before the related result is ever published.
+        // The contract is that a related result the user already saw is not removed afterwards.
+        val relatedWasPublished = updates.any { update -> update.contains("小小凡人修仙传" to "至尊小宝") }
+        if (relatedWasPublished) {
+            assertTrue(
+                "expected related result to stay visible after exact result arrives, got ${books.map { it.title to it.author }}",
+                books.any { it.title == "小小凡人修仙传" && it.author == "至尊小宝" }
+            )
+        }
     }
 
     @Test

@@ -52,6 +52,45 @@ class SourceSearchWaterfallV2Test {
         )
     }
 
+    @Test
+    fun oneSlowTierOneSourceDoesNotHoldBackTheNextLane() = runBlocking {
+        val keyword = "慢源不阻塞测试书"
+        val tierOne = (1..8).map { index -> searchSource("一线源$index", "https://slow-lane-one-$index.example") }
+        val tierTwo = searchSource("二线源", "https://slow-lane-two.example")
+        val sources = tierOne + tierTwo
+        val slowUrl = searchEndpoint(tierOne.first())
+        val fetcher = OrderRecordingSearchFetcher(
+            delayMs = 40L,
+            delayByUrl = mapOf(slowUrl to 2_500L)
+        )
+        val engine = LegadoSourceEngine(fetcher)
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { sources },
+            sourceFinder = { url -> sources.first { it.sourceUrl == url } },
+            sourceQualityRouter = SourceQualityRouter(
+                storage = InMemorySourceQualityStorage(),
+                seed = qualitySeed(tierOne.map { it to 1 } + listOf(tierTwo to 2))
+            ),
+            // Only the completion ratio may unlock lane 2 within this test.
+            searchTierOneSettleTimeoutMs = 60_000L,
+            searchProgressPollIntervalMs = 20L
+        )
+
+        withTimeout(15_000L) { provider.searchBooksProgressively(keyword) {} }
+
+        val tierTwoStarted = fetcher.startedAt(searchEndpoint(tierTwo))
+        val slowEnded = fetcher.endedAt(slowUrl)
+        assertTrue("tier two must be requested; seen=${fetcher.requestedUrls()}", tierTwoStarted != null)
+        assertTrue("slow tier one source must finish", slowEnded != null)
+        assertTrue(
+            "tier two must start before the slow tier one source returns (started=$tierTwoStarted slowEnded=$slowEnded)",
+            tierTwoStarted!! < slowEnded!!
+        )
+    }
+
     internal companion object {
         const val EMPTY_SEARCH_HTML = "<html><body><table><tbody>" +
             "<tr><th>小说</th><th>最新章节</th><th>作者</th></tr>" +

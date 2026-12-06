@@ -144,7 +144,8 @@ class SourceEngineReaderContentProvider internal constructor(
     },
     private val searchTierOneSettleTimeoutMs: Long = SEARCH_TIER_ONE_SETTLE_TIMEOUT_MS,
     private val searchProgressPollIntervalMs: Long = SEARCH_PROGRESS_POLL_INTERVAL_MS,
-    private val searchRankStageLifecycle: suspend (String, Boolean) -> Unit = { _, _ -> }
+    private val searchRankStageLifecycle: suspend (String, Boolean) -> Unit = { _, _ -> },
+    private val searchSourceRequestHardTimeoutMs: Long = SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -446,7 +447,18 @@ class SourceEngineReaderContentProvider internal constructor(
         val firstExactCandidateTrace = AtomicReference<SearchSourceRequestTrace?>()
         val firstProgressPublishProfileLogged = AtomicBoolean(false)
         val semaphore = Semaphore(MAX_CONCURRENT_SEARCHES)
-        val sourceWaves = searchSourceTierWaves(sources, keyword)
+        val sourceLanes = searchSourceTierWaves(sources, keyword)
+        val sourceByIndex = sourceLanes.flatMap { lane -> lane.sources }.associateBy { indexed -> indexed.index }
+        val dispatchState = SourceSearchDispatchState(
+            sources = sourceLanes.flatMap { lane ->
+                lane.sources.map { indexed -> LaneSource(indexed.index, lane.tier, indexed.index.toString()) }
+            },
+            config = SourceSearchDispatchConfig(
+                maxConcurrency = MAX_CONCURRENT_SEARCHES,
+                unlockWaitMs = { lane -> searchTierSettleTimeoutMs(lane) }
+            ),
+            startedAtMs = startedAt
+        )
         var lastEmittedKey = ""
         var lastExactProgressKey = ""
         var lastBroadProgressCandidateCount = 0
@@ -695,195 +707,301 @@ class SourceEngineReaderContentProvider internal constructor(
             }
         }
 
-        fun launchSearchWave(wave: SearchSourceWave): SearchSourceWaveRuntime {
-            val waveRequestScope = newSourceRequestScope(
-                operation = "searchTier${wave.tier}",
-                key = keyword,
-                parent = rootRequestScope
-            )
-            val waveCoroutineScope = CoroutineScope(
-                searchDispatcher + SupervisorJob() + sourceRequestContext(waveRequestScope)
-            )
-            val waveJobs = wave.sources.flatMap { indexedSource ->
-                searchQueries.map { searchQuery ->
-                    waveCoroutineScope.async {
-                        ensureSourceRequestActive()
-                        var acceptedForProgress = 0
-                        semaphore.withPermit {
-                            val requestStartedAt = System.currentTimeMillis()
-                            var success = false
-                            var resultCount = 0
-                            var acceptedCount = 0
-                            var firstAccepted = ""
-                            startedSearchRequests.incrementAndGet()
-                            val search = try {
-                                when (
-                                    val value = searchEngine.search(
-                                        sources = listOf(indexedSource.source),
-                                        keyword = searchQuery,
-                                        maxSources = 1,
-                                        maxResultsPerSource = MAX_RESULTS_PER_SOURCE
-                                    )
-                                ) {
-                                    is EngineResult.Success -> {
-                                        success = SourceSearchOutcomePolicy.requestSucceeded(value.value)
-                                        if (success) successfulSearchRequests.incrementAndGet()
-                                        value.value
-                                    }
-                                    is EngineResult.Failure -> null
-                                }
-                            } finally {
-                                completedSearchRequests.incrementAndGet()
-                            } ?: run {
-                                recordSearchSourceTrace(
-                                    keyword = keyword,
-                                    trace = SearchSourceRequestTrace(
-                                        source = sourceLabel(indexedSource.source),
-                                        sourceIndex = indexedSource.index,
-                                        query = searchQuery,
-                                        durationMs = System.currentTimeMillis() - requestStartedAt,
-                                        success = success,
-                                        resultCount = resultCount,
-                                        acceptedCount = acceptedCount,
-                                        firstAccepted = firstAccepted
-                                    ),
-                                    traces = sourceRequestTraces,
-                                    firstSourceResponseLogged = firstSourceResponseLogged,
-                                    firstAcceptedCandidateLogged = firstAcceptedCandidateLogged,
-                                    firstExactCandidateLogged = firstExactCandidateLogged,
-                                    firstSourceResponseTrace = firstSourceResponseTrace,
-                                    firstAcceptedCandidateTrace = firstAcceptedCandidateTrace,
-                                    firstExactCandidateTrace = firstExactCandidateTrace
-                                )
-                                return@withPermit
-                            }
-                            resultCount = search.books.size
-                            search.books.take(MAX_RESULTS_PER_SOURCE).forEachIndexed { resultIndex, book ->
-                                val candidate = SearchCandidate(
-                                    book = book,
-                                    sourceIndex = indexedSource.index,
-                                    resultIndex = resultIndex,
-                                    searchQuery = searchQuery
-                                )
-                                if (searchCandidateAcceptedForCollection(keyword, candidate)) {
-                                    acceptedCount += 1
-                                    if (firstAccepted.isBlank()) {
-                                        firstAccepted = "${book.name}/${book.author}"
-                                    }
-                                    synchronized(candidates) {
-                                        candidates.add(candidate)
-                                    }
-                                }
-                            }
-                            acceptedForProgress = acceptedCount
-                            recordSearchSourceTrace(
-                                keyword = keyword,
-                                trace = SearchSourceRequestTrace(
-                                    source = sourceLabel(indexedSource.source),
-                                    sourceIndex = indexedSource.index,
-                                    query = searchQuery,
-                                    durationMs = System.currentTimeMillis() - requestStartedAt,
-                                    success = success,
-                                    resultCount = resultCount,
-                                    acceptedCount = acceptedCount,
-                                    firstAccepted = firstAccepted
-                                ),
-                                traces = sourceRequestTraces,
-                                firstSourceResponseLogged = firstSourceResponseLogged,
-                                firstAcceptedCandidateLogged = firstAcceptedCandidateLogged,
-                                firstExactCandidateLogged = firstExactCandidateLogged,
-                                firstSourceResponseTrace = firstSourceResponseTrace,
-                                firstAcceptedCandidateTrace = firstAcceptedCandidateTrace,
-                                firstExactCandidateTrace = firstExactCandidateTrace
-                            )
-                        }
-                        if (progressive && acceptedForProgress > 0) {
-                            progressSignals.trySend(Unit)
-                        }
-                    }
+        val laneRuntimes = HashMap<Int, SearchSourceWaveRuntime>()
+        val watchdogSupervisor = SupervisorJob(coroutineContext[Job])
+        val watchdogScope = CoroutineScope(Dispatchers.Default + watchdogSupervisor)
+        val readyStageSupervisor = SupervisorJob(coroutineContext[Job])
+        val readyStageScope = CoroutineScope(coroutineContext + readyStageSupervisor)
+        val completionSignals = Channel<Unit>(Channel.CONFLATED)
+        val inFlightRequests = AtomicInteger()
+
+        fun laneRuntime(lane: Int): SearchSourceWaveRuntime {
+            return laneRuntimes.getOrPut(lane) {
+                val laneRequestScope = newSourceRequestScope(
+                    operation = "searchTier$lane",
+                    key = keyword,
+                    parent = rootRequestScope
+                )
+                val laneCoroutineScope = CoroutineScope(
+                    searchDispatcher + SupervisorJob() + sourceRequestContext(laneRequestScope)
+                )
+                SearchSourceWaveRuntime(laneRequestScope, laneCoroutineScope).also { runtime ->
+                    searchWaveRuntimes.add(runtime)
                 }
             }
-            searchJobs.addAll(waveJobs)
-            val runtime = SearchSourceWaveRuntime(waveRequestScope, waveCoroutineScope, waveJobs)
-            searchWaveRuntimes.add(runtime)
-            return runtime
         }
+
+        suspend fun runSourceSearchRequest(
+            indexedSource: IndexedSearchSource,
+            searchQuery: String
+        ): SearchSourceRequestResult {
+            ensureSourceRequestActive()
+            var acceptedForProgress = 0
+            var requestCompleted = false
+            var requestSucceeded = false
+            semaphore.withPermit {
+                val requestStartedAt = System.currentTimeMillis()
+                var success = false
+                var resultCount = 0
+                var acceptedCount = 0
+                var firstAccepted = ""
+                startedSearchRequests.incrementAndGet()
+                val search = try {
+                    when (
+                        val value = searchEngine.search(
+                            sources = listOf(indexedSource.source),
+                            keyword = searchQuery,
+                            maxSources = 1,
+                            maxResultsPerSource = MAX_RESULTS_PER_SOURCE
+                        )
+                    ) {
+                        is EngineResult.Success -> {
+                            success = SourceSearchOutcomePolicy.requestSucceeded(value.value)
+                            if (success) successfulSearchRequests.incrementAndGet()
+                            value.value
+                        }
+                        is EngineResult.Failure -> null
+                    }
+                } finally {
+                    completedSearchRequests.incrementAndGet()
+                    requestCompleted = true
+                    requestSucceeded = success
+                } ?: run {
+                    recordSearchSourceTrace(
+                        keyword = keyword,
+                        trace = SearchSourceRequestTrace(
+                            source = sourceLabel(indexedSource.source),
+                            sourceIndex = indexedSource.index,
+                            query = searchQuery,
+                            durationMs = System.currentTimeMillis() - requestStartedAt,
+                            success = success,
+                            resultCount = resultCount,
+                            acceptedCount = acceptedCount,
+                            firstAccepted = firstAccepted
+                        ),
+                        traces = sourceRequestTraces,
+                        firstSourceResponseLogged = firstSourceResponseLogged,
+                        firstAcceptedCandidateLogged = firstAcceptedCandidateLogged,
+                        firstExactCandidateLogged = firstExactCandidateLogged,
+                        firstSourceResponseTrace = firstSourceResponseTrace,
+                        firstAcceptedCandidateTrace = firstAcceptedCandidateTrace,
+                        firstExactCandidateTrace = firstExactCandidateTrace
+                    )
+                    return@withPermit
+                }
+                resultCount = search.books.size
+                search.books.take(MAX_RESULTS_PER_SOURCE).forEachIndexed { resultIndex, book ->
+                    val candidate = SearchCandidate(
+                        book = book,
+                        sourceIndex = indexedSource.index,
+                        resultIndex = resultIndex,
+                        searchQuery = searchQuery
+                    )
+                    if (searchCandidateAcceptedForCollection(keyword, candidate)) {
+                        acceptedCount += 1
+                        if (firstAccepted.isBlank()) {
+                            firstAccepted = "${book.name}/${book.author}"
+                        }
+                        synchronized(candidates) {
+                            candidates.add(candidate)
+                        }
+                    }
+                }
+                acceptedForProgress = acceptedCount
+                recordSearchSourceTrace(
+                    keyword = keyword,
+                    trace = SearchSourceRequestTrace(
+                        source = sourceLabel(indexedSource.source),
+                        sourceIndex = indexedSource.index,
+                        query = searchQuery,
+                        durationMs = System.currentTimeMillis() - requestStartedAt,
+                        success = success,
+                        resultCount = resultCount,
+                        acceptedCount = acceptedCount,
+                        firstAccepted = firstAccepted
+                    ),
+                    traces = sourceRequestTraces,
+                    firstSourceResponseLogged = firstSourceResponseLogged,
+                    firstAcceptedCandidateLogged = firstAcceptedCandidateLogged,
+                    firstExactCandidateLogged = firstExactCandidateLogged,
+                    firstSourceResponseTrace = firstSourceResponseTrace,
+                    firstAcceptedCandidateTrace = firstAcceptedCandidateTrace,
+                    firstExactCandidateTrace = firstExactCandidateTrace
+                )
+            }
+            return SearchSourceRequestResult(
+                accepted = acceptedForProgress,
+                completed = requestCompleted,
+                success = requestSucceeded
+            )
+        }
+
+        fun launchSourceRequest(laneSource: LaneSource) {
+            val indexedSource = sourceByIndex.getValue(laneSource.index)
+            val runtime = laneRuntime(laneSource.lane)
+            inFlightRequests.incrementAndGet()
+            val job = runtime.coroutineScope.async {
+                val requestScope = newSourceRequestScope(
+                    operation = "searchSource",
+                    key = sourceLabel(indexedSource.source),
+                    parent = runtime.requestScope
+                )
+                val requestStartedAt = System.currentTimeMillis()
+                val finished = AtomicBoolean(false)
+                val timedOut = AtomicBoolean(false)
+                // Per-request hard timeout. Lane unlocking never cancels in-flight work; only this does.
+                // The watchdog runs off the (possibly fully blocked) search threads.
+                val watchdog = watchdogScope.launch {
+                    delay(searchSourceRequestHardTimeoutMs)
+                    if (!finished.get()) {
+                        timedOut.set(true)
+                        cancelSourceRequests(requestScope)
+                    }
+                }
+                var accepted = 0
+                var anyCompleted = false
+                var anySucceeded = false
+                try {
+                    withContext(sourceRequestContext(requestScope)) {
+                        searchQueries.forEach { searchQuery ->
+                            val result = runSourceSearchRequest(indexedSource, searchQuery)
+                            accepted += result.accepted
+                            anyCompleted = anyCompleted || result.completed
+                            anySucceeded = anySucceeded || result.success
+                        }
+                    }
+                } finally {
+                    finished.set(true)
+                    watchdog.cancel()
+                    val durationMs = System.currentTimeMillis() - requestStartedAt
+                    if (timedOut.get()) {
+                        metrics.timedOutRequests.incrementAndGet()
+                        AiBridgeTrace.event(
+                            "source_search_request_timeout",
+                            keyword,
+                            AiBridgeTrace.fields(
+                                "source" to sourceLabel(indexedSource.source),
+                                "lane" to laneSource.lane,
+                                "timeoutMs" to searchSourceRequestHardTimeoutMs,
+                                "durationMs" to durationMs
+                            )
+                        )
+                    }
+                    recordSearchSourceHealth(
+                        source = indexedSource.source,
+                        completed = anyCompleted,
+                        succeeded = anySucceeded,
+                        timedOut = timedOut.get(),
+                        // Requests cut by an early stop / new search / back are not the source's fault.
+                        cancelled = !timedOut.get() &&
+                            (requestScope.isCancelledInChain() || coroutineContext[Job]?.isCancelled == true),
+                        durationMs = durationMs
+                    )
+                    inFlightRequests.decrementAndGet()
+                    synchronized(dispatchState) {
+                        dispatchState.onCompleted(laneSource.key, System.currentTimeMillis())
+                    }
+                    completionSignals.trySend(Unit)
+                }
+                if (progressive && accepted > 0) {
+                    progressSignals.trySend(Unit)
+                }
+            }
+            searchJobs.add(job)
+        }
+
         try {
             val deadline = startedAt + totalTimeoutMs
-            for (wave in sourceWaves) {
-                if (System.currentTimeMillis() >= deadline) break
-                AiBridgeTrace.event(
-                    "source_search_tier_wave_started",
-                    keyword,
-                    AiBridgeTrace.fields(
-                        "tier" to wave.tier,
-                        "sources" to wave.sources.size,
-                        "queries" to searchQueries.size,
-                        "elapsedMs" to (System.currentTimeMillis() - startedAt)
-                    )
-                )
-                val runtime = launchSearchWave(wave)
-                val waveJobs = runtime.jobs
-                val waveDeadline = minOf(deadline, System.currentTimeMillis() + searchTierSettleTimeoutMs(wave.tier))
-                while (waveJobs.any { job -> !job.isCompleted } && System.currentTimeMillis() < waveDeadline) {
-                    delay(searchProgressPollIntervalMs)
-                    if (progressive) progressSignals.trySend(Unit)
-                }
-                val activeJobs = waveJobs.count { job -> !job.isCompleted }
-                if (activeJobs > 0) {
-                    waveJobs.forEach { job ->
-                        if (!job.isCompleted) job.cancel()
-                    }
-                    cancelSourceRequests(runtime.requestScope)
-                    AiBridgeTrace.event(
-                        "source_search_tier_wave_cancelled",
-                        keyword,
-                        AiBridgeTrace.fields(
-                            "tier" to wave.tier,
-                            "cancelledJobs" to activeJobs,
-                            "elapsedMs" to (System.currentTimeMillis() - startedAt)
-                        )
-                    )
-                }
-                AiBridgeTrace.event(
-                    "source_search_tier_wave_settled",
-                    keyword,
-                    AiBridgeTrace.fields(
-                        "tier" to wave.tier,
-                        "sources" to wave.sources.size,
-                        "completedJobs" to waveJobs.count { job -> job.isCompleted },
-                        "activeJobs" to waveJobs.count { job -> !job.isCompleted },
-                        "started" to startedSearchRequests.get(),
-                        "completed" to completedSearchRequests.get(),
-                        "candidates" to synchronized(candidates) { candidates.size },
-                        "elapsedMs" to (System.currentTimeMillis() - startedAt)
-                    )
-                )
-                if (progressive && !progressOutputReadyToStop(keyword, lastOutput)) {
-                    emitReadyOutputForCurrentCandidates(
-                        stage = "tier${wave.tier}_ready",
-                        rankTimeoutMs = searchTierReadyRankTimeoutMs(wave.tier)
-                    )
-                }
+            while (true) {
+                ensureSourceRequestActive()
+                val now = System.currentTimeMillis()
+                if (now >= deadline) break
                 if (progressive && progressOutputReadyToStop(keyword, lastOutput)) {
                     AiBridgeTrace.event(
                         "source_search_tier_waterfall_stopped",
                         keyword,
                         AiBridgeTrace.fields(
                             "reason" to "progress_ready",
-                            "tier" to wave.tier,
+                            "tier" to (synchronized(dispatchState) { dispatchState.unlockedLanes().maxOrNull() } ?: 0),
                             "output" to lastOutput.size,
                             "started" to startedSearchRequests.get(),
                             "completed" to completedSearchRequests.get(),
+                            "inFlight" to inFlightRequests.get(),
+                            "elapsedMs" to (now - startedAt)
+                        )
+                    )
+                    metrics.stop("progress_ready", inFlightRequests.get())
+                    break
+                }
+                val step = synchronized(dispatchState) {
+                    Triple(
+                        dispatchState.nextToDispatch(now, inFlightRequests.get()),
+                        dispatchState.drainNewlyUnlocked(),
+                        dispatchState.drainNewlySettled()
+                    )
+                }
+                step.second.forEach { unlock ->
+                    metrics.lanesUnlocked.incrementAndGet()
+                    AiBridgeTrace.event(
+                        "source_search_tier_wave_started",
+                        keyword,
+                        AiBridgeTrace.fields(
+                            "tier" to unlock.lane,
+                            "sources" to unlock.sources,
+                            "queries" to searchQueries.size,
+                            "reason" to unlock.reason,
+                            "elapsedMs" to (now - startedAt)
+                        )
+                    )
+                }
+                step.first.forEach { laneSource -> launchSourceRequest(laneSource) }
+                step.third.forEach { lane ->
+                    AiBridgeTrace.event(
+                        "source_search_tier_wave_settled",
+                        keyword,
+                        AiBridgeTrace.fields(
+                            "tier" to lane,
+                            "started" to startedSearchRequests.get(),
+                            "completed" to completedSearchRequests.get(),
+                            "inFlight" to inFlightRequests.get(),
+                            "candidates" to synchronized(candidates) { candidates.size },
                             "elapsedMs" to (System.currentTimeMillis() - startedAt)
                         )
                     )
-                    metrics.stop("progress_ready", searchJobs.count { job -> !job.isCompleted })
+                    if (progressive) {
+                        readyStageScope.launch {
+                            if (!progressOutputReadyToStop(keyword, lastOutput)) {
+                                emitReadyOutputForCurrentCandidates(
+                                    stage = "tier${lane}_ready",
+                                    rankTimeoutMs = searchTierReadyRankTimeoutMs(lane)
+                                )
+                            }
+                            completionSignals.trySend(Unit)
+                        }
+                    }
+                }
+                if (synchronized(dispatchState) { dispatchState.isAllCompleted() }) {
+                    metrics.markReason("completed")
+                    // Every source answered: let queued lane-ready ranks finish (they are bounded by their
+                    // own rank timeouts) so their publications keep the same order as before.
+                    if (progressive) {
+                        readyStageSupervisor.children.toList().forEach { job -> job.join() }
+                    }
                     break
                 }
+                val nextUnlockAt = synchronized(dispatchState) { dispatchState.nextTimedUnlockAtMs() }
+                val waitMs = listOfNotNull(
+                    searchProgressPollIntervalMs,
+                    nextUnlockAt?.let { unlockAt -> unlockAt - now },
+                    deadline - now
+                ).minOrNull()?.coerceAtLeast(1L) ?: searchProgressPollIntervalMs
+                withTimeoutOrNull(waitMs) { completionSignals.receive() }
+                if (progressive) progressSignals.trySend(Unit)
             }
             if (searchJobs.any { job -> !job.isCompleted }) {
-                metrics.stop("deadline", searchJobs.count { job -> !job.isCompleted })
+                if (metrics.stopReason() != "progress_ready") {
+                    metrics.stop("deadline", inFlightRequests.get())
+                }
                 AiBridgeTrace.state(
                     "source_search_timeout",
                     keyword,
@@ -893,11 +1011,14 @@ class SourceEngineReaderContentProvider internal constructor(
             }
             searchJobs.forEach { it.cancel() }
         } finally {
+            completionSignals.close()
             progressSignals.close()
             withContext(NonCancellable) {
+                readyStageSupervisor.cancelAndJoin()
                 progressPumpJob?.cancelAndJoin()
             }
             progressPumpSupervisor.cancel()
+            watchdogSupervisor.cancel()
             searchWaveRuntimes.forEach { runtime ->
                 runtime.coroutineScope.coroutineContext.cancelChildren()
                 cancelSourceRequests(runtime.requestScope)
@@ -1037,22 +1158,35 @@ class SourceEngineReaderContentProvider internal constructor(
         val staticSources = indexedSources.filterNot { indexed ->
             searchSourceIdentityKey(indexed.source) in personalKeys
         }
-        return listOf(1, 2, 3).mapNotNull { tier ->
-            val tierSources = staticSources.filter { indexed ->
+        val personalLane = personalSources.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(0, it) }
+        val staticLanes = listOf(1, 2, 3).mapNotNull { tier ->
+            staticSources.filter { indexed ->
                 sourceQualityRouter.sourceDebugSnapshot(indexed.source).tier == tier
-            }
-            val waveSources = if (tier == 1) personalSources + tierSources else tierSources
-            waveSources.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(tier, it) }
+            }.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(tier, it) }
         }
+        return listOfNotNull(personalLane) + staticLanes
+    }
+
+    @Suppress("UNUSED_PARAMETER")
+    private fun recordSearchSourceHealth(
+        source: BookSource,
+        completed: Boolean,
+        succeeded: Boolean,
+        timedOut: Boolean,
+        cancelled: Boolean,
+        durationMs: Long
+    ) {
+        // Online source health is recorded from phase 3 on.
     }
 
     private fun searchSourceIdentityKey(source: BookSource): String {
         return source.sourceUrl.ifBlank { source.sourceName }
     }
 
+    /** How long lane [tier] may run before the next lane unlocks anyway (it never cancels in-flight work). */
     private fun searchTierSettleTimeoutMs(tier: Int): Long {
         return when (tier) {
-            1 -> searchTierOneSettleTimeoutMs
+            0, 1 -> searchTierOneSettleTimeoutMs
             2 -> SEARCH_TIER_TWO_SETTLE_TIMEOUT_MS
             else -> SEARCH_TIER_THREE_SETTLE_TIMEOUT_MS
         }
@@ -1060,7 +1194,7 @@ class SourceEngineReaderContentProvider internal constructor(
 
     private fun searchTierReadyRankTimeoutMs(tier: Int): Long {
         val tierBaseTimeoutMs = when (tier) {
-            1 -> SEARCH_TIER_ONE_READY_RANK_TIMEOUT_MS
+            0, 1 -> SEARCH_TIER_ONE_READY_RANK_TIMEOUT_MS
             2 -> SEARCH_TIER_TWO_READY_RANK_TIMEOUT_MS
             else -> SEARCH_TIER_THREE_READY_RANK_TIMEOUT_MS
         }
@@ -11749,8 +11883,13 @@ class SourceEngineReaderContentProvider internal constructor(
 
     private data class SearchSourceWaveRuntime(
         val requestScope: SourceRequestScope,
-        val coroutineScope: CoroutineScope,
-        val jobs: List<Deferred<Unit>>
+        val coroutineScope: CoroutineScope
+    )
+
+    private data class SearchSourceRequestResult(
+        val accepted: Int,
+        val completed: Boolean,
+        val success: Boolean
     )
 
     private data class SearchValidationCandidateBatch(
@@ -12076,9 +12215,11 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val SEARCH_VISIBLE_COMPLETED_RANK_TIMEOUT_MS = 20_000L
         private const val SEARCH_PROGRESS_GROUPS_VALIDATION_TOTAL_TIMEOUT_MS = 5_000L
         private const val SEARCH_PROGRESS_EXACT_GROUPS_VALIDATION_TOTAL_TIMEOUT_MS = 15_000L
-        private const val SEARCH_TIER_ONE_SETTLE_TIMEOUT_MS = 10_000L
-        private const val SEARCH_TIER_TWO_SETTLE_TIMEOUT_MS = 60_000L
-        private const val SEARCH_TIER_THREE_SETTLE_TIMEOUT_MS = 60_000L
+        // Lane unlock waits (measured from when a lane is fully dispatched). Unlocking never cancels work.
+        private const val SEARCH_TIER_ONE_SETTLE_TIMEOUT_MS = 4_000L
+        private const val SEARCH_TIER_TWO_SETTLE_TIMEOUT_MS = 8_000L
+        private const val SEARCH_TIER_THREE_SETTLE_TIMEOUT_MS = 8_000L
+        private const val SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS = 15_000L
         private const val SEARCH_TIER_ONE_READY_RANK_TIMEOUT_MS = 12_000L
         private const val SEARCH_TIER_TWO_READY_RANK_TIMEOUT_MS = 20_000L
         private const val SEARCH_TIER_THREE_READY_RANK_TIMEOUT_MS = 30_000L
