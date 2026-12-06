@@ -200,6 +200,7 @@ class SearchViewModel : ViewModel() {
                 "source_search_ui_publish",
                 query,
                 "tag_search.ui_stage_publish_count_${visibleBooks.size}_final_${final}_elapsedMs_${elapsedMs}" +
+                    "_ready_${visibleBooks.count { book -> book.readingReady }}" +
                     "_top_${visibleBooks.take(3).joinToString("_") { book ->
                         "${book.title.orEmpty()}/${book.author.orEmpty()}".traceToken()
                     }}" +

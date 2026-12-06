@@ -356,7 +356,63 @@ class SourceEngineReaderContentProvider internal constructor(
     ): List<BookSearchResult> {
         val keyword = query?.trim().orEmpty()
         if (keyword.isBlank()) return emptyList()
-        val startedAt = System.currentTimeMillis()
+        val metrics = SourceSearchRunMetrics()
+        val counters = SearchSummaryCounters()
+        var finalOutput: List<BookSearchResult> = emptyList()
+        try {
+            finalOutput = searchBooksWaterfallRun(
+                keyword = keyword,
+                totalTimeoutMs = totalTimeoutMs,
+                progressive = progressive,
+                onUpdate = onUpdate,
+                metrics = metrics,
+                counters = counters
+            )
+            return finalOutput
+        } catch (error: CancellationException) {
+            metrics.markReason("cancelled")
+            throw error
+        } catch (error: Throwable) {
+            metrics.markReason("error")
+            throw error
+        } finally {
+            metrics.onPublished(
+                resultCount = finalOutput.size,
+                readableCount = finalOutput.count { book -> book.readingReady }
+            )
+            AiBridgeTrace.event(
+                "source_search_summary",
+                keyword,
+                metrics.summaryFields(
+                    progressive = progressive,
+                    sources = counters.sources,
+                    started = counters.started,
+                    completed = counters.completed,
+                    success = counters.success,
+                    rawCandidates = counters.rawCandidates,
+                    output = finalOutput.size
+                )
+            )
+        }
+    }
+
+    private class SearchSummaryCounters {
+        @Volatile var sources: Int = 0
+        @Volatile var started: Int = 0
+        @Volatile var completed: Int = 0
+        @Volatile var success: Int = 0
+        @Volatile var rawCandidates: Int = 0
+    }
+
+    private suspend fun searchBooksWaterfallRun(
+        keyword: String,
+        totalTimeoutMs: Long,
+        progressive: Boolean,
+        onUpdate: suspend (List<BookSearchResult>) -> Unit,
+        metrics: SourceSearchRunMetrics,
+        counters: SearchSummaryCounters
+    ): List<BookSearchResult> {
+        val startedAt = metrics.startedAtMs
         val candidates = Collections.synchronizedList(ArrayList<SearchCandidate>())
         val compatibleSources = sourceProvider()
         val sources = searchSourcesFor(compatibleSources, keyword).take(MAX_SEARCH_SOURCES)
@@ -403,9 +459,11 @@ class SourceEngineReaderContentProvider internal constructor(
         val hasPublishedReadingReadyOutput = AtomicBoolean(false)
 
         suspend fun publishSearchOutput(output: List<BookSearchResult>) {
-            if (output.any { book -> book.readingReady }) {
+            val readableCount = output.count { book -> book.readingReady }
+            if (readableCount > 0) {
                 hasPublishedReadingReadyOutput.set(true)
             }
+            metrics.onPublished(resultCount = output.size, readableCount = readableCount)
             onUpdate(output)
         }
 
@@ -820,10 +878,12 @@ class SourceEngineReaderContentProvider internal constructor(
                             "elapsedMs" to (System.currentTimeMillis() - startedAt)
                         )
                     )
+                    metrics.stop("progress_ready", searchJobs.count { job -> !job.isCompleted })
                     break
                 }
             }
             if (searchJobs.any { job -> !job.isCompleted }) {
+                metrics.stop("deadline", searchJobs.count { job -> !job.isCompleted })
                 AiBridgeTrace.state(
                     "source_search_timeout",
                     keyword,
@@ -844,6 +904,11 @@ class SourceEngineReaderContentProvider internal constructor(
             }
             searchDispatcher.close()
             searchExecutor.shutdownNow()
+            counters.sources = sources.size
+            counters.started = startedSearchRequests.get()
+            counters.completed = completedSearchRequests.get()
+            counters.success = successfulSearchRequests.get()
+            counters.rawCandidates = synchronized(candidates) { candidates.size }
         }
 
         ensureSourceRequestActive()
