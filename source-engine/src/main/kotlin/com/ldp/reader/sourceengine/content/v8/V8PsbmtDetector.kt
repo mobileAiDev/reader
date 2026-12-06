@@ -76,7 +76,7 @@ class V8PsbmtDetector(
             .map { window -> window.withSupport(support.membership(window.text), support.identity(window.text)) }
         val future = buildFutureEvidence(futureTexts, support, calibration)
         val candidates = scanCandidates(current.body, currentWindows, support, calibration, future)
-        val whole = wholeChapter(currentWindows, future, calibration)
+        val whole = wholeChapter(currentWindows, future, calibration, support)
         val decision = decide(candidates, whole)
 
         return V8PsbmtResult(
@@ -107,6 +107,7 @@ class V8PsbmtDetector(
         future: V8FutureEvidence
     ): List<V8Candidate> {
         val offsets = candidateOffsets(text)
+        val bucketPrefixCache = HashMap<Int, Pair<Double, Double>>()
         return offsets.mapNotNull { offset ->
             if (offset >= text.length) return@mapNotNull null
             val postWindows = currentWindows
@@ -118,10 +119,7 @@ class V8PsbmtDetector(
                 .take(config.maxSuffixWindows)
             if (postWindows.sumOf { window -> window.end - window.start } < config.minSuffixChars) return@mapNotNull null
 
-            val prefix = text.substring(0, offset)
             val suffixText = text.substring(offset, min(text.length, offset + config.maxFragmentChars))
-            val prefixSupport = support.membership(prefix)
-            val prefixIdentity = support.identity(prefix)
             val suffixSupports = postWindows.map { window -> window.support }
             val suffixIdentities = postWindows.map { window -> window.identity }
             val suffixMedian = suffixSupports.median()
@@ -130,8 +128,6 @@ class V8PsbmtDetector(
             val longestLowRun = suffixSupports.longestRun { value -> value < calibration.lowThreshold }
             val suffixIdentityLowRatio = suffixIdentities.count { value -> value < config.identityLowThreshold }
                 .toDouble() / suffixIdentities.size.coerceAtLeast(1)
-            val belongDrop = prefixSupport - suffixMedian
-            val identityDrop = prefixIdentity - suffixIdentities.median()
             val futureSupport = future.suffixSupport(postWindows, support)
             val futureIdentitySupport = future.suffixIdentitySupport(postWindows)
             val localRupture = localRupture(text, offset)
@@ -139,7 +135,8 @@ class V8PsbmtDetector(
             val fragmentTail = offset <= config.maxFragmentOffset &&
                 suffixText.length >= config.minFragmentChars &&
                 suffixRepeatRatio <= config.fragmentRepeatRatio &&
-                localRupture >= config.fragmentLocalRupture
+                localRupture >= config.fragmentLocalRupture &&
+                !isDialogueContinuationSplit(text, offset)
             val futureRescue = future.trusted &&
                 futureSupport >= config.futureRescueThreshold &&
                 !(fragmentTail && future.fragmentRisk)
@@ -155,6 +152,36 @@ class V8PsbmtDetector(
             val persistentLow = suffixLowRatio >= config.wrongSuffixLowRatio &&
                 longestLowRun >= config.wrongLongestLowRun
             val suffixAbsolutelyLow = suffixMedian < calibration.lowThreshold && persistentLow
+            val needsPrefixSemantic = !futureRescue && !tailRisk && !suffixSafe && (
+                suffixAbsolutelyLow ||
+                    fragmentTail ||
+                    (
+                        offset <= config.maxFragmentOffset &&
+                            (
+                                (suffixLowRatio >= config.suspectSuffixLowRatio &&
+                                    longestLowRun >= config.suspectLongestLowRun) ||
+                                    (localRupture >= config.suspectLocalRupture &&
+                                        suffixRepeatRatio <= config.suspectFragmentRepeatRatio)
+                                )
+                        )
+                )
+            val (prefixSupport, prefixIdentity) = if (needsPrefixSemantic) {
+                val bucketOffset = ((offset / 64).coerceAtLeast(1) * 64).coerceAtMost(offset)
+                bucketPrefixCache.getOrPut(bucketOffset) {
+                    val bucketPrefix = text.substring(0, bucketOffset)
+                    support.membership(bucketPrefix) to support.identity(bucketPrefix)
+                }
+            } else {
+                val priorWindows = currentWindows.filter { window -> window.end <= offset }
+                if (priorWindows.isNotEmpty()) {
+                    priorWindows.map { window -> window.support }.median() to
+                        priorWindows.map { window -> window.identity }.median()
+                } else {
+                    0.0 to 0.0
+                }
+            }
+            val belongDrop = prefixSupport - suffixMedian
+            val identityDrop = prefixIdentity - suffixIdentities.median()
             val prefixBelongs = prefixSupport >= calibration.prefixThreshold
             val fragmentPrefixBelongs = fragmentTail &&
                 offset >= config.minFragmentPrefixChars &&
@@ -307,15 +334,16 @@ class V8PsbmtDetector(
                 0.10 * localRupture +
                 0.14 * fragmentNorm +
                 positionBonus(offset) +
-                if (tailRisk) 0.10 else 0.0 -
-                    if (futureRescue) 0.35 else 0.0
+                (if (tailRisk) 0.10 else 0.0) -
+                (if (futureRescue) 0.35 else 0.0)
             ).coerceIn(0.0, 1.0)
     }
 
     private fun wholeChapter(
         windows: List<V8Window>,
         future: V8FutureEvidence,
-        calibration: V8Calibration
+        calibration: V8Calibration,
+        support: V8Support
     ): V8WholeChapter {
         if (windows.isEmpty()) {
             return V8WholeChapter(0.0, 0.0, 0.0, false, false)
@@ -323,13 +351,13 @@ class V8PsbmtDetector(
         val supports = windows.map { window -> window.support }
         val median = supports.median()
         val lowRatio = supports.count { value -> value < calibration.lowThreshold }.toDouble() / supports.size
-        val futureSupport = future.suffixSupport(windows.take(config.maxSuffixWindows), null)
+        val futureSupport = future.suffixSupport(windows.take(config.maxSuffixWindows), support)
         val futureRescue = future.trusted &&
             futureSupport >= config.futureRescueThreshold
         val tailRisk = !future.trusted && future.available && futureSupport >= config.tailClusterFutureThreshold && lowRatio >= config.tailClusterLowRatio
         val weak = ((calibration.lowThreshold - median) / calibration.lowThreshold.coerceAtLeast(0.001)).coerceIn(0.0, 1.0)
         return V8WholeChapter(
-            score = (0.60 * lowRatio + 0.30 * weak + if (tailRisk) 0.10 else 0.0 - if (futureRescue) 0.35 else 0.0)
+            score = (0.60 * lowRatio + 0.30 * weak + (if (tailRisk) 0.10 else 0.0) - (if (futureRescue) 0.35 else 0.0))
                 .coerceIn(0.0, 1.0),
             supportMedian = median,
             lowRatio = lowRatio,
@@ -441,9 +469,9 @@ class V8PsbmtDetector(
             }
         }
         val normalized = raw
-            .replace(Regex("""(?i)<\s*br\s*/?\s*>"""), "\n")
-            .replace(Regex("""(?i)</\s*p\s*>"""), "\n")
-            .replace(Regex("""<[^>]+>"""), "")
+            .replace(HTML_BR_TAG, "\n")
+            .replace(HTML_P_CLOSE_TAG, "\n")
+            .replace(HTML_ANY_TAG, "")
             .replace('\u00a0', ' ')
             .replace("&nbsp;", " ")
             .replace("\r\n", "\n")
@@ -492,7 +520,22 @@ class V8PsbmtDetector(
     }
 
     private fun titleKey(value: String): String {
-        return value.replace(Regex("""[\s\p{Punct}，。！？、；：“”‘’（）【】《》]+"""), "").lowercase()
+        return value.replace(TITLE_KEY_SEPARATOR, "").lowercase()
+    }
+
+    private fun isDialogueContinuationSplit(text: String, offset: Int): Boolean {
+        if (offset <= 0 || offset >= text.length) return false
+        val prevChar = text[offset - 1]
+        val nextChar = text[offset]
+        if (prevChar in DIALOGUE_OPEN_BOUNDARY_CHARS || nextChar in DIALOGUE_CLOSE_BOUNDARY_CHARS) {
+            return true
+        }
+        val windowStart = max(0, offset - DIALOGUE_QUOTE_SCAN_CHARS)
+        val recentPrefix = text.substring(windowStart, offset)
+        val openDoubleCn = recentPrefix.count { it == '“' } - recentPrefix.count { it == '”' }
+        val openCorner = recentPrefix.count { it == '「' } - recentPrefix.count { it == '」' }
+        val openDoubleCorner = recentPrefix.count { it == '『' } - recentPrefix.count { it == '』' }
+        return openDoubleCn > 0 || openCorner > 0 || openDoubleCorner > 0
     }
 
     private fun positionBonus(offset: Int): Double {
@@ -531,6 +574,16 @@ class V8PsbmtDetector(
         Regex("""(手机用户|手机版|客户端|APP|app下载|微信公众号)"""),
         Regex("""(推荐票|月票|求票|投票)""")
     )
+
+    companion object {
+        private val HTML_BR_TAG = Regex("""(?i)<\s*br\s*/?\s*>""")
+        private val HTML_P_CLOSE_TAG = Regex("""(?i)</\s*p\s*>""")
+        private val HTML_ANY_TAG = Regex("""<[^>]+>""")
+        private val TITLE_KEY_SEPARATOR = Regex("""[\s\p{Punct}，。！？、；：“”‘’（）【】《》]+""")
+        private const val DIALOGUE_QUOTE_SCAN_CHARS = 120
+        private val DIALOGUE_OPEN_BOUNDARY_CHARS = setOf('“', '「', '『', '：')
+        private val DIALOGUE_CLOSE_BOUNDARY_CHARS = setOf('”', '」', '』')
+    }
 }
 
 data class V8PsbmtConfig(

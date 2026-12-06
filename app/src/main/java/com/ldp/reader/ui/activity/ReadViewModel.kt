@@ -21,6 +21,7 @@ import com.ldp.reader.source.SourceEngineWrongChapterScanPolicy
 import com.ldp.reader.source.SourceContentTierMode
 import com.ldp.reader.source.SourceContentTierPrepareResult
 import com.ldp.reader.source.SourceRequestPriority
+import com.ldp.reader.utils.BookManager
 import com.ldp.reader.utils.LogUtils
 import com.ldp.reader.widget.page.TxtChapter
 import kotlinx.coroutines.CancellationException
@@ -515,6 +516,12 @@ class ReadViewModel : ViewModel() {
         refreshChapterJob?.cancel()
         refreshChapterJob = viewModelScope.launch {
             try {
+                val cacheName = chapterCacheFileName(bookId, bookChapter.title, bookChapter.link)
+                if (!bookId.isNullOrBlank() && !cacheName.isNullOrBlank()) {
+                    runCatching {
+                        BookManager.findBookFile(bookId, cacheName).delete()
+                    }
+                }
                 val previousCurrentReadRequest = bookChapter.sourceEngineCurrentReadRequest
                 val content = try {
                     bookChapter.sourceEngineCurrentReadRequest = true

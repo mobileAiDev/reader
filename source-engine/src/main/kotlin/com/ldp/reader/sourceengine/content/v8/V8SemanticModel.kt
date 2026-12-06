@@ -3,6 +3,7 @@ package com.ldp.reader.sourceengine.content.v8
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import ai.onnxruntime.TensorInfo
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -81,15 +82,17 @@ class V8SparseSemanticModel : V8SemanticModel {
 class V8BgeSemanticModel(
     modelFile: File,
     vocabFile: File,
-    private val maxTokens: Int = 256,
+    private val maxTokens: Int = 224,
     maxEmbeddingCacheEntries: Int = 512,
     private val diskCacheDir: File? = null,
     private val maxDiskCacheEntries: Int = 50_000,
     private val maxDiskCacheBytes: Long = 512L * 1024L * 1024L,
-    private val cacheNamespace: String = "v8-bge-embedding-v1"
+    private val cacheNamespace: String = "v8-bge-embedding-v2"
 ) : V8SemanticModel, V8SemanticCacheStatsProvider, AutoCloseable {
     private val environment: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession = environment.createSession(modelFile.absolutePath, OrtSession.SessionOptions())
+    private val supportsDynamicSequenceLength: Boolean =
+        (session.inputInfo["input_ids"]?.info as? TensorInfo)?.shape?.getOrNull(1) == -1L
     private val tokenizer = V8BgeTokenizer(vocabFile.readLines(Charsets.UTF_8))
     private val modelFingerprint = listOf(modelFile, File(modelFile.parentFile, "${modelFile.name}_data"), vocabFile)
         .filter { file -> file.isFile }
@@ -269,6 +272,8 @@ class V8BgeSemanticModel(
         val key = md5(
             buildString {
                 append(cacheNamespace).append('\n')
+                append("tensor=").append("v2").append('\n')
+                append("dynamicSeq=").append(supportsDynamicSequenceLength).append('\n')
                 append("model=").append(modelFingerprint).append('\n')
                 append("maxTokens=").append(maxTokens).append('\n')
                 append("length=").append(text.length).append('\n')
@@ -302,7 +307,11 @@ class V8BgeSemanticModel(
     }
 
     private fun runBge(text: String): V8SparseVector {
-        val encoded = tokenizer.encode(text, maxTokens)
+        val encoded = tokenizer.encode(
+            text = text,
+            maxTokens = maxTokens,
+            padToMaxTokens = !supportsDynamicSequenceLength
+        )
         val inputs = LinkedHashMap<String, OnnxTensor>()
         inputs["input_ids"] = OnnxTensor.createTensor(environment, arrayOf(encoded.inputIds))
         inputs["attention_mask"] = OnnxTensor.createTensor(environment, arrayOf(encoded.attentionMask))
@@ -805,7 +814,7 @@ private class V8BgeTokenizer(vocabLines: List<String>) {
     private val unkId = requireId("[UNK]")
     private val padId = requireId("[PAD]")
 
-    fun encode(text: String, maxTokens: Int): V8BgeEncoding {
+    fun encode(text: String, maxTokens: Int, padToMaxTokens: Boolean = true): V8BgeEncoding {
         require(maxTokens >= 8) { "maxTokens must be at least 8" }
         val tokenIds = ArrayList<Long>()
         tokenIds.add(clsId)
@@ -816,9 +825,16 @@ private class V8BgeTokenizer(vocabLines: List<String>) {
             }
         }
         tokenIds.add(sepId)
-        while (tokenIds.size < maxTokens) tokenIds.add(padId)
-        val firstPadding = tokenIds.indexOf(padId).takeIf { index -> index >= 0 } ?: tokenIds.size
-        val attention = LongArray(maxTokens) { index -> if (index < firstPadding) 1L else 0L }
+        if (padToMaxTokens) {
+            while (tokenIds.size < maxTokens) tokenIds.add(padId)
+        }
+        val length = tokenIds.size
+        val firstPadding = if (padToMaxTokens) {
+            tokenIds.indexOf(padId).takeIf { index -> index >= 0 } ?: length
+        } else {
+            length
+        }
+        val attention = LongArray(length) { index -> if (index < firstPadding) 1L else 0L }
         return V8BgeEncoding(tokenIds.toLongArray(), attention)
     }
 
@@ -887,6 +903,7 @@ private class V8BgeTokenizer(vocabLines: List<String>) {
             this in ':'..'@' -> true
             this in '['..'`' -> true
             this in '{'..'~' -> true
+            this in '\u2000'..'\u206f' -> true
             this in '\u3000'..'\u303f' -> true
             this in '\uff00'..'\uffef' -> true
             else -> false

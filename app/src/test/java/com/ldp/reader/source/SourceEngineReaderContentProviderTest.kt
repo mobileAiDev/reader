@@ -7205,6 +7205,159 @@ class SourceEngineReaderContentProviderTest {
     }
 
     @Test
+    fun getBookContentBypassesFastPathAndRotatesAlternateSourcesWhenMarkedOrSourceSwitched() = runBlocking {
+        val anchorUrl = "https://bypass-anchor.example"
+        val altAUrl = "https://bypass-alt-a.example"
+        val altBUrl = "https://bypass-alt-b.example"
+        val anchor = changduSource("坏锚点源", anchorUrl)
+        val altA = changduSource("备选正源A", altAUrl)
+        val altB = changduSource("备选正源B", altBUrl)
+        val sources = listOf(anchor, altA, altB)
+
+        val anchorWrongBody = (1..8).joinToString("\n") { p ->
+            "第3章 试炼3 第${p}段，AnchorWrongTag 锚点旧缓存错章内容不应该在命中隐式标记后继续返回。萧炎与药老在黑角域商议远行。"
+        }
+        val altABody = (1..8).joinToString("\n") { p ->
+            "第3章 试炼3 第${p}段，AltAContentTag 备选正源A的正文内容完整连贯，山风拂过青松石阶。萧炎与药老在黑角域商议远行。"
+        }
+        val altBBody = (1..8).joinToString("\n") { p ->
+            "第3章 试炼3 第${p}段，AltBContentTag 备选正源B的正文内容同样完整，灵茶余香萦绕茶寮。萧炎与药老在黑角域商议远行。"
+        }
+        val titles = (1..12).map { idx -> "第${idx}章 试炼$idx" }
+        val responses = customCatalogFixture(
+            baseUrl = anchorUrl,
+            title = "轮换测试",
+            author = "青石",
+            chapterTitles = titles
+        ) + customCatalogFixture(
+            baseUrl = altAUrl,
+            title = "轮换测试",
+            author = "青石",
+            chapterTitles = titles
+        ) + customCatalogFixture(
+            baseUrl = altBUrl,
+            title = "轮换测试",
+            author = "青石",
+            chapterTitles = titles
+        ) + mapOf(
+            "$anchorUrl/book/1/3.html" to "<html><body><div id=\"content\">$anchorWrongBody</div></body></html>",
+            "$altAUrl/book/1/3.html" to "<html><body><div id=\"content\">$altABody</div></body></html>",
+            "$altBUrl/book/1/3.html" to "<html><body><div id=\"content\">$altBBody</div></body></html>"
+        )
+        val engine = LegadoSourceEngine(MapFetcher(responses))
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { sources },
+            sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
+            bookCacheFolderPath = ::testBookCacheFolderPath
+        )
+        val anchorBook = SourceBook(anchor, "轮换测试", "青石", "$anchorUrl/books/1/", "file:///cover.jpg", "", "", "第12章 试炼12")
+        val anchorChapter = SourceChapter(anchor, anchorBook, 2, "第3章 试炼3", "$anchorUrl/book/1/3.html")
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_rotation-test")
+            title = "轮换测试"
+            author = "青石"
+        }
+
+        // 1. V8 hidden mark must bypass fast-routed chapter content and exclude anchor source
+        val markedChapter = TxtChapter().apply {
+            bookId = SourceEngineBookRoute.bookId(anchorBook)
+            link = SourceEngineBookRoute.chapterId(anchorChapter)
+            title = "第3章 试炼3"
+            start = 2L
+            sourceEngineCurrentReadRequest = true
+            sourceIntegrityState = V8ChapterMarkState.WRONG.name
+            sourceIntegrityConfidence = 0.8
+            sourceIntegrityReason = markReason("v8")
+        }
+        val contentOnMark = provider.getBookContent(markedChapter.bookId, collBook, markedChapter, 0)
+        assertFalse("V8-marked chapter must bypass polluted anchor source", contentOnMark.contains("AnchorWrongTag"))
+        assertTrue(contentOnMark.contains("AltAContentTag") || contentOnMark.contains("AltBContentTag"))
+
+        // 2. sourceIndex > 0 must bypass fast-routed chapter content and rotate across alternate sources
+        val cleanChapter = TxtChapter().apply {
+            bookId = markedChapter.bookId
+            link = markedChapter.link
+            title = "第3章 试炼3"
+            start = 2L
+            sourceEngineCurrentReadRequest = true
+        }
+        val switch1 = provider.getBookContent(cleanChapter.bookId, collBook, cleanChapter, 1)
+        val switch2 = provider.getBookContent(cleanChapter.bookId, collBook, cleanChapter, 2)
+        assertFalse(switch1.contains("AnchorWrongTag"))
+        assertFalse(switch2.contains("AnchorWrongTag"))
+        assertTrue("sourceIndex=1 and sourceIndex=2 should rotate alternates", switch1 != switch2)
+    }
+
+    @Test
+    fun readFromBookContentTierRejectsConflictingLeadingHeadingWhenAnotherSourceExists() = runBlocking {
+        val anchorUrl = "https://heading-anchor.example"
+        val badHeadingUrl = "https://heading-conflict-a.example"
+        val goodHeadingUrl = "https://heading-good-b.example"
+        val anchor = changduSource("锚点源", anchorUrl)
+        val badA = changduSource("错标题正文源A", badHeadingUrl)
+        val goodB = changduSource("对标题正文源B", goodHeadingUrl)
+        val sources = listOf(anchor, badA, goodB)
+
+        val badBody = (1..8).joinToString("\n") { p ->
+            "第999章 终局之战 第${p}段，WrongHeadingContent 这是第999章的完全错乱正文，主角早已离开此地。萧炎与药老在黑角域商议远行。"
+        }
+        val goodBody = (1..8).joinToString("\n") { p ->
+            "第3章 山林3 第${p}段，CorrectHeadingContent 正文内容切题准确，描绘山林试炼经过。萧炎与药老在黑角域商议远行。"
+        }
+        val titles = (1..12).map { idx -> "第${idx}章 山林$idx" }
+        val responses = customCatalogFixture(
+            baseUrl = anchorUrl,
+            title = "标题校对测试",
+            author = "作者甲",
+            chapterTitles = titles
+        ) + customCatalogFixture(
+            baseUrl = badHeadingUrl,
+            title = "标题校对测试",
+            author = "作者甲",
+            chapterTitles = titles
+        ) + customCatalogFixture(
+            baseUrl = goodHeadingUrl,
+            title = "标题校对测试",
+            author = "作者甲",
+            chapterTitles = titles
+        ) + mapOf(
+            "$anchorUrl/book/1/3.html" to unreadableChapterHtml(),
+            "$badHeadingUrl/book/1/3.html" to "<html><body><div id=\"content\">$badBody</div></body></html>",
+            "$goodHeadingUrl/book/1/3.html" to "<html><body><div id=\"content\">$goodBody</div></body></html>"
+        )
+        val engine = LegadoSourceEngine(MapFetcher(responses))
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { sources },
+            sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
+            bookCacheFolderPath = ::testBookCacheFolderPath
+        )
+        val anchorBook = SourceBook(anchor, "标题校对测试", "作者甲", "$anchorUrl/books/1/", "file:///cover.jpg", "", "", "第12章 山林12")
+        val anchorChapter = SourceChapter(anchor, anchorBook, 2, "第3章 山林3", "$anchorUrl/book/1/3.html")
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_heading-conflict-test")
+            title = "标题校对测试"
+            author = "作者甲"
+        }
+        val txtChapter = TxtChapter().apply {
+            bookId = SourceEngineBookRoute.bookId(anchorBook)
+            link = SourceEngineBookRoute.chapterId(anchorChapter)
+            title = "第3章 山林3"
+            start = 2L
+        }
+
+        val content = provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 1)
+
+        assertFalse("tier should reject conflicting leading heading when alternate exists", content.contains("WrongHeadingContent"))
+        assertTrue(content.contains("CorrectHeadingContent"))
+    }
+
+    @Test
     fun getBookContentDisplaysCurrentShortCatalogChapterWithoutFingerprint() = runBlocking {
         val source = changduSource("短篇当前源", "https://short-current.example")
         val engine = LegadoSourceEngine(

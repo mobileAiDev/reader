@@ -6905,11 +6905,38 @@ class SourceEngineReaderContentProvider internal constructor(
                     "_source_${sourceLabel(chapter.book).debugToken()}"
             )
             val text = withTimeoutOrNull(CONTENT_REQUEST_TOTAL_TIMEOUT_MS) {
-                readFastRoutedChapterContent(chapter, sourceBook, bookChapter)?.let { content ->
-                    completed = true
-                    return@withTimeoutOrNull content.cleanedContent
+                val hasHiddenMark = hasHiddenSourceIntegrityMark(bookChapter)
+                if (!hasHiddenMark && sourceIndex == 0) {
+                    readFastRoutedChapterContent(chapter, sourceBook, bookChapter)?.let { content ->
+                        completed = true
+                        return@withTimeoutOrNull content.cleanedContent
+                    }
+                } else {
+                    AiBridgeTrace.event(
+                        "source_content_fast_path_bypassed",
+                        sourceBook.title ?: chapter.book.name,
+                        AiBridgeTrace.fields(
+                            "chapter" to bookChapter.title.orEmpty(),
+                            "sourceIndex" to sourceIndex,
+                            "reason" to if (hasHiddenMark) "v8_mark" else "source_index"
+                        )
+                    )
                 }
-                val content = readFirstDisplayChapterContent(chapter, sourceBook, bookChapter)
+                val content = readFirstDisplayChapterContent(chapter, sourceBook, bookChapter, sourceIndex)
+                    ?: if (hasHiddenMark && sourceIndex == 0) {
+                        readFastRoutedChapterContent(chapter, sourceBook, bookChapter)?.also {
+                            AiBridgeTrace.event(
+                                "source_content_fast_path_fallback_after_no_alternate",
+                                sourceBook.title ?: chapter.book.name,
+                                AiBridgeTrace.fields(
+                                    "chapter" to bookChapter.title.orEmpty(),
+                                    "sourceIndex" to sourceIndex
+                                )
+                            )
+                        }
+                    } else {
+                        null
+                    }
                 completed = true
                 content?.cleanedContent
             }
@@ -9301,22 +9328,33 @@ class SourceEngineReaderContentProvider internal constructor(
     private suspend fun readFirstDisplayChapterContent(
         chapter: SourceChapter,
         sourceBook: CollBookBean,
-        bookChapter: TxtChapter
+        bookChapter: TxtChapter,
+        sourceIndex: Int = 0
     ): CleanContent? {
         val waterfall = rememberBookContentWaterfall(chapter.book)
         loadPersistedTierIntoWaterfall(waterfall, tierShelfBookId(sourceBook))
         val targetTitle = chapterNormalizer.normalize(chapter.name)
         val expectedChapterTitle = expectedChapterTitle(chapter, bookChapter)
+        val excludeAnchor = sourceIndex > 0 || hasHiddenSourceIntegrityMark(bookChapter)
+        val baseExcludedKeys = if (excludeAnchor) {
+            setOf(sourceBookKey(chapter.book), SourceEngineBookRoute.sourceKey(chapter.book))
+        } else {
+            emptySet()
+        }
         val trusted = ArrayList<TrustedChapterContent>()
+        val rotationOffset = (sourceIndex - 1).coerceAtLeast(0)
+        var rotatedInTier = false
 
         trusted.addAll(
             readFromBookContentTier(
                 waterfall,
                 chapter,
                 targetTitle,
-                emptySet(),
+                baseExcludedKeys,
                 FIRST_DISPLAY_TRUSTED_SOURCE_COUNT,
-                expectedChapterTitle = expectedChapterTitle
+                expectedChapterTitle = expectedChapterTitle,
+                rotationOffset = rotationOffset,
+                onRotated = { rotatedInTier = true }
             )
         )
         val initialDistinctTrusted = trusted.distinctBy { item -> sourceBookKey(item.resolved.book) }
@@ -9345,29 +9383,31 @@ class SourceEngineReaderContentProvider internal constructor(
                         "required" to FIRST_DISPLAY_TRUSTED_SOURCE_COUNT
                     )
                 )
-                (
-                    readFastDisplayFromContentCandidates(
-                        waterfall,
-                        chapter,
-                        bookChapter,
-                        targetTitle,
-                        trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
-                        FallbackSearchPolicy.PERSONAL_ONLY
-                    ) ?: readFastDisplayFromContentCandidates(
-                        waterfall,
-                        chapter,
-                        bookChapter,
-                        targetTitle,
-                        trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
-                        FallbackSearchPolicy.PERSONAL_THEN_GLOBAL
-                    )
-                    )?.let { return it }
+                if (sourceIndex == 0) {
+                    (
+                        readFastDisplayFromContentCandidates(
+                            waterfall,
+                            chapter,
+                            bookChapter,
+                            targetTitle,
+                            baseExcludedKeys + trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
+                            FallbackSearchPolicy.PERSONAL_ONLY
+                        ) ?: readFastDisplayFromContentCandidates(
+                            waterfall,
+                            chapter,
+                            bookChapter,
+                            targetTitle,
+                            baseExcludedKeys + trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
+                            FallbackSearchPolicy.PERSONAL_THEN_GLOBAL
+                        )
+                        )?.let { return it }
+                }
                 trusted.addAll(
                     readFromContentCandidates(
                         waterfall,
                         chapter,
                         targetTitle,
-                        trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
+                        baseExcludedKeys + trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
                         FIRST_DISPLAY_TRUSTED_SOURCE_COUNT - trusted.size,
                         expectedChapterTitle = expectedChapterTitle
                     )
@@ -9382,7 +9422,10 @@ class SourceEngineReaderContentProvider internal constructor(
             }
         }
 
-        if (trusted.size < FIRST_DISPLAY_TRUSTED_SOURCE_COUNT && !isRouteChapterRequest(bookChapter)) {
+        if (trusted.size < FIRST_DISPLAY_TRUSTED_SOURCE_COUNT &&
+            !isRouteChapterRequest(bookChapter) &&
+            (!excludeAnchor || trusted.isEmpty())
+        ) {
             readDirectChapterContent(waterfall, sourceBook, bookChapter, chapter)?.let { direct ->
                 direct.displayable?.let { return it }
                 direct.trusted?.let { trusted.add(it) }
@@ -9415,30 +9458,41 @@ class SourceEngineReaderContentProvider internal constructor(
                     )
                 )
             } else {
-                refreshBookContentWaterfall(chapter.book, FallbackSearchPolicy.PERSONAL_ONLY)
-                (
-                    readFastDisplayFromContentCandidates(
-                        waterfall,
-                        chapter,
-                        bookChapter,
-                        targetTitle,
-                        trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
-                        FallbackSearchPolicy.PERSONAL_ONLY
-                    ) ?: readFastDisplayFromContentCandidates(
-                        waterfall,
-                        chapter,
-                        bookChapter,
-                        targetTitle,
-                        trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
-                        FallbackSearchPolicy.PERSONAL_THEN_GLOBAL
+                if (excludeAnchor) {
+                    refreshBookContentWaterfall(
+                        chapter.book,
+                        FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
+                        maxGlobalSources = MAX_TIER_GLOBAL_FALLBACK_SOURCES,
+                        globalTargetCandidates = MAX_TIER_GLOBAL_FALLBACK_TARGETS
                     )
-                    )?.let { return it }
+                } else {
+                    refreshBookContentWaterfall(chapter.book, FallbackSearchPolicy.PERSONAL_ONLY)
+                }
+                if (sourceIndex == 0) {
+                    (
+                        readFastDisplayFromContentCandidates(
+                            waterfall,
+                            chapter,
+                            bookChapter,
+                            targetTitle,
+                            baseExcludedKeys + trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
+                            FallbackSearchPolicy.PERSONAL_ONLY
+                        ) ?: readFastDisplayFromContentCandidates(
+                            waterfall,
+                            chapter,
+                            bookChapter,
+                            targetTitle,
+                            baseExcludedKeys + trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
+                            FallbackSearchPolicy.PERSONAL_THEN_GLOBAL
+                        )
+                        )?.let { return it }
+                }
                 trusted.addAll(
                     readFromContentCandidates(
                         waterfall,
                         chapter,
                         targetTitle,
-                        trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
+                        baseExcludedKeys + trusted.mapTo(mutableSetOf()) { item -> sourceBookKey(item.resolved.book) },
                         FIRST_DISPLAY_TRUSTED_SOURCE_COUNT - trusted.size,
                         expectedChapterTitle = expectedChapterTitle
                     )
@@ -9469,7 +9523,12 @@ class SourceEngineReaderContentProvider internal constructor(
             sourceQualityRouter.recordContentResolved(item.chapter, item.content)
         }
         persistVerifiedTier(waterfall, tierShelfBookId(sourceBook))
-        val best = distinctTrusted.sortedWith(trustedChapterContentComparator).first()
+        val ordered = distinctTrusted.sortedWith(trustedChapterContentComparator)
+        val best = if (!rotatedInTier && sourceIndex > 0 && ordered.size > 1) {
+            ordered[(sourceIndex - 1) % ordered.size]
+        } else {
+            ordered.first()
+        }
         recordDisplayedContentSource(
             waterfall,
             bookChapter,
@@ -10443,16 +10502,30 @@ class SourceEngineReaderContentProvider internal constructor(
         targetTitle: NormalizedChapterTitle,
         excludedBookKeys: Set<String>,
         limit: Int,
-        expectedChapterTitle: String = currentChapter.name
+        expectedChapterTitle: String = currentChapter.name,
+        rotationOffset: Int = 0,
+        onRotated: () -> Unit = {}
     ): List<TrustedChapterContent> {
         if (limit <= 0) return emptyList()
         val currentBookKey = sourceBookKey(currentChapter.book)
         val trusted = ArrayList<TrustedChapterContent>()
-        val resolvedBooks = verifiedBooksSnapshot(waterfall)
+        val rawResolvedBooks = verifiedBooksSnapshot(waterfall)
             .filter { resolved ->
                 val key = sourceBookKey(resolved.book)
-                key != currentBookKey && key !in excludedBookKeys
+                val sKey = SourceEngineBookRoute.sourceKey(resolved.book)
+                key != currentBookKey && key !in excludedBookKeys && sKey !in excludedBookKeys
             }
+        val effectiveRotation = if (rotationOffset > 0 && rawResolvedBooks.size > limit) {
+            rotationOffset % rawResolvedBooks.size
+        } else {
+            0
+        }
+        val resolvedBooks = if (effectiveRotation > 0) {
+            onRotated()
+            rawResolvedBooks.drop(effectiveRotation) + rawResolvedBooks.take(effectiveRotation)
+        } else {
+            rawResolvedBooks
+        }
         AiBridgeTrace.event(
             "source_content_tier_lookup_started",
             waterfall.sourceBook.name,
@@ -10463,7 +10536,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 "excluded" to excludedBookKeys.size
             )
         )
-        for (resolved in resolvedBooks) {
+        for ((resolvedIndex, resolved) in resolvedBooks.withIndex()) {
             val fallbackChapter = matchingChapter(
                 resolved.catalog,
                 targetTitle,
@@ -10494,6 +10567,17 @@ class SourceEngineReaderContentProvider internal constructor(
                     currentChapter,
                     resolved.book,
                     "empty_content",
+                    content
+                )
+                continue
+            }
+            val heading = leadingChapterHeading(expectedChapterTitle, content.cleanedContent)
+            if (heading is LeadingChapterHeading.Conflict && (trusted.isNotEmpty() || resolvedIndex < resolvedBooks.lastIndex)) {
+                traceContentFallbackRejected(
+                    "source_content_tier_rejected",
+                    currentChapter,
+                    resolved.book,
+                    "heading_conflict",
                     content
                 )
                 continue
@@ -10548,7 +10632,8 @@ class SourceEngineReaderContentProvider internal constructor(
         val candidates = contentFallbackCandidatesFor(currentChapter.book, waterfall)
             .filter { candidate ->
                 val key = sourceBookKey(candidate.book)
-                key !in excludedBookKeys && !hasVerifiedBook(waterfall, candidate.book)
+                val sKey = SourceEngineBookRoute.sourceKey(candidate.book)
+                key !in excludedBookKeys && sKey !in excludedBookKeys && !hasVerifiedBook(waterfall, candidate.book)
             }
             .take(MAX_CONTENT_FALLBACK_CANDIDATES)
         AiBridgeTrace.event(
@@ -10645,6 +10730,20 @@ class SourceEngineReaderContentProvider internal constructor(
                                 )
                                 return@withPermit null
                             }
+                            val heading = leadingChapterHeading(expectedChapterTitle, content.cleanedContent)
+                            val hasAlternativeCandidate = trusted.isNotEmpty() ||
+                                batch.size > 1 ||
+                                (batchIndex + 1) * CONTENT_FALLBACK_BATCH_SIZE < candidates.size
+                            if (heading is LeadingChapterHeading.Conflict && hasAlternativeCandidate) {
+                                traceContentFallbackRejected(
+                                    "source_content_candidate_rejected",
+                                    currentChapter,
+                                    resolved.book,
+                                    "heading_conflict",
+                                    content
+                                )
+                                return@withPermit null
+                            }
                             if (!isReadableContent(content)) {
                                 traceContentFallbackQualityDiagnostic(
                                     "source_content_candidate_quality_diagnostic",
@@ -10714,7 +10813,8 @@ class SourceEngineReaderContentProvider internal constructor(
         val candidates = contentFallbackCandidatesFor(currentChapter.book, waterfall, policy)
             .filter { candidate ->
                 val key = sourceBookKey(candidate.book)
-                key !in excludedBookKeys && !hasVerifiedBook(waterfall, candidate.book)
+                val sKey = SourceEngineBookRoute.sourceKey(candidate.book)
+                key !in excludedBookKeys && sKey !in excludedBookKeys && !hasVerifiedBook(waterfall, candidate.book)
             }
             .take(MAX_FAST_DISPLAY_CANDIDATES)
         if (candidates.isEmpty()) return null

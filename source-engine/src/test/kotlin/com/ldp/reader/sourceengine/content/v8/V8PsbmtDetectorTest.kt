@@ -149,6 +149,110 @@ class V8PsbmtDetectorTest {
     }
 
     @Test
+    fun dialogueContinuationDoesNotTriggerFalseFragmentTail() {
+        val method = V8PsbmtDetector::class.java.getDeclaredMethod(
+            "isDialogueContinuationSplit",
+            String::class.java,
+            Integer.TYPE
+        )
+        method.isAccessible = true
+        val detectorInstance = V8PsbmtDetector()
+        val unclosedQuote = "顾南衣推门望向长街，沉声道：“今夜三江盟的弟兄全部按兵不动，等我信号再行"
+        val full = unclosedQuote + "动，切莫提前打草惊蛇。”"
+
+        assertTrue(method.invoke(detectorInstance, full, unclosedQuote.length) as Boolean)
+    }
+
+    @Test
+    fun prefixSemanticScanSkipsHealthyOffsetsAndBucketsAnomalousOffsets() {
+        val embeddedSegments = ArrayList<String>()
+        fun domainVector(text: String): Map<String, Double> {
+            return if (text.contains("顾南衣") || text.contains("三江盟") || text.contains("沈听澜")) {
+                mapOf("story" to 1.0)
+            } else {
+                mapOf("foreign" to 1.0)
+            }
+        }
+        val spyingModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val referenceWindows = referenceTexts.flatMap { text ->
+                    v8SlidingWindows(text.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+                val allWindows = referenceWindows +
+                    v8SlidingWindows(currentText.take(2_800), config.windowSize, config.windowStride, config.minWindowChars)
+                val idf = v8BuildIdf(allWindows, config)
+                return V8SemanticSpace(
+                    referenceWindows = referenceWindows,
+                    referenceVectors = referenceWindows.map(::domainVector),
+                    idf = idf,
+                    vectorizer = { segment ->
+                        embeddedSegments.add(segment)
+                        domainVector(segment)
+                    },
+                    config = config
+                )
+            }
+        }
+        val spyingDetector = V8PsbmtDetector(
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12
+            ),
+            semanticModel = spyingModel
+        )
+        val book = bookChapters()
+        val previous = book.take(3).mapIndexed { idx, text ->
+            V8ChapterContext(idx, "prev-$idx", chapterText(text))
+        }
+        val normalCurrent = chapterText(book[3]).take(768)
+        val next = listOf(V8ChapterContext(4, "next-4", chapterText(book[4]).take(768)))
+
+        spyingDetector.detect(
+            V8PsbmtInput(
+                previousChapters = previous,
+                current = V8ChapterContext(3, "normal", normalCurrent),
+                nextChapters = next
+            )
+        )
+        val healthyCandidatePrefixes = embeddedSegments.filter { it.length != 192 }
+        assertEquals(
+            "healthy chapter should run zero candidate prefix embeddings, got ${healthyCandidatePrefixes.map { it.length }}",
+            0,
+            healthyCandidatePrefixes.size
+        )
+
+        embeddedSegments.clear()
+        val foreignTail = buildString {
+            repeat(4) { append(foreignChapters().flatten().joinToString("")) }
+        }
+        val rawPolluted = normalCurrent.take(256) + foreignTail
+        val pollutedCurrent = rawPolluted.take((rawPolluted.length / 192) * 192)
+        spyingDetector.detect(
+            V8PsbmtInput(
+                previousChapters = previous,
+                current = V8ChapterContext(3, "polluted", pollutedCurrent),
+                nextChapters = next
+            )
+        )
+        val pollutedCandidatePrefixes = embeddedSegments.filter { it.length != 192 }
+        assertTrue("anomalous chapter should run candidate prefix embeddings", pollutedCandidatePrefixes.isNotEmpty())
+        assertTrue(
+            "all anomalous candidate prefix slices must be 64-char bucketed: ${pollutedCandidatePrefixes.map { it.length }}",
+            pollutedCandidatePrefixes.all { it.length % 64 == 0 }
+        )
+    }
+
+    @Test
     fun reportsBgeTargetBooksValidationWhenEnabled() {
         assumeTrue("set -Dv8BgeTargetValidation=true to run BGE target-book validation",
             System.getProperty("v8BgeTargetValidation", "false") == "true")

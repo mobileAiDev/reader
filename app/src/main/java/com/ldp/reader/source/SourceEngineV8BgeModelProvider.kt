@@ -54,16 +54,14 @@ internal object SourceEngineV8BgeModelProvider {
     private fun createModel(): V8BgeSemanticModel {
         val context = App.getContext()
         val modelDir = File(context.filesDir, CACHE_DIR_NAME).apply { mkdirs() }
-        ASSET_FILES.forEach { name ->
-            copyAssetIfMissing(context, "$ASSET_DIR/$name", File(modelDir, name))
-        }
+        ensureAssetsUpToDate(context, modelDir)
         return V8BgeSemanticModel(
             modelFile = File(modelDir, MODEL_FILE),
             vocabFile = File(modelDir, VOCAB_FILE),
-            maxTokens = 160,
+            maxTokens = BGE_MAX_TOKENS,
             maxEmbeddingCacheEntries = 512,
             diskCacheDir = File(context.cacheDir, EMBEDDING_CACHE_DIR_NAME),
-            cacheNamespace = CACHE_DIR_NAME
+            cacheNamespace = EMBEDDING_CACHE_DIR_NAME
         )
     }
 
@@ -99,8 +97,23 @@ internal object SourceEngineV8BgeModelProvider {
         )
     }
 
-    private fun copyAssetIfMissing(context: Context, assetPath: String, destination: File) {
-        if (destination.isFile && destination.length() > 0L) return
+    private fun ensureAssetsUpToDate(context: Context, modelDir: File) {
+        val stampFile = File(modelDir, ASSET_STAMP_FILE)
+        val hasAllFiles = ASSET_FILES.all { name ->
+            val file = File(modelDir, name)
+            file.isFile && file.length() > 0L
+        }
+        val stampMatches = hasAllFiles &&
+            stampFile.isFile &&
+            runCatching { stampFile.readText(Charsets.UTF_8).trim() == ASSET_BUNDLE_STAMP }.getOrDefault(false)
+        if (stampMatches) return
+        ASSET_FILES.forEach { name ->
+            copyAssetOverwrite(context, "$ASSET_DIR/$name", File(modelDir, name))
+        }
+        runCatching { stampFile.writeText(ASSET_BUNDLE_STAMP, Charsets.UTF_8) }
+    }
+
+    private fun copyAssetOverwrite(context: Context, assetPath: String, destination: File) {
         destination.parentFile?.mkdirs()
         val temp = File(destination.parentFile, "${destination.name}.tmp")
         context.assets.open(assetPath).use { input ->
@@ -114,8 +127,11 @@ internal object SourceEngineV8BgeModelProvider {
     }
 
     private const val ASSET_DIR = "bge-small-zh-v1.5-onnx"
-    private const val CACHE_DIR_NAME = "source_engine_bge_small_zh_v1_5_v1"
-    private const val EMBEDDING_CACHE_DIR_NAME = "source_engine_bge_embeddings_v1"
+    private const val CACHE_DIR_NAME = "source_engine_bge_small_zh_v1_5_v2"
+    private const val EMBEDDING_CACHE_DIR_NAME = "source_engine_bge_embeddings_v2"
+    private const val BGE_MAX_TOKENS = 224
+    private const val ASSET_STAMP_FILE = ".asset_stamp"
+    private const val ASSET_BUNDLE_STAMP = "bge-v2-maxTokens224"
     private const val MODEL_FILE = "model_quantized.onnx"
     private const val MODEL_DATA_FILE = "model_quantized.onnx_data"
     private const val VOCAB_FILE = "vocab.txt"
