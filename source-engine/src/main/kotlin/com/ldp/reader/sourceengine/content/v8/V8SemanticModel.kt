@@ -86,10 +86,16 @@ class V8BgeSemanticModel(
     private val diskCacheDir: File? = null,
     private val maxDiskCacheEntries: Int = 50_000,
     private val maxDiskCacheBytes: Long = 512L * 1024L * 1024L,
-    private val cacheNamespace: String = "v8-bge-embedding-v3"
+    private val cacheNamespace: String = "v8-bge-embedding-v3",
+    intraOpNumThreads: Int = 0
 ) : V8SemanticModel, V8SemanticCacheStatsProvider, AutoCloseable {
     private val environment: OrtEnvironment = OrtEnvironment.getEnvironment()
-    private val session: OrtSession = environment.createSession(modelFile.absolutePath, OrtSession.SessionOptions())
+    private val session: OrtSession = OrtSession.SessionOptions().use { options ->
+        if (intraOpNumThreads > 0) {
+            options.setIntraOpNumThreads(intraOpNumThreads)
+        }
+        environment.createSession(modelFile.absolutePath, options)
+    }
     private val supportsDynamicSequenceLength: Boolean =
         (session.inputInfo["input_ids"]?.info as? TensorInfo)?.shape?.getOrNull(1) == -1L
     private val tokenizer = V8BgeTokenizer(vocabFile.readLines(Charsets.UTF_8))

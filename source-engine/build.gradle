@@ -21,6 +21,7 @@ compileTestKotlin {
 test {
     systemProperty 'v8BgeTargetValidation', findProperty('v8BgeTargetValidation') ?: System.getProperty('v8BgeTargetValidation', 'false')
     systemProperty 'v8BgeTargetBooks', findProperty('v8BgeTargetBooks') ?: System.getProperty('v8BgeTargetBooks', '青山,叩问仙道,清光宝鉴,仙人消失之后,苟在武道世界成圣,仙都')
+    maxHeapSize = System.getenv('V8_BGE_TEST_MAX_HEAP') ?: '2g'
 }
 
 dependencies {

@@ -1,4 +1,5 @@
 package com.ldp.reader.sourceengine.content.v8
+import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
 import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.max
@@ -21,6 +22,13 @@ class V8PsbmtDetector(
     private val cleanCache = object : LinkedHashMap<String, V8CleanText>(128, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V8CleanText>?): Boolean {
             return size > maxCleanCacheEntries.coerceAtLeast(0)
+        }
+    }
+    private val castContextCache = object : LinkedHashMap<String, V8CachedRefSignals>(32, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, V8CachedRefSignals>?
+        ): Boolean {
+            return size > 32
         }
     }
 
@@ -72,6 +80,12 @@ class V8PsbmtDetector(
 
         val support = V8Support(semanticSpace, identitySketch, config)
         val calibration = calibrateReference(support, semanticSpace.referenceWindows)
+        val refSignals = cachedCastAndNarration(references)
+        val castProfile = input.castProfileOverride ?: refSignals.castProfile
+        val refNarration = refSignals.narrationStyle
+        val bigramProfile = refSignals.bigramProfile
+        val currentNarration = V8NarrationStyle.analyze(current.body)
+        val narrationPersonFlip = V8NarrationStyle.isPersonFlip(refNarration, currentNarration)
         val currentWindows = indexedWindows(current.body)
             .map { window ->
                 window.withSupport(
@@ -81,9 +95,43 @@ class V8PsbmtDetector(
                 )
             }
         val future = buildFutureEvidence(futureTexts, support, calibration)
-        val candidates = scanCandidates(current.body, currentWindows, support, calibration, future)
-        val whole = wholeChapter(currentWindows, future, calibration, support)
-        val decision = decide(candidates, whole)
+        val embeddedHeadingOffsets = current.embeddedHeadingOffsets.filter { offset ->
+            offset >= 200 && (current.body.length - offset) >= 300
+        }
+        val midSplice = if (config.safeSuffixLowRatio == 0.0 && bigramProfile.reliable && current.body.length >= 600) {
+            V8BigramProfile.scanMidChapterSplice(
+                text = current.body,
+                refProfile = bigramProfile,
+                castProfile = castProfile,
+                embeddedHeadingOffsets = embeddedHeadingOffsets
+            )
+        } else {
+            null
+        }
+        val midSpliceConfirmed = evaluateMidSpliceConfirmed(
+            midSplice = midSplice,
+            currentWindows = currentWindows,
+            future = future,
+            support = support,
+            calibration = calibration,
+            castProfile = castProfile,
+            futureTexts = futureTexts
+        )
+        val candidates = scanCandidates(current.body, currentWindows, support, calibration, future, castProfile)
+        val whole = wholeChapter(
+            currentText = current.body,
+            windows = currentWindows,
+            future = future,
+            calibration = calibration,
+            support = support,
+            castProfile = castProfile,
+            bigramProfile = bigramProfile,
+            futureTexts = futureTexts,
+            narrationPersonFlip = narrationPersonFlip,
+            midSplicePresent = midSplice != null,
+            midSpliceConfirmed = midSpliceConfirmed
+        )
+        val decision = decide(candidates, whole, midSplice, midSpliceConfirmed)
 
         return V8PsbmtResult(
             status = decision.status,
@@ -99,6 +147,68 @@ class V8PsbmtDetector(
         ).also { result -> cacheKey?.let { key -> cacheResult(key, result) } }
     }
 
+    private fun cachedCastAndNarration(references: List<String>): V8CachedRefSignals {
+        val key = references.joinToString("\u0000")
+        synchronized(castContextCache) {
+            castContextCache[key]?.let { cached -> return cached }
+        }
+        val built = V8CachedRefSignals(
+            castProfile = V8BookCastProfile.build(references),
+            narrationStyle = V8NarrationStyle.combine(references),
+            bigramProfile = V8BigramProfile.build(references)
+        )
+        synchronized(castContextCache) {
+            castContextCache[key] = built
+        }
+        return built
+    }
+
+    private fun evaluateMidSpliceConfirmed(
+        midSplice: V8MidSpliceResult?,
+        currentWindows: List<V8Window>,
+        future: V8FutureEvidence,
+        support: V8Support,
+        calibration: V8Calibration,
+        castProfile: V8BookCastProfile,
+        futureTexts: List<String>
+    ): Boolean {
+        if (midSplice == null) return false
+        if (calibration.semanticMedian < config.minDualWrongSemanticMedian) return false
+        val postWins = currentWindows.filter { window -> window.end > midSplice.offset }
+        val postFutureSupport = future.suffixSupport(postWins, support)
+        val postFutureId = future.suffixIdentitySupport(postWins)
+        val futureTailCorrupted = futureTexts.isNotEmpty() && (
+            (midSplice.foreignLeadName != null &&
+                futureTexts.any { text -> text.contains(midSplice.foreignLeadName) }) ||
+                (castProfile.reliable && !castProfile.hasBodyOwnCast(futureTexts.first()))
+            )
+        if (!futureTailCorrupted && isFutureRescue(future, postFutureSupport, postFutureId, calibration)) return false
+        val postSemLowRatio = if (postWins.isNotEmpty()) {
+            postWins.count { window -> window.semantic < calibration.semanticLowThreshold }.toDouble() / postWins.size
+        } else {
+            0.0
+        }
+        val postIdLowRatio = if (postWins.isNotEmpty()) {
+            postWins.count { window -> window.identity < calibration.identityLowThreshold }.toDouble() / postWins.size
+        } else {
+            0.0
+        }
+        val nonConstantSemantic = calibration.semanticMedian < 0.999 || postSemLowRatio > 0.0
+        val semanticOrForeignBacked = postSemLowRatio >= 0.14 ||
+            midSplice.foreignLeadScore >= 2.5 ||
+            midSplice.suffixPersonFlip
+        return midSplice.spatialCastTakeover ||
+            midSplice.embeddedHeading ||
+            (nonConstantSemantic &&
+                midSplice.bigramTripleGate &&
+                semanticOrForeignBacked &&
+                (midSplice.foreignLeadScore >= 2.5 ||
+                    postSemLowRatio >= 0.25 ||
+                    postIdLowRatio >= 0.45 ||
+                    midSplice.suffixPersonFlip ||
+                    (midSplice.selfCosine <= 0.080 && postSemLowRatio >= 0.20)))
+    }
+
     private fun cacheResult(cacheKey: String, result: V8PsbmtResult) {
         synchronized(resultCache) {
             resultCache[cacheKey] = result.copy(cacheHit = false)
@@ -110,10 +220,12 @@ class V8PsbmtDetector(
         currentWindows: List<V8Window>,
         support: V8Support,
         calibration: V8Calibration,
-        future: V8FutureEvidence
+        future: V8FutureEvidence,
+        castProfile: V8BookCastProfile
     ): List<V8Candidate> {
         val offsets = candidateOffsets(text)
         val bucketPrefixCache = HashMap<Int, Pair<Double, Double>>()
+        val prefixCastCache = HashMap<Int, V8CastChapterMatch>()
         return offsets.mapNotNull { offset ->
             if (offset >= text.length) return@mapNotNull null
             val postWindows = currentWindows
@@ -170,19 +282,59 @@ class V8PsbmtDetector(
                         (suffixSemanticLowRatio >= config.tailClusterLowRatio &&
                             (!calibration.identityReliable || suffixIdentityLowRatio >= config.tailClusterIdentityLowRatio))
                     )
-            val suffixSafe = suffixLowRatio <= config.safeSuffixLowRatio &&
+            val rawSuffixSafe = suffixLowRatio <= config.safeSuffixLowRatio &&
                 suffixMedian >= calibration.lowThreshold &&
                 (futureRescue || suffixMedian >= calibration.normalThreshold)
             val persistentLow = suffixLowRatio >= config.wrongSuffixLowRatio &&
                 longestLowRun >= config.wrongLongestLowRun
             val suffixAbsolutelyLow = suffixMedian < calibration.lowThreshold && persistentLow
-            val suffixDualStrongLow = postWindows.size >= 2 &&
+            val baseSuffixDualStrongLow = postWindows.size >= 2 &&
                 suffixSemanticMedian < calibration.semanticNormalThreshold &&
                 suffixSemanticLowRatio >= config.wrongSuffixSemanticLowRatio &&
                 calibration.identityReliable &&
                 suffixIdentityMedian < calibration.identityLowThreshold &&
                 suffixIdentityLowRatio >= config.wrongSuffixIdentityLowRatio &&
                 (!future.trusted || futureIdentitySupport < calibration.futureIdentityThreshold)
+            val suffixTailOwnedByBook = if (castProfile.reliable && (suffixAbsolutelyLow || baseSuffixDualStrongLow || fragmentTail)) {
+                val remainder = text.substring(offset)
+                val tailSlice = remainder.takeLast(maxOf(400, (remainder.length * 40) / 100).coerceAtMost(remainder.length))
+                castProfile.match(tailSlice).protagonistHits >= 1
+            } else {
+                false
+            }
+            val checkCastSplit = castProfile.reliable &&
+                text.length - offset >= config.castSpliceMinSuffixChars &&
+                !futureRescue &&
+                (
+                    !rawSuffixSafe ||
+                        (
+                            config.safeSuffixLowRatio == 0.0 &&
+                                calibration.semanticMedian >= config.minDualWrongSemanticMedian &&
+                                calibration.identityReliable &&
+                                suffixIdentityLowRatio >= 0.45
+                            )
+                    ) &&
+                (suffixSemanticLowRatio >= 0.25 || suffixIdentityLowRatio >= 0.40 || fragmentTail)
+            val castSpliceSplit = if (checkCastSplit) {
+                val prefixMatch = prefixCastCache.getOrPut(offset) {
+                    castProfile.match(text.substring(0, offset))
+                }
+                if (prefixMatch.protagonistHits + prefixMatch.supportingHits >= 1) {
+                    val suffixFullMatch = castProfile.match(text.substring(offset))
+                    suffixFullMatch.ownScore == 0.0 && (
+                        (suffixFullMatch.foreignLeadScore >= config.castSpliceForeignLead &&
+                            (suffixSemanticLowRatio >= 0.25 || suffixIdentityLowRatio >= 0.40)) ||
+                            (suffixSemanticLowRatio >= 0.45 && suffixIdentityLowRatio >= 0.45)
+                        )
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            val suffixSafe = (rawSuffixSafe && !castSpliceSplit) || suffixTailOwnedByBook
+            val suffixDualStrongLow = baseSuffixDualStrongLow ||
+                (castSpliceSplit && (!future.trusted || futureIdentitySupport < calibration.futureIdentityThreshold))
             val dualStrongWrong = calibration.semanticMedian >= config.minDualWrongSemanticMedian && (
                 suffixDualStrongLow ||
                     (suffixAbsolutelyLow && (!calibration.identityReliable || suffixIdentityLowRatio >= config.wrongSuffixIdentityLowRatio)) ||
@@ -224,7 +376,7 @@ class V8PsbmtDetector(
             }
             val belongDrop = prefixSupport - suffixMedian
             val identityDrop = prefixIdentity - suffixIdentities.median()
-            val prefixBelongs = prefixSupport >= calibration.prefixThreshold
+            val prefixBelongs = prefixSupport >= calibration.prefixThreshold || castSpliceSplit
             val fragmentPrefixBelongs = fragmentTail &&
                 offset >= config.minFragmentPrefixChars &&
                 prefixSupport >= calibration.lowThreshold * config.fragmentPrefixThresholdRatio
@@ -281,7 +433,12 @@ class V8PsbmtDetector(
         }
     }
 
-    private fun decide(candidates: List<V8Candidate>, whole: V8WholeChapter): V8Decision {
+    private fun decide(
+        candidates: List<V8Candidate>,
+        whole: V8WholeChapter,
+        midSplice: V8MidSpliceResult?,
+        midSpliceConfirmed: Boolean
+    ): V8Decision {
         val wrong = candidates
             .filter { candidate ->
                 (candidate.prefixBelongs || candidate.fragmentPrefixBelongs) &&
@@ -303,8 +460,21 @@ class V8PsbmtDetector(
             )
         }
 
+        if (midSplice != null && midSpliceConfirmed) {
+            val confidence = max(0.78, (midSplice.prefixRatio - midSplice.suffixRatio).coerceIn(0.65, 0.96))
+            return V8Decision(
+                status = V8PsbmtStatus.WRONG_CONFIRMED,
+                type = V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT,
+                offset = midSplice.offset,
+                confidence = confidence,
+                evidence = midSpliceEvidence(midSplice) +
+                    whole.toEvidence("whole") +
+                    mapOf("dualStrongWrong" to true)
+            )
+        }
+
         val tailRisk = candidates.maxByOrNull { candidate -> if (candidate.tailRisk) candidate.score else -1.0 }
-        if (tailRisk?.tailRisk == true || whole.tailRisk) {
+        if ((tailRisk?.tailRisk == true || whole.tailRisk) && !whole.dualStrongWrong) {
             val tailEvidence = tailRisk?.toEvidence() ?: emptyMap()
             return V8Decision(
                 status = V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED,
@@ -312,6 +482,16 @@ class V8PsbmtDetector(
                 offset = tailRisk?.offset,
                 confidence = max(tailRisk?.score ?: 0.0, whole.score),
                 evidence = tailEvidence + whole.toEvidence("whole")
+            )
+        }
+
+        if (whole.dualStrongWrong) {
+            return V8Decision(
+                status = V8PsbmtStatus.WRONG_CONFIRMED,
+                type = V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT,
+                offset = null,
+                confidence = max(whole.score, 0.72),
+                evidence = whole.toEvidence("whole") + mapOf("dualStrongWrong" to true)
             )
         }
 
@@ -334,16 +514,6 @@ class V8PsbmtDetector(
                 offset = suspect.offset,
                 confidence = suspect.score,
                 evidence = suspect.toEvidence() + whole.toEvidence("whole")
-            )
-        }
-
-        if (whole.dualStrongWrong) {
-            return V8Decision(
-                status = V8PsbmtStatus.WRONG_CONFIRMED,
-                type = V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT,
-                offset = null,
-                confidence = max(whole.score, 0.72),
-                evidence = whole.toEvidence("whole") + mapOf("dualStrongWrong" to true)
             )
         }
 
@@ -417,12 +587,39 @@ class V8PsbmtDetector(
             ).coerceIn(0.0, 1.0)
     }
 
+    private fun midSpliceEvidence(midSplice: V8MidSpliceResult): Map<String, Any?> {
+        return mapOf(
+            "offset" to midSplice.offset,
+            "midSpliceOffset" to midSplice.offset,
+            "midSplicePrefixRatio" to midSplice.prefixRatio,
+            "midSpliceSuffixRatio" to midSplice.suffixRatio,
+            "midSpliceSuffixRawCos" to midSplice.suffixRawCosine,
+            "midSpliceSelfCos" to midSplice.selfCosine,
+            "midSpliceSpatialCast" to midSplice.spatialCastTakeover,
+            "midSpliceEmbeddedHeading" to midSplice.embeddedHeading,
+            "midSpliceBigramGate" to midSplice.bigramTripleGate,
+            "midSpliceForeignLead" to midSplice.foreignLeadName,
+            "midSpliceForeignLeadScore" to midSplice.foreignLeadScore,
+            "midSplicePersonFlip" to midSplice.suffixPersonFlip
+        )
+    }
+
     private fun wholeChapter(
+        currentText: String,
         windows: List<V8Window>,
         future: V8FutureEvidence,
         calibration: V8Calibration,
-        support: V8Support
+        support: V8Support,
+        castProfile: V8BookCastProfile,
+        bigramProfile: V8BigramProfile,
+        futureTexts: List<String>,
+        narrationPersonFlip: Boolean,
+        midSplicePresent: Boolean,
+        midSpliceConfirmed: Boolean
     ): V8WholeChapter {
+        val currentCast = if (castProfile.reliable) castProfile.match(currentText) else null
+        val wholeBigramCos = if (bigramProfile.reliable) bigramProfile.cosine(currentText) else 0.0
+        val wholeBigramRatio = if (bigramProfile.reliable) bigramProfile.relativeRatio(currentText) else 0.0
         if (windows.isEmpty()) {
             return V8WholeChapter(
                 score = 0.0,
@@ -436,7 +633,17 @@ class V8PsbmtDetector(
                 futureRescue = false,
                 tailRisk = false,
                 dualStrongWrong = false,
-                suspectWrong = false
+                suspectWrong = false,
+                castReliable = castProfile.reliable,
+                castOwnScore = currentCast?.ownScore ?: 0.0,
+                castProtagHits = currentCast?.protagonistHits ?: 0,
+                castSupportHits = currentCast?.supportingHits ?: 0,
+                castForeignLeadScore = currentCast?.foreignLeadScore ?: 0.0,
+                castForeignLeadName = currentCast?.foreignLeadName,
+                castSharedForeignFuture = false,
+                narrationPersonFlip = narrationPersonFlip,
+                wholeBigramCos = wholeBigramCos,
+                wholeBigramRatio = wholeBigramRatio
             )
         }
         val supports = windows.map { window -> window.support }
@@ -459,12 +666,12 @@ class V8PsbmtDetector(
         val wholeDivergesFromRefs = lowRatio >= config.tailClusterLowRatio ||
             (semanticLowRatio >= config.tailClusterLowRatio &&
                 (!calibration.identityReliable || identityLowRatio >= config.tailClusterIdentityLowRatio))
-        val tailRisk = !future.trusted &&
+        val baseTailRisk = !future.trusted &&
             future.available &&
             futureSupport >= config.tailClusterFutureThreshold &&
             futureCloserThanRefs &&
             wholeDivergesFromRefs
-        val dualStrongWrong = !futureRescue &&
+        val baseDualStrongWrong = !futureRescue &&
             calibration.semanticMedian >= config.minDualWrongSemanticMedian &&
             ((semanticLowRatio >= config.wholeDualWrongSemanticLowRatio && semanticMedian < calibration.semanticNormalThreshold) ||
                 lowRatio >= config.wholeChapterWrongLowRatio) &&
@@ -472,11 +679,124 @@ class V8PsbmtDetector(
             identityLowRatio >= config.wholeDualWrongIdentityLowRatio &&
             identityMedian < calibration.identityLowThreshold &&
             (!future.trusted || futureIdentitySupport < calibration.futureIdentityThreshold)
-        val suspectWrong = !futureRescue && (
+        val baseSuspectWrong = !futureRescue && (
             lowRatio >= config.wholeChapterWrongLowRatio ||
                 (semanticLowRatio >= config.wholeSuspectSemanticLowRatio &&
                     (!calibration.identityReliable || identityLowRatio >= config.wholeSuspectIdentityLowRatio))
             )
+
+        val bodyTailText = if (castProfile.reliable) {
+            castProfile.tailSliceForOwnershipCheck(currentText)
+        } else if (currentText.length > 550) {
+            currentText.substring(350)
+        } else {
+            currentText
+        }
+        val bodyTailCast = if (castProfile.reliable) castProfile.match(bodyTailText) else null
+        val bodyProtectedOwnCast = !midSpliceConfirmed &&
+            castProfile.reliable &&
+            currentCast != null &&
+            bodyTailCast != null &&
+            currentCast.protagonistHits >= 1 &&
+            bodyTailCast.protagonistHits >= 1 &&
+            currentCast.ownScore >= config.castProtectMinOwnScore &&
+            bodyTailCast.ownScore >= config.castProtectMinBodyOwnScore
+        val futureOwnMax = if (castProfile.reliable) {
+            futureTexts.maxOfOrNull { text -> castProfile.match(text).ownScore } ?: 0.0
+        } else {
+            0.0
+        }
+        val foreignLeadName = currentCast?.foreignLeadName
+        val sharedForeignLeadWithFuture = castProfile.reliable &&
+            currentCast != null &&
+            currentCast.ownScore == 0.0 &&
+            foreignLeadName != null &&
+            futureOwnMax == 0.0 &&
+            futureTexts.any { text -> text.contains(foreignLeadName) }
+        val castTailRisk = sharedForeignLeadWithFuture && !futureRescue
+        val effectiveOwnZero = currentCast != null && (
+            currentCast.ownScore == 0.0 ||
+                (currentCast.protagonistHits == 0 &&
+                    currentCast.supportingHits == 0 &&
+                    currentCast.foreignLeadScore >= 6.5)
+            )
+        val castDualWrong = castProfile.reliable &&
+            currentCast != null &&
+            effectiveOwnZero &&
+            !futureRescue &&
+            calibration.semanticMedian >= config.minDualWrongSemanticMedian &&
+            castProfile.referenceHitRatio >= config.castWholeMinRefHitRatio && (
+                (sharedForeignLeadWithFuture &&
+                    currentCast.foreignLeadScore >= config.castWholeStrongForeignLead &&
+                    (semanticLowRatio >= 0.22 ||
+                        semanticMedian < calibration.semanticNormalThreshold ||
+                        (bigramProfile.reliable && wholeBigramRatio <= 0.45) ||
+                        narrationPersonFlip)) ||
+                    (currentCast.foreignLeadScore >= config.castWholeVeryStrongForeignLead &&
+                        (semanticLowRatio >= 0.25 ||
+                            (semanticMedian < calibration.semanticNormalThreshold &&
+                                (!bigramProfile.reliable || wholeBigramRatio < 0.55)) ||
+                            narrationPersonFlip)) ||
+                    (currentCast.foreignLeadScore >= config.castWholeStrongForeignLead &&
+                        ((semanticMedian < calibration.semanticNormalThreshold && identityLowRatio >= 0.40) ||
+                            semanticLowRatio >= 0.35 ||
+                            narrationPersonFlip ||
+                            (bigramProfile.reliable && wholeBigramRatio <= 0.40))) ||
+                    (currentCast.foreignLeadScore >= 6.1 &&
+                        bigramProfile.reliable &&
+                        wholeBigramCos <= 0.22 &&
+                        wholeBigramRatio <= 0.57)
+                )
+        val castSuspect = castProfile.reliable &&
+            currentCast != null &&
+            effectiveOwnZero &&
+            !futureRescue &&
+            castProfile.referenceHitRatio >= config.castWholeZeroMinRefHitRatio && (
+                (semanticLowRatio >= 0.35 && identityLowRatio >= 0.45) ||
+                    (currentCast.foreignLeadScore >= config.castWholeStrongForeignLead &&
+                        (semanticLowRatio >= 0.20 || identityLowRatio >= 0.35)) ||
+                    narrationPersonFlip
+                )
+        val nonConstantSemantic = calibration.semanticMedian < 0.999 || semanticLowRatio > 0.0
+        val currentOwnZero = !castProfile.reliable || effectiveOwnZero
+        val bigramDualWrong = nonConstantSemantic &&
+            bigramProfile.reliable &&
+            calibration.semanticMedian >= config.minDualWrongSemanticMedian &&
+            config.safeSuffixLowRatio == 0.0 &&
+            !futureRescue && (
+                (wholeBigramCos <= config.wholeBigramStrongMaxCos &&
+                    wholeBigramRatio <= config.wholeBigramStrongMaxRatio &&
+                    currentOwnZero &&
+                    (castProfile.reliable ||
+                        semanticLowRatio >= 0.15 ||
+                        semanticMedian < calibration.semanticNormalThreshold)) ||
+                    (castProfile.reliable &&
+                        effectiveOwnZero &&
+                        wholeBigramCos <= config.wholeBigramZeroCastMaxCos &&
+                        wholeBigramRatio <= config.wholeBigramZeroCastMaxRatio &&
+                        (semanticLowRatio >= 0.25 ||
+                            semanticMedian < calibration.semanticNormalThreshold ||
+                            (currentCast?.foreignLeadScore ?: 0.0) >= 2.5 ||
+                            narrationPersonFlip)) ||
+                    (castProfile.reliable &&
+                        effectiveOwnZero &&
+                        wholeBigramCos <= 0.24 &&
+                        wholeBigramRatio <= 0.40 &&
+                        lowRatio >= 0.25)
+                )
+        val bigramProtected = bigramProfile.reliable &&
+            !midSplicePresent &&
+            wholeBigramCos >= config.wholeBigramProtectMinCos &&
+            wholeBigramRatio >= config.wholeBigramProtectMinRatio &&
+            (!castProfile.reliable || (currentCast?.ownScore ?: 0.0) > 0.0) &&
+            !baseDualStrongWrong &&
+            (currentCast?.foreignLeadScore ?: 0.0) < config.castWholeStrongForeignLead
+
+        val protectedOwn = bodyProtectedOwnCast || bigramProtected
+        val tailRisk = !protectedOwn && (baseTailRisk || castTailRisk)
+        val dualStrongWrong = !protectedOwn && (baseDualStrongWrong || castDualWrong || bigramDualWrong)
+        val suspectWrong = !protectedOwn && (baseSuspectWrong || castSuspect)
+
         val weak = max(
             ((calibration.lowThreshold - median) / calibration.lowThreshold.coerceAtLeast(0.001)).coerceIn(0.0, 1.0),
             ((calibration.semanticLowThreshold - semanticMedian) / calibration.semanticLowThreshold.coerceAtLeast(0.001)).coerceIn(0.0, 1.0)
@@ -484,8 +804,10 @@ class V8PsbmtDetector(
         val baseScore = 0.55 * max(lowRatio, semanticLowRatio) +
             0.25 * weak +
             0.15 * (if (calibration.identityReliable) identityLowRatio else 0.0) +
-            (if (tailRisk) 0.10 else 0.0) -
-            (if (futureRescue) 0.35 else 0.0)
+            (if (tailRisk) 0.10 else 0.0) +
+            (if (castDualWrong || bigramDualWrong) 0.12 else 0.0) -
+            (if (futureRescue) 0.35 else 0.0) -
+            (if (protectedOwn) 0.25 else 0.0)
         return V8WholeChapter(
             score = (if (dualStrongWrong) max(baseScore, 0.72) else baseScore).coerceIn(0.0, 1.0),
             supportMedian = median,
@@ -498,7 +820,17 @@ class V8PsbmtDetector(
             futureRescue = futureRescue,
             tailRisk = tailRisk,
             dualStrongWrong = dualStrongWrong,
-            suspectWrong = suspectWrong
+            suspectWrong = suspectWrong,
+            castReliable = castProfile.reliable,
+            castOwnScore = currentCast?.ownScore ?: 0.0,
+            castProtagHits = currentCast?.protagonistHits ?: 0,
+            castSupportHits = currentCast?.supportingHits ?: 0,
+            castForeignLeadScore = currentCast?.foreignLeadScore ?: 0.0,
+            castForeignLeadName = foreignLeadName,
+            castSharedForeignFuture = sharedForeignLeadWithFuture,
+            narrationPersonFlip = narrationPersonFlip,
+            wholeBigramCos = wholeBigramCos,
+            wholeBigramRatio = wholeBigramRatio
         )
     }
 
@@ -662,6 +994,8 @@ class V8PsbmtDetector(
             .replace("\r\n", "\n")
             .replace('\r', '\n')
         val kept = ArrayList<String>()
+        val keptOffsets = ArrayList<Int>()
+        var currentBodyLength = 0
         var removedChars = 0
         normalized.lines()
             .map { line -> line.trim() }
@@ -673,12 +1007,60 @@ class V8PsbmtDetector(
                 if (remove) {
                     removedChars += line.length
                 } else {
+                    keptOffsets.add(currentBodyLength)
                     kept.add(line)
+                    currentBodyLength += line.length
                 }
             }
-        val body = kept.joinToString("").trim()
-        val rawChars = normalized.filterNot { char -> char.isWhitespace() }.length.coerceAtLeast(1)
-        return V8CleanText(body, removedChars, removedChars.toDouble() / rawChars).also { result ->
+        val rawEmbeddedHeadingOffsets = if (kept.size >= 4) {
+            val currentOrdinal = if (chapterTitle.isNotBlank() && kept.any { line -> line.startsWith('第') }) {
+                EMBEDDED_HEADING_NORMALIZER.normalize(chapterTitle).ordinal
+            } else {
+                null
+            }
+            kept.indices
+                .filter { idx -> idx in 2 until kept.lastIndex }
+                .mapNotNull { idx ->
+                    val offset = keptOffsets[idx]
+                    val remaining = currentBodyLength - offset
+                    if (offset >= 200 && remaining >= 300 &&
+                        V8BookCastProfile.isEmbeddedChapterHeadingLine(kept[idx], currentOrdinal)
+                    ) {
+                        offset
+                    } else {
+                        null
+                    }
+                }
+        } else {
+            emptyList()
+        }
+        val minExplicitNoteOffset = maxOf(400, (currentBodyLength * 35) / 100)
+        val minLooseNoteOffset = maxOf(400, (currentBodyLength * 55) / 100)
+        val noteIdx = kept.indices.firstOrNull { idx ->
+            val offset = keptOffsets[idx]
+            rawEmbeddedHeadingOffsets.none { headingOffset -> headingOffset > offset } &&
+                (
+                    (offset >= minExplicitNoteOffset && TRAILING_AUTHOR_NOTE_REGEX.matches(kept[idx])) ||
+                        (offset >= minLooseNoteOffset &&
+                            idx > 0 &&
+                            TRAILING_SEPARATOR_REGEX.matches(kept[idx - 1]) &&
+                            (TRAILING_SEPARATOR_AUTHOR_NOTE_REGEX.matches(kept[idx]) ||
+                                TRAILING_PS_NOTE_REGEX.matches(kept[idx])))
+                    )
+        }
+        var cutIdx = kept.size
+        if (noteIdx != null) {
+            cutIdx = noteIdx
+            while (cutIdx > 0 && TRAILING_SEPARATOR_REGEX.matches(kept[cutIdx - 1])) {
+                cutIdx -= 1
+            }
+        }
+        val finalKept = if (cutIdx < kept.size) kept.subList(0, cutIdx) else kept
+        val cutOffset = if (cutIdx < keptOffsets.size) keptOffsets[cutIdx] else currentBodyLength
+        val embeddedHeadingOffsets = rawEmbeddedHeadingOffsets.filter { offset -> offset < cutOffset }
+        val body = finalKept.joinToString("").trim()
+        val noiseDenominator = (body.length + removedChars).coerceAtLeast(1)
+        return V8CleanText(body, removedChars, removedChars.toDouble() / noiseDenominator, embeddedHeadingOffsets).also { result ->
             if (cacheKey != null) {
                 synchronized(cleanCache) {
                     cleanCache[cacheKey] = result
@@ -768,6 +1150,13 @@ class V8PsbmtDetector(
         private const val DIALOGUE_QUOTE_SCAN_CHARS = 120
         private val DIALOGUE_OPEN_BOUNDARY_CHARS = setOf('“', '「', '『', '：')
         private val DIALOGUE_CLOSE_BOUNDARY_CHARS = setOf('”', '」', '』')
+        private val EMBEDDED_HEADING_NORMALIZER = ChapterNormalizer()
+        private val TRAILING_SEPARATOR_REGEX = Regex("""^[-—–=*~·＿_\s]{3,}$""")
+        private val TRAILING_AUTHOR_NOTE_REGEX = Regex(
+            """^(?:[-—–=*~·＿_\s]{0,20})(?:作者有话要说|作者的话|作者寄语|作者题外话|题外话|小剧场)(?:\s*[：:].*|\s*)$"""
+        )
+        private val TRAILING_SEPARATOR_AUTHOR_NOTE_REGEX = Regex("""^作者说(?:\s*[：:].*|\s*)$""")
+        private val TRAILING_PS_NOTE_REGEX = Regex("""^(?:P\.?S\.?|附言)\s*[：:].*$""", RegexOption.IGNORE_CASE)
     }
 }
 
@@ -856,13 +1245,28 @@ data class V8PsbmtConfig(
     val fragmentCorroborationLowRatio: Double = 0.30,
     val fragmentCorroborationIdentityLowRatio: Double = 0.55,
     val tailClusterSemanticGain: Double = 0.008,
-    val minDualWrongSemanticMedian: Double = 0.45
+    val minDualWrongSemanticMedian: Double = 0.45,
+    val castWholeStrongForeignLead: Double = 3.5,
+    val castWholeVeryStrongForeignLead: Double = 5.5,
+    val castWholeMinRefHitRatio: Double = 0.70,
+    val castWholeZeroMinRefHitRatio: Double = 0.75,
+    val castSpliceMinSuffixChars: Int = 360,
+    val castSpliceForeignLead: Double = 3.0,
+    val castProtectMinOwnScore: Double = 3.0,
+    val castProtectMinBodyOwnScore: Double = 2.0,
+    val wholeBigramStrongMaxCos: Double = 0.170,
+    val wholeBigramStrongMaxRatio: Double = 0.36,
+    val wholeBigramZeroCastMaxCos: Double = 0.195,
+    val wholeBigramZeroCastMaxRatio: Double = 0.44,
+    val wholeBigramProtectMinCos: Double = 0.32,
+    val wholeBigramProtectMinRatio: Double = 0.65
 )
 
 data class V8PsbmtInput(
     val previousChapters: List<V8ChapterContext>,
     val current: V8ChapterContext,
-    val nextChapters: List<V8ChapterContext> = emptyList()
+    val nextChapters: List<V8ChapterContext> = emptyList(),
+    val castProfileOverride: V8BookCastProfile? = null
 )
 
 data class V8ChapterContext(
@@ -906,6 +1310,10 @@ private fun V8PsbmtInput.cacheKey(): String {
     updateChapter("c", current)
     update("next")
     nextChapters.forEach { chapter -> updateChapter("n", chapter) }
+    castProfileOverride?.cacheSignature?.let { signature ->
+        update("cast")
+        update(signature)
+    }
     return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
 }
 
@@ -1098,7 +1506,14 @@ private data class V8Decision(
 private data class V8CleanText(
     val body: String,
     val removedChars: Int,
-    val noiseRatio: Double
+    val noiseRatio: Double,
+    val embeddedHeadingOffsets: List<Int> = emptyList()
+)
+
+private data class V8CachedRefSignals(
+    val castProfile: V8BookCastProfile,
+    val narrationStyle: V8NarrationStyle,
+    val bigramProfile: V8BigramProfile
 )
 
 private data class V8Calibration(
@@ -1132,7 +1547,17 @@ private data class V8WholeChapter(
     val futureRescue: Boolean,
     val tailRisk: Boolean,
     val dualStrongWrong: Boolean,
-    val suspectWrong: Boolean
+    val suspectWrong: Boolean,
+    val castReliable: Boolean = false,
+    val castOwnScore: Double = 0.0,
+    val castProtagHits: Int = 0,
+    val castSupportHits: Int = 0,
+    val castForeignLeadScore: Double = 0.0,
+    val castForeignLeadName: String? = null,
+    val castSharedForeignFuture: Boolean = false,
+    val narrationPersonFlip: Boolean = false,
+    val wholeBigramCos: Double = 0.0,
+    val wholeBigramRatio: Double = 0.0
 ) {
     fun toEvidence(prefix: String): Map<String, Any?> {
         return mapOf(
@@ -1146,7 +1571,17 @@ private data class V8WholeChapter(
             "${prefix}FutureIdentitySupport" to futureIdentitySupport,
             "${prefix}FutureRescue" to futureRescue,
             "${prefix}TailRisk" to tailRisk,
-            "${prefix}DualStrongWrong" to dualStrongWrong
+            "${prefix}DualStrongWrong" to dualStrongWrong,
+            "${prefix}CastReliable" to castReliable,
+            "${prefix}CastOwnScore" to castOwnScore,
+            "${prefix}CastProtagHits" to castProtagHits,
+            "${prefix}CastSupportHits" to castSupportHits,
+            "${prefix}CastForeignLeadScore" to castForeignLeadScore,
+            "${prefix}CastForeignLeadName" to castForeignLeadName,
+            "${prefix}CastSharedForeignFuture" to castSharedForeignFuture,
+            "${prefix}NarrationPersonFlip" to narrationPersonFlip,
+            "${prefix}BigramCos" to wholeBigramCos,
+            "${prefix}BigramRatio" to wholeBigramRatio
         )
     }
 }

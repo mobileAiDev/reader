@@ -110,10 +110,14 @@ class SourceEngineReaderContentProviderTest {
                     V8ChapterMarkResult(
                         chapterIndex = index,
                         chapterTitle = titlesByIndex[index]?.title.orEmpty(),
-                        state = if (index == 77) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                        state = if (index >= 85) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
                         confidence = 0.9,
                         qualityType = null,
-                        suggestionState = null,
+                        suggestionState = if (index >= 85) {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.POLLUTED_SUFFIX
+                        } else {
+                            null
+                        },
                         action = null,
                         reasons = listOf("provider-test")
                     )
@@ -171,13 +175,15 @@ class SourceEngineReaderContentProviderTest {
                 validatedTargetBatches.flatten().toSet()
             }
 
-            assertEquals((0 until 127).toSet(), coveredTargets)
-            assertTrue(validatedTargetBatches.size > 2)
-            assertTrue(validatedTargetBatches.all { batch -> batch.size <= 16 })
+            assertTrue("expected O(log N) boundary search targets < 70, got ${coveredTargets.size}", coveredTargets.size < 70)
+            assertTrue(coveredTargets.all { idx -> idx in 0 until 127 })
+            assertTrue((77..85).all { idx -> idx in coveredTargets })
+            assertTrue(validatedTargetBatches.size >= 2)
+            assertTrue(validatedTargetBatches.dropLast(1).all { batch -> batch.size <= 16 })
             assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
             assertEquals(127, terminal.processed)
             assertEquals(127, terminal.target)
-            assertEquals(1, terminal.wrong)
+            assertEquals(42, terminal.wrong)
             assertTrue(snapshots.zipWithNext().all { (left, right) -> right.processed >= left.processed })
             assertTrue(snapshots.all { progress -> progress.target == 127 })
             assertFalse(fetchedUrls.any { url -> url.endsWith("/128.html") || url.endsWith("/129.html") })
@@ -196,8 +202,11 @@ class SourceEngineReaderContentProviderTest {
                 }
             }
             val applied = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
-            assertTrue(applied.matched >= 127)
-            assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[77].sourceIntegrityState)
+            val expectedMarkedUnion = (coveredTargets + (85 until 127).toSet()).size
+            assertTrue(applied.matched >= expectedMarkedUnion)
+            assertEquals(V8ChapterMarkState.NORMAL.name, displayChapters[84].sourceIntegrityState)
+            assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[85].sourceIntegrityState)
+            assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[126].sourceIntegrityState)
 
             val validationCountBeforeCacheHit = validatedTargetBatches.size
             provider.prepareBookContentTierResult(
@@ -213,6 +222,7 @@ class SourceEngineReaderContentProviderTest {
             assertEquals(validationCountBeforeCacheHit, validatedTargetBatches.size)
             assertTrue(cacheHit?.cacheHit == true)
             assertEquals(127, cacheHit?.processed)
+            assertEquals(42, cacheHit?.wrong)
         } finally {
             releaseLightValidation.countDown()
             provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
@@ -352,14 +362,86 @@ class SourceEngineReaderContentProviderTest {
             assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
             assertEquals(visibleTitles.size, terminal.target)
             assertEquals(visibleTitles.size, terminal.processed)
-            assertEquals((visibleTitles.indices).toSet(), coveredTargets)
+            assertEquals(0, terminal.wrong)
+            assertTrue("expected clean early-stop < 30 probes, got ${coveredTargets.size}", coveredTargets.size < 30)
+            assertTrue(coveredTargets.isNotEmpty() && coveredTargets.all { idx -> idx in visibleTitles.indices })
             assertTrue(validatedSources.isNotEmpty())
             assertTrue(validatedSources.all { sourceKey -> sourceKey.startsWith("${visibleSource.sourceName}@") })
-            assertEquals(visibleTitles.size, applied.matched)
+            assertTrue(applied.matched >= coveredTargets.size)
         } finally {
             provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
             cacheRoot.deleteRecursively()
             cacheFolder.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun tinyFiveChapterBookCompletesFullCatalogScanGracefullyWithoutInsufficientMemoryFailure() = runBlocking {
+        val baseUrl = "https://tiny-book-v8.example"
+        val title = "五章短篇测试"
+        val author = "测试作者"
+        val storyTitles = (1..5).map { index -> "第${index}章 正文" }
+        val source = changduSource("短篇测试源", baseUrl)
+        val engine = LegadoSourceEngine(
+            MapFetcher(responses = customCatalogFixture(baseUrl, title, author, storyTitles))
+        )
+        val validatorCalls = AtomicInteger(0)
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-tiny-provider").toFile()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+            v8Validator = { request: V8SourceRunRequest ->
+                validatorCalls.incrementAndGet()
+                V8SourceRunResult(
+                    title = request.title,
+                    author = request.author,
+                    sourceKey = request.sourceKey,
+                    marks = emptyList(),
+                    planningMarks = emptyList()
+                )
+            }
+        )
+        val sourceBook = sourceBook(source, title, author, storyTitles.last())
+        val routeId = SourceEngineBookRoute.bookId(sourceBook)
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_tiny-book-provider")
+            this.title = title
+            this.author = author
+        }
+
+        try {
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = false,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            val terminal = withTimeout(10_000L) {
+                while (true) {
+                    provider.fullCatalogV8ProgressForBook(routeId, collBook)?.let { progress ->
+                        if (!progress.running) return@withTimeout progress
+                    }
+                    delay(5L)
+                }
+                error("unreachable")
+            }
+
+            assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
+            assertEquals(5, terminal.target)
+            assertEquals(5, terminal.processed)
+            assertEquals(0, terminal.wrong)
+            assertEquals(0, validatorCalls.get())
+        } finally {
+            provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+            cacheRoot.deleteRecursively()
         }
     }
 

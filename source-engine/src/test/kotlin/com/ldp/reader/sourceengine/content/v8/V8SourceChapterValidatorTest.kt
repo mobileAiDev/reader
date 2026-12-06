@@ -318,6 +318,298 @@ class V8SourceChapterValidatorTest {
         assertEquals(2, recorder.calls.size)
     }
 
+    @Test
+    fun frontChapterValidationIncludesBidirectionalContextAnchorsAndStaysNormal() {
+        val book = bookChapters()
+        val recorder = RecordingSemanticModel()
+        val validator = V8SourceChapterValidator(
+            semanticModel = recorder,
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12
+            )
+        )
+        val chapters = (0 until 45).map { index ->
+            val variant = "第${index + 1}节北境风声渐起，顾南衣与沈听澜沿着石阶继续前行。"
+            V8ChapterInput(index, "第${index + 1}章", storyText(book[index % book.size] + variant))
+        }
+        val result = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-bi",
+                chapters = chapters,
+                markableChapterIndexes = setOf(1),
+                contextChapterIndexes = setOf(0, 20, 40)
+            )
+        )
+
+        assertEquals(V8ChapterMarkState.NORMAL, result.marks.single { it.chapterIndex == 1 }.state)
+        assertTrue(recorder.calls.isNotEmpty())
+        val refs = recorder.calls.last().referenceTexts
+        assertTrue(refs.any { it.contains("第21节北境风声渐起") })
+        assertTrue(refs.any { it.contains("第41节北境风声渐起") })
+    }
+
+    @Test
+    fun detectsExactFullDuplicateAndDuplicateSuffixWithDifferentPrefix() {
+        val book = bookChapters()
+        val validator = V8SourceChapterValidator(
+            semanticModel = V8SparseSemanticModel(),
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12
+            )
+        )
+        val sharedSuffix = nonRepeatingProse(seed = 70, sentenceCount = 24)
+        val dupTargetBody = nonRepeatingProse(seed = 10, sentenceCount = 24) + sharedSuffix
+        val chapters = (0 until 12).map { index ->
+            val content = when (index) {
+                2 -> dupTargetBody
+                10 -> dupTargetBody
+                11 -> nonRepeatingProse(seed = 90, sentenceCount = 18) + sharedSuffix
+                else -> storyText(book[index % book.size]) + "\n" + nonRepeatingProse(seed = 10 + index * 3, sentenceCount = 10)
+            }
+            V8ChapterInput(index, "第${index + 1}章", content)
+        }
+        assertTrue(v8RepeatedNgramRatio(dupTargetBody.take(2_000)) < 0.35)
+        val result = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-dup",
+                chapters = chapters,
+                markableChapterIndexes = setOf(8, 9, 10, 11),
+                contextChapterIndexes = setOf(0, 1, 2, 3, 4)
+            )
+        )
+
+        assertEquals(V8ChapterMarkState.NORMAL, result.marks.single { it.chapterIndex == 8 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 10 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 11 }.state)
+    }
+
+    @Test
+    fun safeCoOccurrenceBridgeRecognizesRecurringAllyInSameRegion() {
+        val book = bookChapters()
+        val validator = V8SourceChapterValidator(
+            semanticModel = V8SparseSemanticModel(),
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12
+            )
+        )
+        val allySentences = (book[1] + book[2] + book[3]).map { sentence ->
+            sentence.replace("顾南衣", "苏青崖").replace("沈听澜", "苏青崖").replace("老掌柜", "苏青崖")
+        }
+        val chapters = (0 until 12).map { index ->
+            val text = when {
+                index < 5 -> storyText(book[index])
+                index in 5..8 -> buildString {
+                    repeat(6) { round ->
+                        append("顾南衣推开武馆后门，苏青崖沉声道三江盟伏虎劲残谱已送往黑水寨。")
+                        append("沈听澜抱着刀匣站在廊下，苏青崖皱眉察看北境药材与旧铜钱第").append(round).append("页。")
+                    }
+                }
+                else -> storyText(allySentences.subList((index - 9) * 2, (index - 9) * 2 + 5))
+            }
+            V8ChapterInput(index, "第${index + 1}章", text)
+        }
+        val result = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-bridge",
+                chapters = chapters,
+                markableChapterIndexes = (5..11).toSet(),
+                contextChapterIndexes = setOf(0, 1, 2, 3, 4)
+            )
+        )
+
+        assertEquals(V8ChapterMarkState.NORMAL, result.marks.single { it.chapterIndex == 11 }.state)
+    }
+
+    @Test
+    fun tailClusterRefinementRescuesSplicedOrZeroCastHoleSurroundedByWrongChapters() {
+        val book = bookChapters()
+        val validator = V8SourceChapterValidator(
+            semanticModel = V8SparseSemanticModel(),
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12
+            )
+        )
+        val foreignBase = richUniqueProse(offset = 1_200, count = 24, castLead = "韩砚", foreign = true)
+        val holeChapter = richUniqueProse(offset = 1_500, count = 12, castLead = "老掌柜") +
+            richUniqueProse(offset = 1_600, count = 16, castLead = "韩砚", foreign = true)
+        val chapters = (0 until 16).map { index ->
+            val text = when {
+                index <= 10 -> storyText(book[index % book.size])
+                index == 13 -> holeChapter
+                else -> foreignBase + richUniqueProse(offset = 1_300 + index * 20, count = 10, castLead = "阿诺", foreign = true)
+            }
+            V8ChapterInput(index, "第${index + 1}章", text)
+        }
+        val result = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-hole",
+                chapters = chapters,
+                markableChapterIndexes = (5..15).toSet(),
+                contextChapterIndexes = setOf(0, 1, 2, 3, 4)
+            )
+        )
+
+        assertEquals(V8ChapterMarkState.NORMAL, result.marks.single { it.chapterIndex == 10 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 11 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 12 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 13 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 14 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, result.marks.single { it.chapterIndex == 15 }.state)
+    }
+
+    @Test
+    fun trailingAuthorNoteEssayIsStrippedWithoutTrippingWrongOrNoiseGateAndPreservesEmbeddedSplice() {
+        val book = bookChapters()
+        val validator = V8SourceChapterValidator(
+            semanticModel = V8SparseSemanticModel(),
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12,
+                minDualWrongSemanticMedian = 0.02
+            )
+        )
+        fun ownChapter(seed: Int): String =
+            book[seed % book.size].joinToString("\n") + "\n" +
+                richUniqueProse(offset = seed * 11, count = 20, castLead = "顾南衣", foreign = false)
+
+        val cleanWithLongNote = ownChapter(5) + "\n———————\n作者有话要说：\n" +
+            richUniqueProse(offset = 3_100, count = 26, castLead = "笔者", foreign = true)
+        val splicedAfterNote = ownChapter(4) +
+            "\n———————\n作者有话要说：\n简短说明。\n第88章 异界风暴突袭\n" +
+            richUniqueProse(offset = 1_800, count = 30, castLead = "韩砚", foreign = true)
+
+        val chapters = (0 until 12).map { index ->
+            val text = when (index) {
+                7 -> cleanWithLongNote
+                9 -> splicedAfterNote
+                else -> ownChapter(index)
+            }
+            V8ChapterInput(index, "第${index + 1}章", text)
+        }
+        val result = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-author-note",
+                chapters = chapters,
+                markableChapterIndexes = (5..11).toSet(),
+                contextChapterIndexes = setOf(0, 1, 2, 3, 4)
+            )
+        )
+
+        val mark7 = result.marks.single { it.chapterIndex == 7 }
+        val mark9 = result.marks.single { it.chapterIndex == 9 }
+        assertEquals("expected ch7 NORMAL, got $mark7", V8ChapterMarkState.NORMAL, mark7.state)
+        assertEquals("expected ch9 WRONG, got $mark9", V8ChapterMarkState.WRONG, mark9.state)
+    }
+
+    private fun nonRepeatingProse(seed: Int, sentenceCount: Int): String {
+        val lexicon = "春夏秋冬风雨雷电霜雪雾露云霞虹霓日月星辰天地玄黄宇宙洪荒山川湖海江河溪涧松竹梅兰菊荷桃李梧桐杨柳" +
+            "琴棋书画诗酒花茶剑戟刀枪弓矢矛盾钟鼓磬瑟笙箫笛筝青红紫绿蓝白黑灰金银铜铁玉石琉璃琥珀玛瑙翡翠" +
+            "城郭楼台亭阁廊桥轩窗槛户庭院阶除南北东西高低远近明暗清浊轻重缓急喜怒哀乐悲欢离合"
+        return buildString {
+            append("顾南衣推开武馆后门，沈听澜抱着刀匣站在廊下。\n")
+            for (i in 0 until sentenceCount) {
+                val base = seed * 37 + i * 19
+                for (j in 0 until 28) {
+                    val idx = (base + j * (7 + (i % 5)) + j * j) % lexicon.length
+                    append(lexicon[idx])
+                }
+                append("。\n")
+            }
+        }
+    }
+
+    private fun richUniqueProse(
+        offset: Int,
+        count: Int,
+        castLead: String,
+        foreign: Boolean = false
+    ): String {
+        val leads = if (foreign) {
+            listOf(castLead, "舰队参谋", "巡逻机师", "观测员", "领航长", "机械师", "信号兵", "航道官", "侦察员", "工程兵", "护卫长")
+        } else {
+            listOf(castLead, "沈听澜", "三江盟管事", "老掌柜", "镖局趟子手", "山寺沙弥", "茶楼说书人", "铁匠铺学徒", "药堂大夫", "渡船老翁", "夜巡捕快")
+        }
+        val adj = if (foreign) {
+            listOf("深蓝", "银白", "冰冷", "荒凉", "幽暗", "璀璨", "寂静", "浩瀚", "悬浮", "高耸", "破碎", "遥远", "沉重", "金属", "透明", "电磁", "量子", "脉冲", "轨道", "真空", "失重", "炽热", "漫长", "奇异", "微弱", "巨大", "微小", "倾斜", "旋转", "斑白", "崭新", "废旧", "漆黑")
+        } else {
+            listOf("潮湿", "昏黄", "古旧", "凛冽", "清脆", "沉稳", "斑驳", "幽深", "稀疏", "绵密", "苍茫", "低沉", "敏锐", "熟悉", "陌路", "急促", "微弱", "厚重", "陈年", "泛黄", "湿冷", "温暖", "孤零", "喧嚣", "安宁", "凌厉", "破败", "严密", "崎岖", "清凉", "晦暗", "陡峭", "荒僻")
+        }
+        val nouns = if (foreign) {
+            listOf("星港", "战舰", "雷达", "舱门", "引擎", "通道", "光屏", "警报", "矿站", "殖民地", "宇航服", "反应堆", "跃迁点", "小行星", "防御塔", "巡逻艇", "脉冲炮", "推进器", "休眠舱", "全息图", "信号塔", "引力波", "空间站", "穿梭机", "蓄能池", "星图仪", "传感器", "气密门")
+        } else {
+            listOf("武馆", "青砖", "廊下", "丹田", "铜钟", "镖局", "火漆", "药材", "铜钱", "窗纸", "正堂", "茶盏", "后巷", "铜哨", "残谱", "破庙", "演武场", "竹林", "石阶", "剑匣", "灯笼", "驿站", "渡口", "马厩", "厢房", "药杵", "石碑", "木栏")
+        }
+        val verbs = if (foreign) {
+            listOf("扫描", "校准", "启动", "锁定", "拦截", "检修", "观测", "演算", "警戒", "充能", "对接", "巡航", "破译", "撤离", "部署", "监测", "记录", "调整", "激活", "切换", "重启", "稳固", "测定", "分析", "追踪")
+        } else {
+            listOf("推开", "收住", "扣紧", "查验", "揣摩", "聆听", "翻阅", "拭去", "整理", "巡视", "拾起", "辨认", "护住", "敲响", "跨过", "驻足", "思索", "点头", "皱眉", "掸落", "摸索", "掀开", "拨开", "藏好", "递出")
+        }
+        val prepA = listOf("从", "在", "于", "沿", "自", "顺", "经", "越", "入", "向", "对", "望", "绕", "靠", "凭")
+        val prepB = listOf("寻得", "见到", "察觉", "听闻", "记起", "触及", "换取", "核对", "留下", "藏起", "带走", "借来", "点亮", "解开", "封存")
+        val weather = listOf("晨霜", "暮霭", "斜阳", "微风", "夜露", "薄雾", "残月", "惊雷", "骤雨", "寒星", "流云", "初雪", "晴昼", "浓云", "晚霞", "细雨", "清辉")
+        val endings = listOf("而已", "未定", "可查", "无踪", "待续", "犹存", "难辨", "甚清", "已毕", "再议", "可寻", "如旧", "生寒")
+        return buildString {
+            for (i in 0 until count) {
+                val a = offset + i * 17 + 5
+                val b = offset * 3 + i * 23 + 11
+                val c = offset * 7 + i * 31 + 19
+                append(leads[(a + i) % leads.size])
+                    .append(verbs[b % verbs.size])
+                    .append(adj[c % adj.size])
+                    .append(nouns[(a + b) % nouns.size])
+                    .append("，")
+                    .append(prepA[(b + c) % prepA.size])
+                    .append(weather[(a * 2 + c) % weather.size])
+                    .append(prepB[(a + b * 2) % prepB.size])
+                    .append(adj[(b * 3 + i) % adj.size])
+                    .append(nouns[(c * 5 + i * 2) % nouns.size])
+                    .append("，且言")
+                    .append(nouns[(a + c * 3 + 7) % nouns.size])
+                    .append(endings[(a + b + c) % endings.size])
+                    .append("。")
+            }
+        }
+    }
+
     private fun storyText(sentences: List<String>): String {
         return buildString {
             repeat(10) { round ->

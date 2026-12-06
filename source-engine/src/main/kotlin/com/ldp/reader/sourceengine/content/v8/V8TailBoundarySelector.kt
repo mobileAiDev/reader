@@ -47,8 +47,14 @@ object V8TailBoundarySelector {
             .toList()
             .takeLast(CLEAN_GUARD_CHAPTERS)
         if (previous.size < MIN_CLEAN_GUARD_MARKS) return false
-        if (previous.any { mark -> mark.isTailBoundaryRisk() }) return false
-        return previous.count { mark -> mark.state == V8ChapterMarkState.NORMAL } >= MIN_CLEAN_GUARD_NORMALS
+        val riskCount = previous.count { mark -> mark.isTailBoundaryRisk() }
+        val normalCount = previous.count { mark -> mark.state == V8ChapterMarkState.NORMAL }
+        if (riskCount == 0 && normalCount >= MIN_CLEAN_GUARD_NORMALS) return true
+        return riskCount == 1 &&
+            previous.size >= MIN_CLEAN_GUARD_MARKS &&
+            previous.takeLast(2).all { mark -> mark.state == V8ChapterMarkState.NORMAL } &&
+            !previous[previous.lastIndex - 1].isTailBoundaryRisk() &&
+            normalCount >= (if (previous.size >= CLEAN_GUARD_CHAPTERS) 6 else 5)
     }
 
     private fun hasSustainedBadTail(
@@ -80,13 +86,91 @@ object V8TailBoundarySelector {
         marks: List<V8ChapterMarkResult>,
         boundary: Int
     ): List<V8ChapterMarkResult> {
-        return marks.map { mark ->
-            if (mark.chapterIndex >= boundary && mark.isTailClusterSuspect()) {
-                mark.promoteTailClusterSuspect()
-            } else {
-                mark
+        val pass1 = marks.map { mark ->
+            if (mark.chapterIndex < boundary) return@map mark
+            if (mark.isTailClusterSuspect()) return@map mark.promoteTailClusterSuspect()
+            val ownCastClean = mark.hasReason(OWN_CAST_CLEAN_REASON)
+            if (mark.state != V8ChapterMarkState.WRONG && !ownCastClean) {
+                if (mark.hasReason(DUAL_CAST_BAD_TAIL_REASON) ||
+                    mark.hasReason(DUAL_SEMANTIC_BAD_TAIL_REASON) ||
+                    mark.hasReason(DUAL_BIGRAM_BAD_TAIL_REASON)
+                ) {
+                    return@map mark.promoteBadTailHole(
+                        confidence = maxOf(mark.confidence, 0.74),
+                        reason = "v8 promoted bad-tail hole via dual-cluster evidence"
+                    )
+                }
+            }
+            mark
+        }
+        val sorted = pass1.sortedBy { mark -> mark.chapterIndex }
+        val sortedPositionByIndex = sorted
+            .mapIndexed { position, mark -> mark.chapterIndex to position }
+            .toMap()
+        return pass1.map { mark ->
+            if (mark.chapterIndex < boundary) return@map mark
+            val ownCastClean = mark.hasReason(OWN_CAST_CLEAN_REASON)
+            if (mark.state == V8ChapterMarkState.NORMAL &&
+                !ownCastClean &&
+                mark.hasReason(OWN_CAST_ZERO_REASON)
+            ) {
+                val position = sortedPositionByIndex[mark.chapterIndex]
+                if (position != null && position > 0 && position < sorted.lastIndex) {
+                    val prev = sorted[position - 1]
+                    val next = sorted[position + 1]
+                    val prevIsBad = prev.chapterIndex >= boundary &&
+                        (prev.state.isBadForTail || prev.isTailClusterSuspect())
+                    val nextIsBad = next.state.isBadForTail || next.isTailClusterSuspect()
+                    if (prevIsBad && nextIsBad) {
+                        return@map mark.promoteBadTailHole(
+                            confidence = 0.70,
+                            reason = "v8 promoted sandwiched zero-cast hole inside bad tail"
+                        )
+                    }
+                }
+            }
+            mark
+        }
+    }
+
+    fun extrapolateBadTailSuffix(
+        allChapters: List<V8ValidationChapter>,
+        marks: List<V8ChapterMarkResult>,
+        boundaryIndex: Int? = firstCredibleBadTailIndex(marks),
+        minCatalogSize: Int = V8ValidationPlanner.SHORT_BOOK_CHAPTER_THRESHOLD
+    ): List<V8ChapterMarkResult> {
+        if (allChapters.size < minCatalogSize || boundaryIndex == null) return marks
+        val probedTail = marks
+            .filter { mark -> mark.chapterIndex >= boundaryIndex }
+            .sortedBy { mark -> mark.chapterIndex }
+        if (probedTail.size < MIN_EXTRAPOLATE_TAIL_MARKS) return marks
+        val badCount = probedTail.count { mark -> mark.state.isBadForTail }
+        val badRatio = badCount.toDouble() / probedTail.size.toDouble()
+        if (badRatio < MIN_EXTRAPOLATE_BAD_RATIO) return marks
+        val recentTail = probedTail.takeLast(minOf(4, probedTail.size))
+        val recentBad = recentTail.count { mark -> mark.state.isBadForTail }
+        if (recentBad < maxOf(2, (recentTail.size + 1) / 2)) return marks
+
+        val existingByIndex = marks.associateBy { mark -> mark.chapterIndex }
+        val merged = ArrayList<V8ChapterMarkResult>(allChapters.size)
+        merged.addAll(marks)
+        allChapters.forEach { chapter ->
+            if (chapter.index > boundaryIndex && chapter.index !in existingByIndex) {
+                merged.add(
+                    V8ChapterMarkResult(
+                        chapterIndex = chapter.index,
+                        chapterTitle = chapter.title,
+                        state = V8ChapterMarkState.WRONG,
+                        confidence = 0.78,
+                        qualityType = null,
+                        suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
+                        action = V8CleanAction.MARK_ONLY,
+                        reasons = listOf("v8 extrapolated contiguous bad tail suffix boundary=${boundaryIndex + 1}")
+                    )
+                )
             }
         }
+        return merged.sortedBy { mark -> mark.chapterIndex }
     }
 
     private fun V8ChapterMarkResult.isTailBoundaryRisk(): Boolean {
@@ -116,6 +200,29 @@ object V8TailBoundarySelector {
         )
     }
 
+    private fun V8ChapterMarkResult.promoteBadTailHole(
+        confidence: Double,
+        reason: String
+    ): V8ChapterMarkResult {
+        return copy(
+            state = V8ChapterMarkState.WRONG,
+            confidence = confidence,
+            suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
+            action = V8CleanAction.MARK_ONLY,
+            reasons = (reasons + reason).take(12)
+        )
+    }
+
+    private fun V8ChapterMarkResult.hasReason(exactReason: String): Boolean {
+        return reasons.any { reason -> reason.trim() == exactReason }
+    }
+
+    internal const val OWN_CAST_ZERO_REASON = "v8 ownCastZero=true"
+    internal const val OWN_CAST_CLEAN_REASON = "v8 ownCastClean=true"
+    internal const val DUAL_CAST_BAD_TAIL_REASON = "v8 dualCastBadTail=true"
+    internal const val DUAL_SEMANTIC_BAD_TAIL_REASON = "v8 dualSemanticBadTail=true"
+    internal const val DUAL_BIGRAM_BAD_TAIL_REASON = "v8 dualBigramBadTail=true"
+
     private const val CLEAN_GUARD_CHAPTERS = 8
     private const val DUAL_STRONG_WRONG_REASON = "v8 dualStrongWrong=true"
     private const val MIN_CLEAN_GUARD_MARKS = 6
@@ -125,4 +232,6 @@ object V8TailBoundarySelector {
     private const val SUSTAINED_BAD_RATIO = 0.55
     private const val NEAR_TAIL_CHAPTERS = 16
     private const val NEAR_TAIL_BAD_RATIO = 0.34
+    private const val MIN_EXTRAPOLATE_TAIL_MARKS = 4
+    private const val MIN_EXTRAPOLATE_BAD_RATIO = 0.70
 }

@@ -96,24 +96,101 @@ class V8ValidationPlannerTest {
         )
         val planner = V8ValidationPlanner()
 
-        val initial = planner.initialTargetIndexes(plan, chapters)
-        val firstExpanded = planner.expandedTargetIndexes(
-            chapters = chapters,
-            currentTargetIndexes = initial,
-            marks = (1_024 until 1_107).map { index -> mark(index, V8ChapterMarkState.WRONG) }
+        var current = planner.initialTargetIndexes(plan, chapters)
+        var rounds = 0
+        while (rounds < 20) {
+            val marks = current.sorted().map { index ->
+                mark(index, if (index >= 959) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL)
+            }
+            val next = planner.expandedTargetIndexes(
+                chapters = chapters,
+                currentTargetIndexes = current,
+                marks = marks
+            )
+            if (next == current) {
+                break
+            }
+            current = next
+            rounds++
+        }
+
+        assertTrue((951..959).all { index -> index in current })
+        assertTrue("expected O(log N) boundary search targets, got ${current.size}", current.size <= 55)
+    }
+
+    @Test
+    fun selectContextPositionsOnLargeBookUsesFrontAndMiddleAnchorsBelowHalfPlusFivePercent() {
+        val chapters = (0 until 2_871).map { index ->
+            V8ValidationChapter(index, "第${index + 1}章 正文")
+        }
+        val plan = V8ValidationPlanner().selectChapters(chapters) { position, _ ->
+            storyContent(position)
+        }
+
+        assertEquals(8, plan.contextPositions.size)
+        assertTrue(
+            "expected all 8 anchors < 1580, got ${plan.contextPositions.sorted()}",
+            plan.contextPositions.all { position -> position < 1_580 }
+        )
+    }
+
+    @Test
+    fun findCatalogTitleAnomalyPositionsDetectsOrdinalResetJumpAndDuplicate() {
+        val chapters = (0 until 200).map { index ->
+            val title = when (index) {
+                25 -> "第26章 青羊观夜雨听剑声"
+                in 120..124 -> "第${index - 119}章 新卷开启"
+                150 -> "第999章 突然跳转"
+                180 -> "第26章 青羊观夜雨听剑声"
+                else -> "第${index + 1}章 正文"
+            }
+            V8ValidationChapter(index, title)
+        }
+        val anomalies = V8ValidationPlanner().findCatalogTitleAnomalyPositions(chapters, maxHints = 6)
+
+        assertTrue("expected ordinal reset at 120, got $anomalies", 120 in anomalies)
+        assertTrue("expected ordinal jump at 150, got $anomalies", 150 in anomalies)
+        assertTrue("expected ordinal duplicate at 180, got $anomalies", 180 in anomalies)
+        assertFalse("single jump recovery at 151 should not trigger false reset: $anomalies", 151 in anomalies)
+    }
+
+    @Test
+    fun expandsFourHundredChapterBadTailWithinLogBudget() {
+        val chapters = (0 until 1_107).map { index ->
+            V8ValidationChapter(index, "第${index + 1}章 正文")
+        }
+        val planner = V8ValidationPlanner()
+        val plan = V8ValidationPlan(
+            analysisPositions = emptyList(),
+            targetPositions = chapters.indices.toSet(),
+            contextPositions = emptySet(),
+            targetIndexes = chapters.map { chapter -> chapter.index }.toSet(),
+            contextIndexes = emptySet(),
+            rolesByPosition = emptyMap(),
+            rolesByChapterIndex = emptyMap(),
+            usableContext = V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS
         )
 
-        assertTrue(firstExpanded.contains(959))
-        assertTrue(firstExpanded.contains(958))
+        var current = planner.initialTargetIndexes(plan, chapters)
+        var rounds = 0
+        while (rounds < 20) {
+            val marks = current.sorted().map { index ->
+                mark(index, if (index >= 707) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL)
+            }
+            val next = planner.expandedTargetIndexes(
+                chapters = chapters,
+                currentTargetIndexes = current,
+                marks = marks
+            )
+            if (next == current) {
+                break
+            }
+            current = next
+            rounds++
+        }
 
-        val withCleanBoundary = planner.expandedTargetIndexes(
-            chapters = chapters,
-            currentTargetIndexes = firstExpanded,
-            marks = (941 until 959).map { index -> mark(index, V8ChapterMarkState.NORMAL) } +
-                (959 until 1_107).map { index -> mark(index, V8ChapterMarkState.WRONG) }
-        )
-
-        assertEquals(firstExpanded, withCleanBoundary)
+        assertTrue((699..707).all { index -> index in current })
+        assertTrue("expected <= 55 targets for 400-ch bad tail, got ${current.size}", current.size <= 55)
     }
 
     @Test

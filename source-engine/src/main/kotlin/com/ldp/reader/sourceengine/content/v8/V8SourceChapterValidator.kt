@@ -1,7 +1,10 @@
 package com.ldp.reader.sourceengine.content.v8
 
+import java.security.MessageDigest
+import kotlin.math.abs
+
 class V8SourceChapterValidator(
-    semanticModel: V8SemanticModel,
+    private val semanticModel: V8SemanticModel,
     private val config: V8PsbmtConfig = V8PsbmtConfig()
 ) {
     private val detector = V8PsbmtDetector(config, semanticModel)
@@ -27,10 +30,43 @@ class V8SourceChapterValidator(
         val qualityByIndex = sorted.associate { chapter -> chapter.index to qualityGate.inspect(chapter) }
         val qualityMs = System.currentTimeMillis() - qualityStartedAtMs
         val markableIndexes = request.markableChapterIndexes ?: sorted.map { chapter -> chapter.index }.toSet()
-        val referenceChapters = sorted.filter { chapter ->
+        val rawReferences = sorted.filter { chapter ->
             chapter.index in request.contextChapterIndexes &&
                 qualityByIndex.getValue(chapter.index).usableForStory
         }
+        val referenceChapters = if (rawReferences.size >= 4) {
+            V8BookCastProfile.filterConsistentReferences(
+                chapters = rawReferences,
+                minKeep = maxOf(config.minReferenceChapters, rawReferences.size - 2),
+                bookTitle = request.title
+            )
+        } else {
+            rawReferences
+        }
+        val baseCast = if (referenceChapters.size >= 2) {
+            V8BookCastProfile.build(
+                referenceTexts = referenceChapters.map { chapter -> chapter.content },
+                bookTitle = request.title,
+                referenceTitles = referenceChapters.map { chapter -> chapter.title }
+            ).takeIf { profile -> profile.reliable }
+        } else {
+            null
+        }
+        if (baseCast != null) {
+            request.diagnosticSink.record(
+                v8DiagnosticLine(
+                    "v8.cast",
+                    "source" to request.sourceKey,
+                    "refs" to referenceChapters.size,
+                    "refHitRatio" to "%.3f".format(baseCast.referenceHitRatio),
+                    "protags" to baseCast.protagonists.joinToString(",") { it.name },
+                    "supporting" to baseCast.supporting.take(5).joinToString(",") { it.name }
+                )
+            )
+        }
+
+        val duplicateMatchesByIndex = detectExactDuplicates(sorted, qualityByIndex, markableIndexes)
+        val sortedByIndex = sorted.associateBy { chapter -> chapter.index }
         val marks = ArrayList<V8ChapterMarkResult>()
         var detectorMs = 0L
         var detectorCacheHits = 0
@@ -41,35 +77,65 @@ class V8SourceChapterValidator(
                 return@forEach
             }
 
-            val mark = if (!quality.usableForStory) {
-                qualityMark(chapter, quality)
-            } else {
-                val next = sorted
-                    .asSequence()
-                    .filter { candidate -> candidate.index > chapter.index }
-                    .take(config.maxFutureChapters)
-                    .toList()
-                val detectorStartedAtMs = System.currentTimeMillis()
-                val result = detector.detect(
-                    V8PsbmtInput(
-                        previousChapters = referenceChapters
-                            .filter { previous -> previous.index < chapter.index }
-                            .map { previous ->
+            val duplicateMatch = duplicateMatchesByIndex[chapter.index]
+            val mark = when {
+                !quality.usableForStory -> qualityMark(chapter, quality)
+                duplicateMatch != null -> duplicateMark(chapter, quality, duplicateMatch)
+                else -> {
+                    val chosenReferences = referencesForChapter(chapter, referenceChapters)
+                    val next = sorted
+                        .asSequence()
+                        .filter { candidate -> candidate.index > chapter.index }
+                        .take(config.maxFutureChapters)
+                        .toList()
+                    val detectorStartedAtMs = System.currentTimeMillis()
+                    val result = detector.detect(
+                        V8PsbmtInput(
+                            previousChapters = chosenReferences.map { previous ->
                                 V8ChapterContext(previous.index, previous.title, previous.content)
                             },
-                        current = V8ChapterContext(chapter.index, chapter.title, chapter.content),
-                        nextChapters = next.map { future ->
-                            V8ChapterContext(future.index, future.title, future.content)
-                        }
+                            current = V8ChapterContext(chapter.index, chapter.title, chapter.content),
+                            nextChapters = next.map { future ->
+                                V8ChapterContext(future.index, future.title, future.content)
+                            },
+                            castProfileOverride = baseCast
+                        )
                     )
-                )
-                detectorMs += System.currentTimeMillis() - detectorStartedAtMs
-                if (result.cacheHit) detectorCacheHits += 1
-                resultMark(chapter, quality, result)
+                    detectorMs += System.currentTimeMillis() - detectorStartedAtMs
+                    if (result.cacheHit) detectorCacheHits += 1
+                    val castTags = castMarkTags(baseCast, chapter.content)
+                    resultMark(chapter, quality, result, castTags)
+                }
             }
 
             marks.add(mark)
         }
+
+        var activeCast = baseCast
+        if (baseCast != null) {
+            val bridgedResult = runCoOccurrenceBridgePass(
+                marks = marks,
+                sorted = sorted,
+                sortedByIndex = sortedByIndex,
+                qualityByIndex = qualityByIndex,
+                duplicateMatchesByIndex = duplicateMatchesByIndex,
+                referenceChapters = referenceChapters,
+                baseCast = baseCast,
+                detectorMsAccumulator = { elapsed -> detectorMs += elapsed },
+                cacheHitAccumulator = { detectorCacheHits += 1 }
+            )
+            if (bridgedResult != null) {
+                activeCast = bridgedResult
+            }
+        }
+
+        applyDualClusterTailRefinement(
+            marks = marks,
+            sortedByIndex = sortedByIndex,
+            qualityByIndex = qualityByIndex,
+            referenceChapters = referenceChapters,
+            activeCast = activeCast
+        )
 
         val stabilizeStartedAtMs = System.currentTimeMillis()
         val stableMarks = V8TailBoundarySelector.stabilize(marks)
@@ -150,6 +216,311 @@ class V8SourceChapterValidator(
         return result
     }
 
+    private fun referencesForChapter(
+        chapter: V8ChapterInput,
+        referenceChapters: List<V8ChapterInput>
+    ): List<V8ChapterInput> {
+        val preceding = referenceChapters.filter { previous -> previous.index < chapter.index }
+        if (preceding.size >= config.minReferenceChapters || referenceChapters.size < config.minReferenceChapters) {
+            return preceding
+        }
+        return referenceChapters
+            .filter { candidate -> candidate.index != chapter.index }
+            .sortedBy { candidate -> abs(candidate.index - chapter.index) }
+            .take(config.maxReferenceChapters)
+            .sortedBy { candidate -> candidate.index }
+    }
+
+    private fun detectExactDuplicates(
+        sorted: List<V8ChapterInput>,
+        qualityByIndex: Map<Int, V8ChapterQualityResult>,
+        markableIndexes: Set<Int>
+    ): Map<Int, DuplicateMatch> {
+        val firstIndexByDigest = HashMap<String, Int>(sorted.size)
+        val firstIndexBySuffixDigest = HashMap<String, Int>(sorted.size)
+        val duplicates = HashMap<Int, DuplicateMatch>()
+        sorted.forEach { chapter ->
+            if (!qualityByIndex.getValue(chapter.index).usableForStory) return@forEach
+            val compact = normalizeForDuplicateCheck(chapter.content)
+            if (compact.length < MIN_DUPLICATE_COMPACT_CHARS) return@forEach
+            if (v8RepeatedNgramRatio(chapter.content.take(2_000)) >= MAX_DUPLICATE_SELF_REPEAT_RATIO) return@forEach
+            val fullDigest = md5Hex(compact)
+            val earlierFull = firstIndexByDigest[fullDigest]
+            if (earlierFull == null) {
+                firstIndexByDigest[fullDigest] = chapter.index
+            } else if (earlierFull < chapter.index && chapter.index in markableIndexes) {
+                duplicates[chapter.index] = DuplicateMatch(earlierFull, suffixOnly = false)
+            }
+            val suffixDigest = md5Hex(compact.takeLast(DUPLICATE_SUFFIX_COMPACT_CHARS))
+            val earlierSuffix = firstIndexBySuffixDigest[suffixDigest]
+            if (earlierSuffix == null) {
+                firstIndexBySuffixDigest[suffixDigest] = chapter.index
+            } else if (earlierSuffix < chapter.index &&
+                chapter.index in markableIndexes &&
+                chapter.index !in duplicates
+            ) {
+                duplicates[chapter.index] = DuplicateMatch(earlierSuffix, suffixOnly = true)
+            }
+        }
+        return duplicates
+    }
+
+    private fun normalizeForDuplicateCheck(content: String): String {
+        val sb = StringBuilder(content.length)
+        content.forEach { ch ->
+            if (ch in '\u4e00'..'\u9fff' || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
+                sb.append(ch.lowercaseChar())
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun md5Hex(value: String): String {
+        val bytes = MessageDigest.getInstance("MD5").digest(value.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    private fun castMarkTags(castProfile: V8BookCastProfile?, content: String): List<String> {
+        if (castProfile == null || !castProfile.reliable) return emptyList()
+        val match = castProfile.match(content)
+        return when {
+            match.ownScore == 0.0 -> listOf(V8TailBoundarySelector.OWN_CAST_ZERO_REASON)
+            match.protagonistHits >= 1 &&
+                match.ownScore >= config.castProtectMinOwnScore &&
+                castProfile.hasBodyOwnCast(content) -> listOf(V8TailBoundarySelector.OWN_CAST_CLEAN_REASON)
+            else -> emptyList()
+        }
+    }
+
+    private fun runCoOccurrenceBridgePass(
+        marks: MutableList<V8ChapterMarkResult>,
+        sorted: List<V8ChapterInput>,
+        sortedByIndex: Map<Int, V8ChapterInput>,
+        qualityByIndex: Map<Int, V8ChapterQualityResult>,
+        duplicateMatchesByIndex: Map<Int, DuplicateMatch>,
+        referenceChapters: List<V8ChapterInput>,
+        baseCast: V8BookCastProfile,
+        detectorMsAccumulator: (Long) -> Unit,
+        cacheHitAccumulator: () -> Unit
+    ): V8BookCastProfile? {
+        val cleanPairs = marks.mapNotNull { mark ->
+            if (mark.state != V8ChapterMarkState.NORMAL) return@mapNotNull null
+            val chapter = sortedByIndex[mark.chapterIndex] ?: return@mapNotNull null
+            if (!baseCast.hasBodyOwnCast(chapter.content)) return@mapNotNull null
+            chapter.index to chapter.content
+        }
+        if (cleanPairs.isEmpty()) return null
+        val bridged = baseCast.discoverBridgedNames(cleanPairs)
+        if (bridged.profile.members.size <= baseCast.members.size) return null
+
+        var changed = false
+        for (i in marks.indices) {
+            val mark = marks[i]
+            if (mark.state != V8ChapterMarkState.WRONG && mark.state != V8ChapterMarkState.INCONCLUSIVE) continue
+            if (duplicateMatchesByIndex.containsKey(mark.chapterIndex)) continue
+            val chapter = sortedByIndex[mark.chapterIndex] ?: continue
+            val quality = qualityByIndex[chapter.index] ?: continue
+            if (!quality.usableForStory) continue
+            if (!bridged.canRescueChapter(chapter.index, chapter.content)) continue
+
+            val chosenReferences = referencesForChapter(chapter, referenceChapters)
+            val next = sorted
+                .asSequence()
+                .filter { candidate -> candidate.index > chapter.index }
+                .take(config.maxFutureChapters)
+                .toList()
+            val startedAt = System.currentTimeMillis()
+            val rerun = detector.detect(
+                V8PsbmtInput(
+                    previousChapters = chosenReferences.map { previous ->
+                        V8ChapterContext(previous.index, previous.title, previous.content)
+                    },
+                    current = V8ChapterContext(chapter.index, chapter.title, chapter.content),
+                    nextChapters = next.map { future ->
+                        V8ChapterContext(future.index, future.title, future.content)
+                    },
+                    castProfileOverride = bridged.profile
+                )
+            )
+            detectorMsAccumulator(System.currentTimeMillis() - startedAt)
+            if (rerun.cacheHit) cacheHitAccumulator()
+            if (rerun.status == V8PsbmtStatus.NORMAL) {
+                val updatedTags = castMarkTags(bridged.profile, chapter.content) + "v8 castBridged=true"
+                marks[i] = resultMark(chapter, quality, rerun, updatedTags)
+                changed = true
+            }
+        }
+        return if (changed) bridged.profile else null
+    }
+
+    private fun applyDualClusterTailRefinement(
+        marks: MutableList<V8ChapterMarkResult>,
+        sortedByIndex: Map<Int, V8ChapterInput>,
+        qualityByIndex: Map<Int, V8ChapterQualityResult>,
+        referenceChapters: List<V8ChapterInput>,
+        activeCast: V8BookCastProfile?
+    ) {
+        val badStoryMarks = marks
+            .asSequence()
+            .filter { mark ->
+                (mark.state.isBadForTail || mark.isTailClusterSuspectReason()) &&
+                    qualityByIndex[mark.chapterIndex]?.usableForStory == true
+            }
+            .sortedBy { mark -> mark.chapterIndex }
+            .toList()
+        if (badStoryMarks.size < 2) return
+
+        val clusterMarks = ArrayList<V8ChapterMarkResult>()
+        clusterMarks.add(badStoryMarks.last())
+        for (idx in badStoryMarks.lastIndex - 1 downTo 0) {
+            val prevMark = badStoryMarks[idx]
+            val earliestSoFar = clusterMarks.last()
+            if (earliestSoFar.chapterIndex - prevMark.chapterIndex <= TAIL_CLUSTER_MAX_GAP) {
+                clusterMarks.add(prevMark)
+            } else {
+                break
+            }
+        }
+        clusterMarks.reverse()
+        if (clusterMarks.size < 2) return
+
+        val earliestClusterIndex = clusterMarks.first().chapterIndex
+        val clusterSuffixTexts = clusterMarks.mapNotNull { mark ->
+            sortedByIndex[mark.chapterIndex]?.content?.let { content -> extractBadTailSuffix(content, mark) }
+        }
+        if (clusterSuffixTexts.size < 2) return
+
+        val rawBadTailCast = V8BookCastProfile.build(
+            referenceTexts = clusterSuffixTexts,
+            referenceTitles = clusterMarks.map { mark -> mark.chapterTitle }
+        )
+        val badTailCast = if (activeCast != null) rawBadTailCast.subtractKnown(activeCast) else rawBadTailCast
+        val refBigram = V8BigramProfile.build(referenceChapters.map { it.content })
+        val badTailBigram = V8BigramProfile.build(clusterSuffixTexts)
+
+        val bgeModel = semanticModel as? V8BgeSemanticModel
+        val refVectors = if (bgeModel != null) {
+            referenceChapters.takeLast(config.maxReferenceChapters).flatMap { chapter ->
+                v8SlidingWindows(chapter.content.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                    .map { window -> bgeModel.embed(window) }
+            }
+        } else {
+            emptyList()
+        }
+        val badTailVectors = if (bgeModel != null) {
+            clusterSuffixTexts.takeLast(4).flatMap { content ->
+                v8SlidingWindows(content.take(2_800), config.windowSize, config.windowStride, config.minWindowChars)
+                    .map { window -> bgeModel.embed(window) }
+            }
+        } else {
+            emptyList()
+        }
+
+        for (i in marks.indices) {
+            val mark = marks[i]
+            if (mark.chapterIndex < earliestClusterIndex - 2) continue
+            if (mark.state != V8ChapterMarkState.NORMAL && mark.state != V8ChapterMarkState.INCONCLUSIVE) continue
+            if (mark.reasons.any { reason -> reason.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }) continue
+            if (qualityByIndex[mark.chapterIndex]?.usableForStory != true) continue
+            val chapter = sortedByIndex[mark.chapterIndex] ?: continue
+            val tailSlice = if (chapter.content.length > 800) {
+                chapter.content.substring((chapter.content.length * 55) / 100)
+            } else {
+                chapter.content
+            }
+
+            val ownZero = activeCast == null || activeCast.match(tailSlice).ownScore == 0.0
+            if (!ownZero) continue
+
+            val additions = ArrayList<String>(3)
+            if (badTailCast.members.isNotEmpty() && badTailCast.match(tailSlice).ownScore >= DUAL_CAST_MIN_SCORE) {
+                additions.add(V8TailBoundarySelector.DUAL_CAST_BAD_TAIL_REASON)
+            }
+            if (refBigram.reliable &&
+                badTailBigram.referenceCount >= 2 &&
+                badTailBigram.cosine(tailSlice) - refBigram.cosine(tailSlice) >= DUAL_BIGRAM_MARGIN
+            ) {
+                additions.add(V8TailBoundarySelector.DUAL_BIGRAM_BAD_TAIL_REASON)
+            }
+            if (bgeModel != null && refVectors.isNotEmpty() && badTailVectors.isNotEmpty()) {
+                val chapterWindows = v8SlidingWindows(
+                    chapter.content.take(2_800),
+                    config.windowSize,
+                    config.windowStride,
+                    config.minWindowChars
+                )
+                if (chapterWindows.isNotEmpty()) {
+                    val chapterVectors = chapterWindows.map { window -> bgeModel.embed(window) }
+                    val refScore = v8Median(chapterVectors.map { vec -> v8TopCosineMeanSimple(vec, refVectors, 4) })
+                    val badScore = v8Median(chapterVectors.map { vec -> v8TopCosineMeanSimple(vec, badTailVectors, 4) })
+                    if (badScore - refScore >= DUAL_SEMANTIC_MARGIN) {
+                        additions.add(V8TailBoundarySelector.DUAL_SEMANTIC_BAD_TAIL_REASON)
+                    }
+                }
+            }
+            if (additions.isNotEmpty()) {
+                marks[i] = mark.copy(reasons = (mark.reasons + additions).take(12))
+            }
+        }
+    }
+
+    private fun extractBadTailSuffix(content: String, mark: V8ChapterMarkResult): String {
+        val header = mark.reasons.firstOrNull().orEmpty()
+        val offset = OFFSET_REGEX.find(header)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (offset != null && offset > 0 && content.length - offset >= 300) {
+            return content.substring(offset)
+        }
+        return if (content.length > 800) content.substring(content.length / 2) else content
+    }
+
+    private fun v8TopCosineMeanSimple(
+        vector: V8SparseVector,
+        candidates: List<V8SparseVector>,
+        limit: Int
+    ): Double {
+        return v8TopMeanBounded(DoubleArray(candidates.size) { index -> v8Cosine(vector, candidates[index]) }, limit)
+    }
+
+    private fun V8ChapterMarkResult.isTailClusterSuspectReason(): Boolean {
+        return state == V8ChapterMarkState.INCONCLUSIVE &&
+            reasons.any { reason ->
+                reason.contains("status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}") &&
+                    (reason.contains("type=${V8PsbmtType.POSSIBLE_TAIL_CLUSTER}") ||
+                        reason.contains("type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT}"))
+            }
+    }
+
+    private fun duplicateMark(
+        chapter: V8ChapterInput,
+        quality: V8ChapterQualityResult,
+        match: DuplicateMatch
+    ): V8ChapterMarkResult {
+        val dupTag = if (match.suffixOnly) {
+            "v8 duplicateSuffixOf=${match.earlierChapterIndex}"
+        } else {
+            "v8 duplicateChapterOf=${match.earlierChapterIndex}"
+        }
+        return V8ChapterMarkResult(
+            chapterIndex = chapter.index,
+            chapterTitle = chapter.title,
+            state = V8ChapterMarkState.WRONG,
+            confidence = if (match.suffixOnly) 0.90 else 0.95,
+            qualityType = quality.type,
+            suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
+            action = V8CleanAction.MARK_ONLY,
+            reasons = listOf(
+                "v8 status=${V8PsbmtStatus.WRONG_CONFIRMED} type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT} offset=null",
+                dupTag,
+                "v8 dualStrongWrong=true"
+            )
+        )
+    }
+
+    private data class DuplicateMatch(
+        val earlierChapterIndex: Int,
+        val suffixOnly: Boolean
+    )
+
     private fun qualityMark(chapter: V8ChapterInput, quality: V8ChapterQualityResult): V8ChapterMarkResult {
         val state = when (quality.type) {
             V8ChapterQualityType.NON_STORY -> V8ChapterMarkState.NON_STORY
@@ -179,7 +550,8 @@ class V8SourceChapterValidator(
     private fun resultMark(
         chapter: V8ChapterInput,
         quality: V8ChapterQualityResult,
-        result: V8PsbmtResult
+        result: V8PsbmtResult,
+        extraReasons: List<String> = emptyList()
     ): V8ChapterMarkResult {
         val state = when (result.status) {
             V8PsbmtStatus.NORMAL -> V8ChapterMarkState.NORMAL
@@ -204,21 +576,39 @@ class V8SourceChapterValidator(
                 V8ChapterMarkState.WRONG -> V8CleanAction.MARK_ONLY
                 else -> V8CleanAction.KEEP
             },
-            reasons = v8Reasons(result)
+            reasons = v8Reasons(result, extraReasons)
         )
     }
 
-    private fun v8Reasons(result: V8PsbmtResult): List<String> {
+    private fun v8Reasons(result: V8PsbmtResult, extraReasons: List<String> = emptyList()): List<String> {
         return buildList {
             add("v8 status=${result.status} type=${result.type} offset=${result.offset}")
             add("v8 confidence=${"%.4f".format(result.confidence)} ms=${result.ms}")
             if (result.cacheHit) add("v8 detectorCacheHit=true")
             if (result.evidence["dualStrongWrong"] == true) add("v8 dualStrongWrong=true")
+            extraReasons.forEach { tag -> add(tag) }
+            result.evidence["wholeCastOwnScore"]?.let { value ->
+                if (value is Number) add("v8 castOwn=${"%.2f".format(value.toDouble())}")
+            }
+            result.evidence["wholeCastForeignLeadName"]?.let { value ->
+                if (value is String && value.isNotBlank()) add("v8 foreignLead=$value")
+            }
             result.evidence["suffixRepeatRatio"]?.let { value -> add("v8 suffixRepeatRatio=$value") }
             result.evidence["localRupture"]?.let { value -> add("v8 localRupture=$value") }
             result.evidence["futureRescue"]?.let { value -> add("v8 futureRescue=$value") }
             result.evidence["fragmentTail"]?.let { value -> add("v8 fragmentTail=$value") }
-        }.take(12)
+        }.distinct().take(12)
+    }
+
+    private companion object {
+        private const val MIN_DUPLICATE_COMPACT_CHARS = 600
+        private const val DUPLICATE_SUFFIX_COMPACT_CHARS = 480
+        private const val MAX_DUPLICATE_SELF_REPEAT_RATIO = 0.35
+        private const val TAIL_CLUSTER_MAX_GAP = 16
+        private const val DUAL_CAST_MIN_SCORE = 2.2
+        private const val DUAL_BIGRAM_MARGIN = 0.06
+        private const val DUAL_SEMANTIC_MARGIN = 0.012
+        private val OFFSET_REGEX = Regex("""\boffset=(\d+)\b""")
     }
 }
 

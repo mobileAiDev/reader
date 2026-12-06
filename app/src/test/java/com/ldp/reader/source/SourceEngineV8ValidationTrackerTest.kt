@@ -339,4 +339,100 @@ class SourceEngineV8ValidationTrackerTest {
         assertEquals(SourceEngineV8ScanPhase.RUNNING, latest?.phase)
         assertEquals(32, latest?.processed)
     }
+
+    @Test
+    fun completedUpdateClearsTransientWrongCountAfterFinalization() {
+        val tracker = SourceEngineV8ValidationTracker()
+        val sourceBookKey = "https://finalize.example\n/book/1"
+        val key = "$sourceBookKey\nshape\nscope=full-catalog"
+        val activeBook = SourceEngineV8ValidationTracker.ActiveBook(sourceBookKey, "定稿测试", "作者")
+        assertTrue(
+            tracker.start(
+                key,
+                Job(),
+                activeBook,
+                SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 0, 127, wrong = 0)
+            )
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 16, 127, wrong = 1)
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.COMPLETED, 127, 127, wrong = 0)
+        )
+
+        val latest = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "定稿测试", "作者")
+        assertTrue(latest?.completed == true)
+        assertEquals(0, latest?.wrong)
+    }
+
+    @Test
+    fun forwardRunningUpdateClearsResolvedTransientWrongCount() {
+        val tracker = SourceEngineV8ValidationTracker()
+        val sourceBookKey = "https://forward.example\n/book/1"
+        val key = "$sourceBookKey\nshape\nscope=full-catalog"
+        val activeBook = SourceEngineV8ValidationTracker.ActiveBook(sourceBookKey, "前向清理测试", "作者")
+        assertTrue(
+            tracker.start(
+                key,
+                Job(),
+                activeBook,
+                SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 0, 127, wrong = 0)
+            )
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 16, 127, wrong = 1)
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 32, 127, wrong = 0)
+        )
+        val afterForward = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "前向清理测试", "作者")
+        assertEquals(32, afterForward?.processed)
+        assertEquals(0, afterForward?.wrong)
+
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 32, 127, wrong = 2)
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 24, 127, wrong = 0)
+        )
+
+        val latest = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "前向清理测试", "作者")
+        assertEquals(32, latest?.processed)
+        assertEquals(2, latest?.wrong)
+    }
+
+    @Test
+    fun cacheHitUpdateUsesAuthoritativeWrongCount() {
+        val tracker = SourceEngineV8ValidationTracker()
+        val sourceBookKey = "https://cachehit.example\n/book/1"
+        val key = "$sourceBookKey\nshape\nscope=full-catalog"
+        val activeBook = SourceEngineV8ValidationTracker.ActiveBook(sourceBookKey, "缓存命中测试", "作者")
+        assertTrue(
+            tracker.start(
+                key,
+                Job(),
+                activeBook,
+                SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 0, 127, wrong = 0)
+            )
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 16, 127, wrong = 1)
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.CACHE_HIT, 127, 127, wrong = 0)
+        )
+
+        val latest = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "缓存命中测试", "作者")
+        assertTrue(latest?.cacheHit == true)
+        assertEquals(0, latest?.wrong)
+    }
 }

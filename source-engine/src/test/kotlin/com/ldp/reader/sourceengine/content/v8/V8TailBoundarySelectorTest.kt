@@ -230,6 +230,94 @@ class V8TailBoundarySelectorTest {
         assertEquals(null, V8TailBoundarySelector.firstBadTailOrdinal(stable))
     }
 
+    @Test
+    fun resilientCleanGuardAllowsNonAdjacentRiskWhenTailEndsClean() {
+        val marks = (0..10).map { index ->
+            when (index) {
+                2, 3, 4 -> tailClusterSuspect(index)
+                6 -> tailClusterSuspect(index).copy(
+                    state = V8ChapterMarkState.NORMAL,
+                    reasons = listOf(V8TailBoundarySelector.OWN_CAST_ZERO_REASON)
+                )
+                else -> tailClusterSuspect(index).copy(
+                    state = V8ChapterMarkState.NORMAL,
+                    reasons = listOf(V8TailBoundarySelector.OWN_CAST_CLEAN_REASON)
+                )
+            }
+        }
+        val stable = V8TailBoundarySelector.stabilize(marks)
+
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, stable.single { it.chapterIndex == 2 }.state)
+        assertEquals(null, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+    }
+
+    @Test
+    fun promotesDualCastAndDualBigramAndSandwichedZeroCastHolesInsideTailCluster() {
+        val guard = (5..10).map { index ->
+            tailClusterSuspect(index).copy(
+                state = V8ChapterMarkState.NORMAL,
+                reasons = listOf(V8TailBoundarySelector.OWN_CAST_CLEAN_REASON)
+            )
+        }
+        val tail = listOf(
+            tailClusterSuspect(11),
+            tailClusterSuspect(12).copy(
+                state = V8ChapterMarkState.NORMAL,
+                reasons = listOf(V8TailBoundarySelector.DUAL_CAST_BAD_TAIL_REASON)
+            ),
+            tailClusterSuspect(13).copy(
+                state = V8ChapterMarkState.NORMAL,
+                reasons = listOf(V8TailBoundarySelector.DUAL_BIGRAM_BAD_TAIL_REASON)
+            ),
+            tailClusterSuspect(14).copy(
+                state = V8ChapterMarkState.NORMAL,
+                reasons = listOf(V8TailBoundarySelector.OWN_CAST_ZERO_REASON)
+            ),
+            tailClusterSuspect(15)
+        )
+        val stable = V8TailBoundarySelector.stabilize(guard + tail)
+
+        assertEquals(11, V8TailBoundarySelector.firstCredibleBadTailIndex(stable))
+        assertEquals(12, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 12 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 13 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 14 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 15 }.state)
+    }
+
+    @Test
+    fun extrapolateBadTailSuffixFillsLongBadTailAndSkipsShortBookOrRecoveredTail() {
+        val longChapters = (0 until 50).map { V8ValidationChapter(it, "第${it + 1}章") }
+        val longMarks = listOf(
+            tailClusterSuspect(29).copy(state = V8ChapterMarkState.NORMAL, reasons = emptyList()),
+            tailClusterSuspect(30).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(35).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(42).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(49).copy(state = V8ChapterMarkState.WRONG)
+        )
+        val extrapolated = V8TailBoundarySelector.extrapolateBadTailSuffix(longChapters, longMarks, 30)
+        assertTrue((30..49).all { idx -> extrapolated.any { it.chapterIndex == idx && it.state == V8ChapterMarkState.WRONG } })
+
+        val shortChapters = (0 until 15).map { V8ValidationChapter(it, "第${it + 1}章") }
+        val shortMarks = listOf(
+            tailClusterSuspect(10).copy(state = V8ChapterMarkState.NORMAL, reasons = emptyList()),
+            tailClusterSuspect(11).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(12).copy(state = V8ChapterMarkState.WRONG)
+        )
+        val shortExtrapolated = V8TailBoundarySelector.extrapolateBadTailSuffix(shortChapters, shortMarks, 11)
+        assertEquals(shortMarks, shortExtrapolated)
+
+        val recoveredMarks = listOf(
+            tailClusterSuspect(30).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(35).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(42).copy(state = V8ChapterMarkState.WRONG),
+            tailClusterSuspect(48).copy(state = V8ChapterMarkState.NORMAL, reasons = emptyList()),
+            tailClusterSuspect(49).copy(state = V8ChapterMarkState.NORMAL, reasons = emptyList())
+        )
+        val recoveredExtrapolated = V8TailBoundarySelector.extrapolateBadTailSuffix(longChapters, recoveredMarks, 30)
+        assertEquals(recoveredMarks, recoveredExtrapolated)
+    }
+
     private fun tailClusterSuspect(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,

@@ -23,6 +23,8 @@ import com.ldp.reader.sourceengine.content.v8.V8DiagnosticSink
 import com.ldp.reader.sourceengine.content.v8.V8SourceTextSimilarity
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
+import com.ldp.reader.sourceengine.content.v8.V8TailBoundarySearchSession
+import com.ldp.reader.sourceengine.content.v8.V8TailBoundarySelector
 import com.ldp.reader.sourceengine.content.v8.V8ValidationChapter
 import com.ldp.reader.sourceengine.content.v8.V8ValidationPlan
 import com.ldp.reader.sourceengine.content.v8.V8ValidationPlanner
@@ -8292,6 +8294,31 @@ class SourceEngineReaderContentProvider internal constructor(
         val validationChapters = sourceChapters.map { chapter ->
             V8ValidationChapter(chapter.index, chapter.name)
         }
+        if (sourceChapters.size < V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS) {
+            if (scope.scansFullCatalog) {
+                v8ValidationTracker.updateFullCatalogProgress(
+                    progressTrackerKey,
+                    SourceEngineV8ScanProgress(
+                        SourceEngineV8ScanPhase.COMPLETED,
+                        processed = validationChapters.size,
+                        target = validationChapters.size,
+                        wrong = 0
+                    ),
+                    expectedJob = progressOwnerJob
+                )
+            }
+            AiBridgeTrace.event(
+                "source_catalog_v8_short_catalog_skipped",
+                resolved.detail.name,
+                AiBridgeTrace.fields(
+                    "reason" to "short_catalog_skip",
+                    "trigger" to reason,
+                    "source" to sourceKey,
+                    "chapters" to sourceChapters.size
+                )
+            )
+            return
+        }
         val plan = v8ValidationPlanner.selectChapters(
             chapters = validationChapters,
             diagnosticSink = diagnosticSink
@@ -8482,93 +8509,182 @@ class SourceEngineReaderContentProvider internal constructor(
         }
 
         if (scope.scansFullCatalog) {
-            val orderedTargetIndexes = validationChapters
-                .map { chapter -> chapter.index }
-                .filter { index -> index in plan.targetIndexes }
-            val scanSession = SourceEngineFullCatalogScanSession(
-                orderedTargetIndexes = orderedTargetIndexes,
+            val eligibleChapters = validationChapters
+                .filter { chapter -> chapter.index in plan.targetIndexes }
+            val orderedTargetIndexes = eligibleChapters.map { chapter -> chapter.index }
+            val allTargetSet = orderedTargetIndexes.toSet()
+            val titleHints = v8ValidationPlanner.findCatalogTitleAnomalyPositions(eligibleChapters)
+            val searchSession = V8TailBoundarySearchSession(
+                chapters = eligibleChapters,
                 cachedTargetIndexes = cachedMarks?.targetChapterIndexes.orEmpty().toSet(),
                 cachedMarks = cachedMarks?.marks.orEmpty(),
+                titleAnomalyHintPositions = titleHints,
                 batchSize = V8_FULL_CATALOG_BATCH_SIZE
             )
             val cumulativeFingerprints = LinkedHashMap<Int, SourceEngineV8MarkCache.InputFingerprint>()
             cumulativeFingerprints.putAll(cachedMarks?.inputFingerprintsByChapterIndex.orEmpty())
-            v8ValidationTracker.updateFullCatalogProgress(
-                progressTrackerKey,
-                scanSession.progress,
-                expectedJob = progressOwnerJob
+            val sourcePositionByChapterIndex = sourceChapters
+                .mapIndexed { pos, chapter -> chapter.index to pos }
+                .toMap()
+
+            fun publishScanProgress(
+                scanPhase: SourceEngineV8ScanPhase,
+                processedCount: Int,
+                wrongCount: Int
+            ) {
+                v8ValidationTracker.updateFullCatalogProgress(
+                    progressTrackerKey,
+                    SourceEngineV8ScanProgress(
+                        phase = scanPhase,
+                        processed = processedCount.coerceAtMost(orderedTargetIndexes.size),
+                        target = orderedTargetIndexes.size,
+                        wrong = wrongCount
+                    ),
+                    expectedJob = progressOwnerJob
+                )
+            }
+
+            publishScanProgress(
+                SourceEngineV8ScanPhase.RUNNING,
+                searchSession.probedTargetIndexes.size,
+                searchSession.mergedPlanningMarks.count { mark -> mark.state.isBadForTail }
             )
             var batchNumber = 0
             while (true) {
-                val batch = scanSession.nextBatch() ?: break
+                val step = searchSession.nextBatch() ?: break
+                val batch = step.targetIndexes
                 batchNumber += 1
                 waitForForegroundNetworkIdle("v8-full-catalog-batch", resolved.detail.name)
-                val epoch = runV8Epoch("catalog_batch_$batchNumber", batch)
-                scanSession.acceptBatch(batch, epoch.result.marks)
+                val epoch = runV8Epoch("tail_${step.phase.traceName}_$batchNumber", batch)
+                searchSession.acceptBatch(batch, epoch.result.planningMarks)
                 cumulativeFingerprints.putAll(
                     SourceEngineV8ValidationDigest.computeInputFingerprints(epoch.inputs)
                 )
-                val processedTargets = scanSession.processedTargetIndexes
-                val mergedMarks = scanSession.mergedMarks
-                v8ChapterMarks[validationKey] = mergedMarks.associateBy { mark -> mark.chapterIndex }
+                val probedTargets = searchSession.probedTargetIndexes
+                val interimMarks = V8TailBoundarySelector.stabilize(searchSession.mergedPlanningMarks)
+                v8ChapterMarks[validationKey] = interimMarks.associateBy { mark -> mark.chapterIndex }
                 SourceEngineCatalogMarkRegistry.record(
                     sourceBookKey(resolved.book),
                     sourceKey,
                     resolved.book.source.sourceUrl,
                     resolved.detail.name,
                     resolved.detail.author,
-                    mergedMarks,
+                    interimMarks,
                     catalogIdentity = v8CatalogMarkIdentity(resolved, waterfall),
-                    coveredChapterIndexes = processedTargets
+                    coveredChapterIndexes = probedTargets
                 )
                 v8MarkCache.save(
                     identity = cacheIdentity,
                     sourceLabel = sourceKey,
-                    marks = mergedMarks,
-                    contentDigest = fullCatalogCheckpointDigest(processedTargets, cumulativeFingerprints),
-                    targetChapterIndexes = processedTargets.sorted(),
+                    marks = interimMarks,
+                    contentDigest = fullCatalogCheckpointDigest(probedTargets, cumulativeFingerprints),
+                    targetChapterIndexes = probedTargets.sorted(),
                     inputFingerprintsByChapterIndex = cumulativeFingerprints
                 )
-                v8ValidationTracker.updateFullCatalogProgress(
-                    progressTrackerKey,
-                    scanSession.progress,
-                    expectedJob = progressOwnerJob
-                )
+                val wrongSoFar = interimMarks.count { mark -> mark.state.isBadForTail }
+                publishScanProgress(SourceEngineV8ScanPhase.RUNNING, probedTargets.size, wrongSoFar)
                 AiBridgeTrace.state(
                     "source_catalog_v8_full_scan_progress",
                     resolved.detail.name,
                     AiBridgeTrace.fields(
                         "trigger" to reason,
                         "source" to sourceKey,
-                        "processed" to scanSession.progress.processed,
-                        "target" to scanSession.progress.target,
-                        "wrong" to scanSession.progress.wrong,
+                        "processed" to probedTargets.size,
+                        "target" to orderedTargetIndexes.size,
+                        "wrong" to wrongSoFar,
                         "batch" to batchNumber,
-                        "batchSize" to batch.size
+                        "batchSize" to batch.size,
+                        "searchPhase" to step.phase.traceName
                     )
                 )
                 val retainedProbeIndexes = LinkedHashSet<Int>()
                 retainedProbeIndexes += plan.contextIndexes
-                retainedProbeIndexes += batch.toList().takeLast(V8_VALIDATION_REFERENCE_NEIGHBOR_CHAPTERS)
-                retainedProbeIndexes += scanSession.nextBatch().orEmpty().take(1)
+                retainedProbeIndexes += probedTargets
+                probedTargets.forEach { targetIndex ->
+                    val pos = sourcePositionByChapterIndex[targetIndex] ?: return@forEach
+                    for (future in 1..V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS) {
+                        sourceChapters.getOrNull(pos + future)?.index?.let(retainedProbeIndexes::add)
+                    }
+                }
                 rawContentByChapterIndex.keys.retainAll(retainedProbeIndexes)
             }
+
+            val stabilizedMarks = if (
+                batchNumber > 0 &&
+                !searchSession.earlyStoppedClean &&
+                searchSession.hasAnyBadOrSuspectMark &&
+                searchSession.probedTargetIndexes.size > 1
+            ) {
+                runV8Epoch("tail_finalize", searchSession.probedTargetIndexes).result.marks
+            } else {
+                V8TailBoundarySelector.stabilize(searchSession.mergedPlanningMarks)
+            }
+            val firstBadIndex = V8TailBoundarySelector.firstCredibleBadTailIndex(stabilizedMarks)
+            val finalMarks = V8TailBoundarySelector.extrapolateBadTailSuffix(
+                allChapters = eligibleChapters,
+                marks = stabilizedMarks,
+                boundaryIndex = firstBadIndex
+            )
+            val extrapolatedCount = (finalMarks.size - stabilizedMarks.size).coerceAtLeast(0)
+            val finalCounts = finalMarks.groupingBy { mark -> mark.state }.eachCount()
+            val hasDecisiveMark = finalMarks.any { mark -> mark.state != V8ChapterMarkState.INCONCLUSIVE }
+            val persistedTargets = if (hasDecisiveMark) orderedTargetIndexes else searchSession.probedTargetIndexes.sorted()
+
             rawContentByChapterIndex.clear()
+            v8ChapterMarks[validationKey] = finalMarks.associateBy { mark -> mark.chapterIndex }
+            SourceEngineCatalogMarkRegistry.record(
+                sourceBookKey(resolved.book),
+                sourceKey,
+                resolved.book.source.sourceUrl,
+                resolved.detail.name,
+                resolved.detail.author,
+                finalMarks,
+                catalogIdentity = v8CatalogMarkIdentity(resolved, waterfall),
+                coveredChapterIndexes = persistedTargets.toSet()
+            )
+            if (hasDecisiveMark) {
+                v8MarkCache.save(
+                    identity = cacheIdentity,
+                    sourceLabel = sourceKey,
+                    marks = finalMarks,
+                    contentDigest = fullCatalogCheckpointDigest(allTargetSet, cumulativeFingerprints),
+                    targetChapterIndexes = orderedTargetIndexes,
+                    inputFingerprintsByChapterIndex = cumulativeFingerprints
+                )
+            }
+            if (finalMarks.isNotEmpty()) {
+                val latestObserved = finalMarks.maxOfOrNull { mark -> mark.chapterIndex + 1 } ?: 0
+                val latestNormal = finalMarks
+                    .filter { mark -> mark.state == V8ChapterMarkState.NORMAL }
+                    .maxOfOrNull { mark -> mark.chapterIndex + 1 }
+                    ?: 0
+                sourceQualityRouter.recordV8ChapterMarks(
+                    book = resolved.book,
+                    latestObservedOrdinal = latestObserved,
+                    latestNormalOrdinal = latestNormal,
+                    firstBadTailOrdinal = firstBadIndex?.plus(1),
+                    normalCount = finalCounts[V8ChapterMarkState.NORMAL] ?: 0,
+                    wrongCount = finalCounts[V8ChapterMarkState.WRONG] ?: 0,
+                    nonStoryCount = finalCounts[V8ChapterMarkState.NON_STORY] ?: 0,
+                    badExtractionCount = finalCounts[V8ChapterMarkState.BAD_EXTRACTION] ?: 0,
+                    inconclusiveCount = finalCounts[V8ChapterMarkState.INCONCLUSIVE] ?: 0
+                )
+            }
+            val finalWrongCount = finalMarks.count { mark -> mark.state.isBadForTail }
+            val scanCacheHit = batchNumber == 0 &&
+                cachedMarks?.targetChapterIndexes.orEmpty().toSet().containsAll(allTargetSet)
+            val terminalPhase = if (scanCacheHit) SourceEngineV8ScanPhase.CACHE_HIT else SourceEngineV8ScanPhase.COMPLETED
+            publishScanProgress(terminalPhase, orderedTargetIndexes.size, finalWrongCount)
             traceV8MarkDetails(
-                origin = if (scanSession.progress.cacheHit) "cache_replay_commit" else "v8_commit",
+                origin = if (scanCacheHit) "cache_replay_commit" else "v8_commit",
                 bookName = resolved.detail.name,
                 trigger = reason,
                 phase = "full_catalog_commit",
                 source = sourceKey,
                 catalogSize = resolved.catalog.chapters.size,
-                marks = scanSession.mergedMarks,
-                targetIndexes = scanSession.processedTargetIndexes,
+                marks = finalMarks,
+                targetIndexes = persistedTargets.toSet(),
                 scope = scope
-            )
-            v8ValidationTracker.updateFullCatalogProgress(
-                progressTrackerKey,
-                scanSession.progress,
-                expectedJob = progressOwnerJob
             )
             AiBridgeTrace.state(
                 "source_catalog_v8_full_scan_finished",
@@ -8576,11 +8692,16 @@ class SourceEngineReaderContentProvider internal constructor(
                 AiBridgeTrace.fields(
                     "trigger" to reason,
                     "source" to sourceKey,
-                    "processed" to scanSession.progress.processed,
-                    "target" to scanSession.progress.target,
-                    "wrong" to scanSession.progress.wrong,
-                    "cacheHit" to scanSession.progress.cacheHit,
-                    "batches" to batchNumber
+                    "processed" to orderedTargetIndexes.size,
+                    "target" to orderedTargetIndexes.size,
+                    "wrong" to finalWrongCount,
+                    "cacheHit" to scanCacheHit,
+                    "batches" to batchNumber,
+                    "strategy" to "tail_first_binary",
+                    "probed" to searchSession.probedTargetIndexes.size,
+                    "extrapolated" to extrapolatedCount,
+                    "earlyStopped" to searchSession.earlyStoppedClean,
+                    "badTail" to firstBadIndex?.plus(1)
                 )
             )
             return
@@ -8625,7 +8746,17 @@ class SourceEngineReaderContentProvider internal constructor(
             epoch = runV8Epoch("expanded_$expandRound", expandedTargetIndexes)
             expandRound++
         }
-        val result = epoch.result
+        val baseResult = epoch.result
+        val extrapolatedMarks = if (scope.allowExpansion) {
+            V8TailBoundarySelector.extrapolateBadTailSuffix(validationChapters, baseResult.marks)
+        } else {
+            baseResult.marks
+        }
+        val result = if (extrapolatedMarks.size > baseResult.marks.size) {
+            baseResult.copy(marks = extrapolatedMarks)
+        } else {
+            baseResult
+        }
         val inputs = epoch.inputs
         val v8TargetIndexes = epoch.targetIndexes
         rawContentByChapterIndex.clear()
@@ -12789,7 +12920,7 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val V8_MAINTENANCE_BETWEEN_BOOK_DELAY_MS = 2_000L
         private const val V8_MAINTENANCE_CACHED_BOOK_CONCURRENCY = 4
         private const val LOW_PRIORITY_NETWORK_POLL_INTERVAL_MS = 500L
-        private const val V8_VALIDATION_REFERENCE_NEIGHBOR_CHAPTERS = 3
+        private const val V8_VALIDATION_REFERENCE_NEIGHBOR_CHAPTERS = 0
         private const val V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS = 1
         private const val V8_SECONDARY_SOURCE_CANDIDATE_LIMIT = 2
         private const val V8_SECONDARY_SIMILARITY_RADIUS = 2

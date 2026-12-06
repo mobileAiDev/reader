@@ -52,10 +52,15 @@ internal class SourceEngineV8ValidationTracker {
     ) {
         if (expectedJob != null && jobsByKey[key] !== expectedJob) return
         val previous = fullCatalogProgressByKey[key] ?: return
+        val resolvedWrong = when {
+            progress.completed -> progress.wrong
+            progress.running && progress.processed >= previous.progress.processed -> progress.wrong
+            else -> maxOf(previous.progress.wrong, progress.wrong)
+        }
         val monotonic = progress.copy(
             processed = maxOf(previous.progress.processed, progress.processed),
             target = maxOf(previous.progress.target, progress.target),
-            wrong = maxOf(previous.progress.wrong, progress.wrong)
+            wrong = resolvedWrong
         )
         fullCatalogProgressByKey.remove(key)
         fullCatalogProgressByKey[key] = previous.copy(progress = monotonic)
