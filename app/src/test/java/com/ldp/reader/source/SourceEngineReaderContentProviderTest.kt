@@ -1934,7 +1934,7 @@ class SourceEngineReaderContentProviderTest {
         val chapterTitles = (1..60).map { index -> "第${index}章 星河灵兽$index" }
         val responses = buildMap {
             shortSources.forEach { source ->
-                putAll(customCatalogFixture(source.sourceUrl, "仙路", "短组作者", chapterTitles))
+                putAll(customCatalogFixture(source.sourceUrl, "河仙路", "短组作者", chapterTitles))
             }
             targetSources.forEach { source ->
                 putAll(customCatalogFixture(source.sourceUrl, targetTitle, targetAuthor, chapterTitles))
@@ -8390,6 +8390,27 @@ class SourceEngineReaderContentProviderTest {
         assertTrue(method.invoke(provider, "灵源仙路", "源仙路") as Boolean)
         assertTrue(method.invoke(provider, "凡人修仙传仙界篇", "凡人修仙传") as Boolean)
         assertTrue(method.invoke(provider, "天帝", "蛇天帝") as Boolean)
+    }
+
+    @Test
+    fun titleGroupEligibleForQueryValidationDoesNotBypassReverseContainedFilter() {
+        val provider = SourceEngineReaderContentProvider()
+        val method = provider.javaClass.getDeclaredMethod(
+            "titleGroupEligibleForQueryValidation",
+            String::class.java,
+            String::class.java
+        )
+        method.isAccessible = true
+
+        assertFalse(method.invoke(provider, "蛇天帝", "天帝") as Boolean)
+        assertFalse(method.invoke(provider, "林长笙修仙记", "修仙记") as Boolean)
+        assertFalse(method.invoke(provider, "林长笙修仙记", "长笙修仙") as Boolean)
+        assertFalse(method.invoke(provider, "夜无疆", "无疆") as Boolean)
+        assertFalse(method.invoke(provider, "叩问仙道", "仙道") as Boolean)
+        assertTrue(method.invoke(provider, "灵源仙路", "源仙路") as Boolean)
+        assertTrue(method.invoke(provider, "凡人修仙传仙界篇", "凡人修仙传") as Boolean)
+        assertTrue(method.invoke(provider, "天帝", "蛇天帝") as Boolean)
+        assertTrue(method.invoke(provider, "我有一剑斩", "我有一剑破") as Boolean)
     }
 
     @Test

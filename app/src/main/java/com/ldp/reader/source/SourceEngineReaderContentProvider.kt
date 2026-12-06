@@ -1819,7 +1819,7 @@ class SourceEngineReaderContentProvider internal constructor(
         if (searchRanker.score(keyword, candidate).score > 0) return true
         val queryKey = normalizeHint(keyword)
         val titleKey = searchRanker.canonicalTitleKey(candidate.book)
-        return catalogAliasTitleMayNeedValidation(queryKey, titleKey)
+        return queryAliasTitleMayNeedValidation(queryKey, titleKey)
     }
 
     private fun scoreSearchCandidatesForValidation(
@@ -1832,7 +1832,7 @@ class SourceEngineReaderContentProvider internal constructor(
         val aliasCandidates = candidates.mapNotNull { candidate ->
             if (rankedSearchCandidateKey(candidate) in scoredKeys) return@mapNotNull null
             val titleKey = searchRanker.canonicalTitleKey(candidate.book)
-            if (!catalogAliasTitleMayNeedValidation(queryKey, titleKey)) return@mapNotNull null
+            if (!queryAliasTitleMayNeedValidation(queryKey, titleKey)) return@mapNotNull null
             RankedSearchBook(
                 book = candidate.book,
                 score = SEARCH_CATALOG_ALIAS_VALIDATION_SCORE -
@@ -1954,6 +1954,16 @@ class SourceEngineReaderContentProvider internal constructor(
         val shorterLength = minOf(left.length, right.length)
         if (shorterLength < MIN_CATALOG_ALIAS_TITLE_CHARS) return false
         val commonPrefix = commonPrefixLength(left, right)
+        return commonPrefix >= MIN_CATALOG_ALIAS_COMMON_PREFIX_CHARS &&
+            commonPrefix * 100 >= shorterLength * MIN_CATALOG_ALIAS_COMMON_PREFIX_PERCENT
+    }
+
+    private fun queryAliasTitleMayNeedValidation(queryKey: String, titleKey: String): Boolean {
+        if (queryKey.isBlank() || titleKey.isBlank()) return false
+        if (titleGroupMatchesKeyword(queryKey, titleKey)) return true
+        val shorterLength = minOf(queryKey.length, titleKey.length)
+        if (shorterLength < MIN_CATALOG_ALIAS_TITLE_CHARS) return false
+        val commonPrefix = commonPrefixLength(queryKey, titleKey)
         return commonPrefix >= MIN_CATALOG_ALIAS_COMMON_PREFIX_CHARS &&
             commonPrefix * 100 >= shorterLength * MIN_CATALOG_ALIAS_COMMON_PREFIX_PERCENT
     }
@@ -2684,7 +2694,7 @@ class SourceEngineReaderContentProvider internal constructor(
                     commonPrefix * 100 >=
                     minOf(queryKey.length, group.titleKey.length) * MIN_CATALOG_ALIAS_COMMON_PREFIX_PERCENT
             }
-            .filter { group -> catalogAliasTitleMayNeedValidation(queryKey, group.titleKey) }
+            .filter { group -> queryAliasTitleMayNeedValidation(queryKey, group.titleKey) }
             .sortedWith(searchTitleGroupComparator(queryKey))
             .firstOrNull()
             ?: return emptySet()
@@ -2884,7 +2894,7 @@ class SourceEngineReaderContentProvider internal constructor(
 
     private fun titleGroupEligibleForQueryValidation(queryKey: String, titleKey: String): Boolean {
         return titleGroupMatchesKeyword(queryKey, titleKey) ||
-            catalogAliasTitleMayNeedValidation(queryKey, titleKey)
+            queryAliasTitleMayNeedValidation(queryKey, titleKey)
     }
 
     private fun completedSingleSourceCatalogAliasEligible(
@@ -2894,7 +2904,7 @@ class SourceEngineReaderContentProvider internal constructor(
         return group.titleKey != queryKey &&
             group.candidates.uniqueSearchSourceCount() == 1 &&
             searchIdentityHasAuthor(group.identityKey) &&
-            catalogAliasTitleMayNeedValidation(queryKey, group.titleKey)
+            queryAliasTitleMayNeedValidation(queryKey, group.titleKey)
     }
 
     private fun prioritizeExactTitleGroups(
@@ -9524,7 +9534,15 @@ class SourceEngineReaderContentProvider internal constructor(
             sourceQualityRouter.recordContentResolved(item.chapter, item.content)
         }
         persistVerifiedTier(waterfall, tierShelfBookId(sourceBook))
-        val ordered = distinctTrusted.sortedWith(trustedChapterContentComparator)
+        val ordered = if (!rotatedInTier && sourceIndex > 0 && distinctTrusted.size > 1) {
+            distinctTrusted.sortedWith(
+                compareByDescending<TrustedChapterContent> { it.content.report.qualityScore }
+                    .thenByDescending { it.content.report.cleanedLength }
+                    .thenBy { sourceBookKey(it.resolved.book) }
+            )
+        } else {
+            distinctTrusted.sortedWith(trustedChapterContentComparator)
+        }
         val best = if (!rotatedInTier && sourceIndex > 0 && ordered.size > 1) {
             ordered[(sourceIndex - 1) % ordered.size]
         } else {
