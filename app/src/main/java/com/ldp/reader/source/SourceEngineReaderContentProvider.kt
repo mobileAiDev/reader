@@ -145,7 +145,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private val searchTierOneSettleTimeoutMs: Long = SEARCH_TIER_ONE_SETTLE_TIMEOUT_MS,
     private val searchProgressPollIntervalMs: Long = SEARCH_PROGRESS_POLL_INTERVAL_MS,
     private val searchRankStageLifecycle: suspend (String, Boolean) -> Unit = { _, _ -> },
-    private val searchSourceRequestHardTimeoutMs: Long = SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS
+    private val searchSourceRequestHardTimeoutMs: Long = SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS,
+    private val searchHealthTracker: SourceSearchHealthTracker = SourceSearchHealthTracker()
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -1025,6 +1026,7 @@ class SourceEngineReaderContentProvider internal constructor(
             }
             searchDispatcher.close()
             searchExecutor.shutdownNow()
+            searchHealthTracker.flush()
             counters.sources = sources.size
             counters.started = startedSearchRequests.get()
             counters.completed = completedSearchRequests.get()
@@ -1158,16 +1160,46 @@ class SourceEngineReaderContentProvider internal constructor(
         val staticSources = indexedSources.filterNot { indexed ->
             searchSourceIdentityKey(indexed.source) in personalKeys
         }
-        val personalLane = personalSources.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(0, it) }
+        // Online health: circuit-open sources only get a few recovery probes in the last lane; slow or
+        // unreliable sources sink inside their own lane (never across lanes).
+        val (openSources, healthySources) = indexedSources.partition { indexed ->
+            searchHealthTracker.isCircuitOpen(searchSourceIdentityKey(indexed.source))
+        }
+        val openKeys = openSources.mapTo(HashSet()) { indexed -> searchSourceIdentityKey(indexed.source) }
+        fun List<IndexedSearchSource>.healthOrdered(): List<IndexedSearchSource> = sortedBy { indexed ->
+            searchHealthTracker.orderingPenalty(searchSourceIdentityKey(indexed.source))
+        }
+        val personalLane = personalSources
+            .filterNot { indexed -> searchSourceIdentityKey(indexed.source) in openKeys }
+            .healthOrdered()
+            .takeIf { it.isNotEmpty() }
+            ?.let { SearchSourceWave(0, it) }
         val staticLanes = listOf(1, 2, 3).mapNotNull { tier ->
             staticSources.filter { indexed ->
-                sourceQualityRouter.sourceDebugSnapshot(indexed.source).tier == tier
-            }.takeIf { it.isNotEmpty() }?.let { SearchSourceWave(tier, it) }
+                searchSourceIdentityKey(indexed.source) !in openKeys &&
+                    sourceQualityRouter.sourceDebugSnapshot(indexed.source).tier == tier
+            }.healthOrdered().takeIf { it.isNotEmpty() }?.let { SearchSourceWave(tier, it) }
         }
-        return listOfNotNull(personalLane) + staticLanes
+        val probationLane = openSources.takeIf { it.isNotEmpty() }?.let {
+            SearchSourceWave(SourceSearchDispatchConfig.PROBATION_LANE, it)
+        }
+        val penalized = healthySources.count { indexed ->
+            searchHealthTracker.orderingPenalty(searchSourceIdentityKey(indexed.source)) > 0
+        }
+        if (openSources.isNotEmpty() || penalized > 0) {
+            AiBridgeTrace.state(
+                "source_search_health_window",
+                keyword,
+                AiBridgeTrace.fields(
+                    "open" to openSources.size,
+                    "penalized" to penalized,
+                    "openFirst" to openSources.take(8).joinToString("|") { indexed -> sourceLabel(indexed.source).debugToken() }
+                )
+            )
+        }
+        return listOfNotNull(personalLane) + staticLanes + listOfNotNull(probationLane)
     }
 
-    @Suppress("UNUSED_PARAMETER")
     private fun recordSearchSourceHealth(
         source: BookSource,
         completed: Boolean,
@@ -1176,7 +1208,13 @@ class SourceEngineReaderContentProvider internal constructor(
         cancelled: Boolean,
         durationMs: Long
     ) {
-        // Online source health is recorded from phase 3 on.
+        val outcome = when {
+            timedOut -> SourceSearchOutcome.TIMEOUT
+            cancelled || !completed -> return
+            succeeded -> SourceSearchOutcome.SUCCESS
+            else -> SourceSearchOutcome.FAILURE
+        }
+        searchHealthTracker.record(searchSourceIdentityKey(source), outcome, durationMs)
     }
 
     private fun searchSourceIdentityKey(source: BookSource): String {

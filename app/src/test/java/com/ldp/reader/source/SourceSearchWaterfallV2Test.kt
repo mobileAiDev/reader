@@ -91,6 +91,47 @@ class SourceSearchWaterfallV2Test {
         )
     }
 
+    @Test
+    fun circuitOpenSourceOnlyGetsAProbationRequestAfterHealthySourcesAndOutcomesAreRecorded() = runBlocking {
+        val keyword = "熔断测试书"
+        val broken = searchSource("连续超时源", "https://circuit-broken.example")
+        val healthyA = searchSource("健康源A", "https://circuit-healthy-a.example")
+        val healthyB = searchSource("健康源B", "https://circuit-healthy-b.example")
+        val sources = listOf(broken, healthyA, healthyB)
+        val health = SourceSearchHealthTracker(storage = InMemorySourceSearchHealthStorage())
+        repeat(SourceSearchHealthTracker.FAILURE_THRESHOLD) {
+            health.record(broken.sourceUrl, SourceSearchOutcome.TIMEOUT, 15_000L)
+        }
+        val fetcher = OrderRecordingSearchFetcher(delayMs = 60L)
+        val engine = LegadoSourceEngine(fetcher)
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { sources },
+            sourceFinder = { url -> sources.first { it.sourceUrl == url } },
+            sourceQualityRouter = SourceQualityRouter(
+                storage = InMemorySourceQualityStorage(),
+                seed = qualitySeed(sources.map { it to 1 })
+            ),
+            searchProgressPollIntervalMs = 20L,
+            searchHealthTracker = health
+        )
+
+        withTimeout(10_000L) { provider.searchBooksProgressively(keyword) {} }
+
+        val brokenStarted = fetcher.startedAt(searchEndpoint(broken))
+        val healthyEnded = listOf(healthyA, healthyB).mapNotNull { fetcher.endedAt(searchEndpoint(it)) }
+        assertTrue("probation request expected; seen=${fetcher.requestedUrls()}", brokenStarted != null)
+        assertTrue(
+            "circuit-open source must wait for the healthy lane (started=$brokenStarted healthyEnded=$healthyEnded)",
+            healthyEnded.size == 2 && healthyEnded.all { ended -> brokenStarted!! >= ended }
+        )
+        assertTrue(health.snapshot(healthyA.sourceUrl).samples >= 1)
+        // The probation request succeeded (empty result list is still a successful request): circuit closes.
+        assertTrue(!health.isCircuitOpen(broken.sourceUrl))
+    }
+
     internal companion object {
         const val EMPTY_SEARCH_HTML = "<html><body><table><tbody>" +
             "<tr><th>小说</th><th>最新章节</th><th>作者</th></tr>" +
