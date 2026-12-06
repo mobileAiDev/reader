@@ -85,6 +85,54 @@ class SourceEngineCatalogPersistencePolicyTest {
         assertFalse(evaluation.changed)
     }
 
+    @Test
+    fun allowsBoundedMidListInsertDeleteAndPlaceholderRename() {
+        val persisted = (1..10).map { ordinal ->
+            val title = if (ordinal == 2) "第2章" else "第${ordinal}章 旧标题${ordinal}"
+            bean(slimLink(ordinal), title)
+        }
+        val candidate = buildList {
+            add(bean(slimLink(1), "第1章 旧标题1"))
+            add(bean(slimLink(2), "第2章 风起"))
+            add(bean(slimLink(99), "番外 初雪"))
+            add(bean(slimLink(3), "第3章 旧标题3"))
+            // chapter 4 deleted
+            (5..12).forEach { ordinal ->
+                add(bean(slimLink(ordinal), "第${ordinal}章 旧标题${ordinal}"))
+            }
+        }
+
+        val evaluation = SourceEngineCatalogPersistencePolicy.evaluate(persisted, candidate)
+
+        assertTrue(evaluation.compatible)
+        assertTrue(evaluation.changed)
+        assertTrue(evaluation.structuralRealigned)
+        assertEquals(2, evaluation.appendedChapters)
+    }
+
+    @Test
+    fun rejectsDrasticTruncationAndFullSameSizeRewrite() {
+        val persisted = (1..10).map { ordinal -> bean(slimLink(ordinal), "第${ordinal}章 旧标题${ordinal}") }
+        val truncated = (1..4).map { ordinal -> bean(slimLink(ordinal), "第${ordinal}章 旧标题${ordinal}") }
+        val rewritten = (1..10).map { ordinal ->
+            bean(slimLink(100 + ordinal), "第${ordinal}章 换书${ordinal}")
+        }
+
+        assertFalse(SourceEngineCatalogPersistencePolicy.evaluate(persisted, truncated).compatible)
+        assertFalse(SourceEngineCatalogPersistencePolicy.evaluate(persisted, rewritten).compatible)
+    }
+
+    @Test
+    fun rejectsSingleSameUrlIncompatibleTitleChangeEvenInMultiChapterCatalog() {
+        val persisted = (1..10).map { ordinal -> bean(slimLink(ordinal), "第${ordinal}章 旧标题${ordinal}") }
+        val incompatible = (1..10).map { ordinal ->
+            val title = if (ordinal == 5) "第5章 【番外】" else "第${ordinal}章 旧标题${ordinal}"
+            bean(slimLink(ordinal), title)
+        }
+
+        assertFalse(SourceEngineCatalogPersistencePolicy.evaluate(persisted, incompatible).compatible)
+    }
+
     private fun bean(link: String, title: String): BookChapterBean {
         return BookChapterBean().apply {
             this.link = link

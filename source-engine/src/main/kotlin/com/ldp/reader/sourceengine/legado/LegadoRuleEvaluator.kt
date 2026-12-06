@@ -473,6 +473,7 @@ class LegadoRuleEvaluator private constructor(
         HREF,
         SRC,
         DATA_ORIGINAL,
+        VALUE,
         CONTENT;
 
         fun extract(element: Element): String {
@@ -483,6 +484,7 @@ class LegadoRuleEvaluator private constructor(
                 HREF -> element.attr("href")
                 SRC -> element.attr("src")
                 DATA_ORIGINAL -> element.attr("data-original")
+                VALUE -> element.attr("value")
                 CONTENT -> element.attr("content")
             }
         }
@@ -496,6 +498,7 @@ class LegadoRuleEvaluator private constructor(
                     "href" -> HREF
                     "src" -> SRC
                     "data-original" -> DATA_ORIGINAL
+                    "value" -> VALUE
                     "content" -> CONTENT
                     else -> null
                 }

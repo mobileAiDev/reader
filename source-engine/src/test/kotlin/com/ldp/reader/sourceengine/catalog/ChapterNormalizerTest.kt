@@ -114,4 +114,16 @@ class ChapterNormalizerTest {
             assertEquals(result.second, title.displayTitle)
         }
     }
+
+    @Test
+    fun parsesDigitByDigitChineseOrdinalsAccurately() {
+        val normalizer = ChapterNormalizer()
+
+        assertEquals(1024, normalizer.normalize("第一〇二四章 星门").ordinal)
+        assertEquals(2025, normalizer.normalize("第二零二五章 纪元").ordinal)
+        assertEquals(108, normalizer.normalize("第一○八章 开端").ordinal)
+        assertEquals(108, normalizer.normalize("第一〇八章 开端").ordinal)
+        assertEquals(108, normalizer.normalize("第一百零八章 梁山").ordinal)
+        assertEquals(2437, normalizer.normalize("第两千四百三十七章 龙岛").ordinal)
+    }
 }

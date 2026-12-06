@@ -8221,6 +8221,99 @@ class SourceEngineReaderContentProviderTest {
         }
     }
 
+    @Test
+    fun titleGroupMatchesKeywordBlocksShortReverseSubstrings() {
+        val provider = SourceEngineReaderContentProvider()
+        val method = provider.javaClass.getDeclaredMethod(
+            "titleGroupMatchesKeyword",
+            String::class.java,
+            String::class.java
+        )
+        method.isAccessible = true
+
+        assertFalse(method.invoke(provider, "蛇天帝", "天帝") as Boolean)
+        assertFalse(method.invoke(provider, "林长笙修仙记", "修仙记") as Boolean)
+        assertFalse(method.invoke(provider, "林长笙修仙记", "长笙修仙") as Boolean)
+        assertTrue(method.invoke(provider, "灵源仙路", "源仙路") as Boolean)
+        assertTrue(method.invoke(provider, "凡人修仙传仙界篇", "凡人修仙传") as Boolean)
+        assertTrue(method.invoke(provider, "天帝", "蛇天帝") as Boolean)
+    }
+
+    @Test
+    fun certifiedIdentityRejectsConflictingAuthorEvenOnExactTitleInIsSameTitleCandidate() {
+        val provider = SourceEngineReaderContentProvider()
+        val currentBook = sourceBook("源A", "https://certified-a.example", "重名测试书", "原作者")
+        val aliasBook = sourceBook("源B", "https://certified-b.example", "重名测试书外传", "原作者")
+        seedIdentityProfile(provider, currentBook, aliasBook)
+        val method = provider.javaClass.getDeclaredMethod(
+            "isSameTitleCandidate",
+            SourceBook::class.java,
+            SourceBook::class.java
+        )
+        method.isAccessible = true
+
+        assertTrue(
+            method.invoke(provider, currentBook, sourceBook("源C", "https://certified-c.example", "重名测试书", "原作者")) as Boolean
+        )
+        assertTrue(
+            method.invoke(provider, currentBook, sourceBook("源D", "https://certified-d.example", "重名测试书", "")) as Boolean
+        )
+        assertFalse(
+            method.invoke(provider, currentBook, sourceBook("源E", "https://certified-e.example", "重名测试书", "冒名作者")) as Boolean
+        )
+    }
+
+    @Test
+    fun matchingChapterDisambiguatesVolumeRestartsByNearestPreferredIndexAndNonOrdinalKey() {
+        val provider = SourceEngineReaderContentProvider()
+        val source = changduSource()
+        val book = sourceBook("测试源", source.sourceUrl, "分卷书", "测试作者")
+        fun sc(index: Int, name: String) = SourceChapter(
+            source = source,
+            book = book,
+            index = index,
+            name = name,
+            chapterUrl = "${source.sourceUrl}/c/$index.html"
+        )
+        fun cc(key: String, title: String, ordinal: Int?, index: Int) = CanonicalChapter(
+            key = key,
+            displayTitle = title,
+            ordinal = ordinal,
+            sourceChapters = listOf(sc(index, title))
+        )
+        val catalog = CanonicalChapterList(
+            chapters = listOf(
+                cc("c:0:n:1:初见", "第一卷 第1章 初见", 1, 0),
+                cc("c:1:t:序言", "序言", null, 1),
+                cc("c:2:n:1:归来", "第二卷 第1章 归来", 1, 20)
+            ),
+            duplicateCount = 0,
+            missingOrdinalRanges = emptyList()
+        )
+        val normalizer = ChapterNormalizer()
+
+        val nearTail = provider.matchingChapter(
+            catalog = catalog,
+            targetTitle = normalizer.normalize("第1章"),
+            preferredChapterIndex = 2
+        )
+        assertEquals(20, nearTail?.index)
+
+        val exactSuffixWins = provider.matchingChapter(
+            catalog = catalog,
+            targetTitle = normalizer.normalize("第1章 初见"),
+            preferredChapterIndex = 2
+        )
+        assertEquals(0, exactSuffixWins?.index)
+
+        val prefaceMatch = provider.matchingChapter(
+            catalog = catalog,
+            targetTitle = normalizer.normalize("序言"),
+            preferredChapterIndex = 1
+        )
+        assertEquals("序言", prefaceMatch?.name)
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun personalSourceKeysFor(
         provider: SourceEngineReaderContentProvider,

@@ -128,9 +128,7 @@ class SourceEngineReaderContentProvider internal constructor(
     },
     private val v8MarkCacheFactory: () -> SourceEngineV8MarkCache = { SourceEngineV8MarkCache() },
     private val catalogMaterializationLifecycle: (SourceBook, Boolean) -> Unit = { _, _ -> },
-    private val canonicalCatalogLoader: (SourceBookDetail) -> EngineResult<CanonicalChapterList> = { detail ->
-        engine.getCanonicalChapterList(detail)
-    },
+    private val canonicalCatalogLoader: ((SourceBookDetail) -> EngineResult<CanonicalChapterList>)? = null,
     private val searchTailContentLoader: (SourceChapter) -> EngineResult<CleanContent> = { chapter ->
         engine.getCleanContent(chapter)
     },
@@ -2874,7 +2872,14 @@ class SourceEngineReaderContentProvider internal constructor(
         return titleKey == queryKey ||
             titleKey.startsWith(queryKey) ||
             titleKey.contains(queryKey) ||
-            (queryKey.contains(titleKey) && titleKey.length >= 2)
+            reverseContainedTitleMatchesQuery(queryKey, titleKey)
+    }
+
+    private fun reverseContainedTitleMatchesQuery(queryKey: String, titleKey: String): Boolean {
+        if (!queryKey.contains(titleKey)) return false
+        if (titleKey.length < MIN_REVERSE_CONTAINED_SEARCH_KEY_CHARS) return false
+        return titleKey.length * 100 >= queryKey.length * MIN_REVERSE_CONTAINED_SEARCH_KEY_PERCENT ||
+            (titleKey.length >= MIN_REVERSE_PREFIX_SEARCH_KEY_CHARS && queryKey.startsWith(titleKey))
     }
 
     private fun titleGroupEligibleForQueryValidation(queryKey: String, titleKey: String): Boolean {
@@ -2921,10 +2926,7 @@ class SourceEngineReaderContentProvider internal constructor(
             group.titleKey != queryKey &&
                 (
                     group.titleKey.length >= MIN_EXACT_GROUP_ONLY_QUERY_CHARS ||
-                        (
-                            queryKey.contains(group.titleKey) &&
-                                group.titleKey.length >= MIN_CONTAINED_SEARCH_KEY_CHARS
-                            )
+                        reverseContainedTitleMatchesQuery(queryKey, group.titleKey)
                     ) &&
                 (
                     group.candidates.uniqueSearchSourceCount() >= FIRST_DISPLAY_TRUSTED_SOURCE_COUNT ||
@@ -4769,7 +4771,10 @@ class SourceEngineReaderContentProvider internal constructor(
             val catalogStartedAt = System.currentTimeMillis()
             val catalog = when (val value = withCatalogMaterializationBudget(enrichedBook) {
                 ensureSourceRequestActive()
-                runInterruptible { canonicalCatalogLoader(detail) }
+                runInterruptible {
+                    canonicalCatalogLoader?.invoke(detail)
+                        ?: engine.getCanonicalChapterList(detail, SEARCH_VALIDATION_MAX_TOC_PAGES)
+                }
             }) {
                 is EngineResult.Success -> {
                     value.value
@@ -5989,9 +5994,14 @@ class SourceEngineReaderContentProvider internal constructor(
         val candidateTitle = searchRanker.canonicalTitleKey(candidate)
         if (candidateTitle.isBlank()) return false
         if (candidateTitle !in acceptedTitleKeys) return certifiedIdentityAcceptsBook(sourceBook, candidate)
-        val sourceTitle = searchRanker.canonicalTitleKey(sourceBook)
-        if (candidateTitle == sourceTitle) return true
         val certifiedTitleKeys = certifiedIdentityTitleKeysFor(sourceBook)
+        val sourceTitle = searchRanker.canonicalTitleKey(sourceBook)
+        if (candidateTitle == sourceTitle) {
+            if (certifiedTitleKeys.isEmpty()) return true
+            val candidateAuthor = cleanAuthor(candidate.author)
+            if (candidateAuthor.isBlank() || BookIdentity.isAnonymousAuthor(candidateAuthor)) return true
+            return certifiedIdentityAcceptsBook(sourceBook, candidate)
+        }
         return candidateTitle !in certifiedTitleKeys || certifiedIdentityAcceptsBook(sourceBook, candidate)
     }
 
@@ -8787,7 +8797,11 @@ class SourceEngineReaderContentProvider internal constructor(
                     ?: loadV8ProbeContentWithTimeout(primaryChapter, primary, fingerprint = null).rawContent
                         .takeIf { content -> content.isNotBlank() }
                     ?: continue
-                val candidateChapter = matchingChapter(candidate.catalog, chapterNormalizer.normalize(primaryChapter.name))
+                val candidateChapter = matchingChapter(
+                    candidate.catalog,
+                    chapterNormalizer.normalize(primaryChapter.name),
+                    preferredChapterIndex = primaryChapter.index
+                )
                     ?: continue
                 val candidateContent = loadV8ProbeContentWithTimeout(candidateChapter, candidate, fingerprint = null).rawContent
                     .takeIf { content -> content.isNotBlank() }
@@ -9983,8 +9997,11 @@ class SourceEngineReaderContentProvider internal constructor(
                             markResolvedBookFailed(waterfall, resolved.book)
                             return@withPermit null
                         }
-                        val fallbackChapter = matchingChapter(resolved.catalog, targetTitle)
-                            ?: return@withPermit null
+                        val fallbackChapter = matchingChapter(
+                            resolved.catalog,
+                            targetTitle,
+                            preferredChapterIndex = chapter.index
+                        ) ?: return@withPermit null
                         val fingerprint = contentFingerprintForResolved(resolved)
                         if (fingerprint == null && !canReadWithoutBookFingerprint(resolved)) return@withPermit null
                         val content = runDetachedWithTimeout(CONTENT_FALLBACK_CONTENT_TIMEOUT_MS) {
@@ -10447,7 +10464,11 @@ class SourceEngineReaderContentProvider internal constructor(
             )
         )
         for (resolved in resolvedBooks) {
-            val fallbackChapter = matchingChapter(resolved.catalog, targetTitle)
+            val fallbackChapter = matchingChapter(
+                resolved.catalog,
+                targetTitle,
+                preferredChapterIndex = currentChapter.index
+            )
             if (fallbackChapter == null) {
                 traceContentFallbackRejected("source_content_tier_rejected", currentChapter, resolved.book, "missing_chapter")
                 continue
@@ -10576,7 +10597,11 @@ class SourceEngineReaderContentProvider internal constructor(
                                 )
                                 return@withPermit null
                             }
-                            val fallbackChapter = matchingChapter(resolved.catalog, targetTitle)
+                            val fallbackChapter = matchingChapter(
+                                resolved.catalog,
+                                targetTitle,
+                                preferredChapterIndex = currentChapter.index
+                            )
                                 ?: run {
                                     traceContentFallbackRejected(
                                         "source_content_candidate_rejected",
@@ -10719,7 +10744,11 @@ class SourceEngineReaderContentProvider internal constructor(
                             )
                             return@withPermit null
                         }
-                        val fallbackChapter = matchingChapter(resolved.catalog, targetTitle)
+                        val fallbackChapter = matchingChapter(
+                            resolved.catalog,
+                            targetTitle,
+                            preferredChapterIndex = currentChapter.index
+                        )
                             ?: run {
                                 traceContentFallbackRejected(
                                     "source_content_candidate_fast_display_rejected",
@@ -11351,24 +11380,65 @@ class SourceEngineReaderContentProvider internal constructor(
 
     internal fun matchingChapter(
         catalog: CanonicalChapterList,
-        targetTitle: NormalizedChapterTitle
+        targetTitle: NormalizedChapterTitle,
+        preferredChapterIndex: Int = -1
     ): SourceChapter? {
+        val chapters = catalog.chapters
+        if (chapters.isEmpty()) return null
         val targetKey = targetTitle.key
         val targetOrdinal = targetTitle.ordinal
         if (targetOrdinal == null) {
-            return catalog.chapters.firstOrNull { chapter ->
-                chapter.key == targetKey || chapterTitleSuffixCompatible(targetKey, chapter.displayTitle)
-            }?.sourceChapters?.firstOrNull()
+            val exactMatches = chapters.withIndex().filter { (_, chapter) ->
+                chapter.key == targetKey || chapterNormalizer.normalize(chapter.displayTitle).key == targetKey
+            }
+            if (exactMatches.isNotEmpty()) {
+                return selectBestIndexedChapterMatch(exactMatches, preferredChapterIndex)
+            }
+            val compatibleMatches = chapters.withIndex().filter { (_, chapter) ->
+                chapterTitleSuffixCompatible(targetKey, chapter.displayTitle)
+            }
+            return selectBestIndexedChapterMatch(compatibleMatches, preferredChapterIndex)
         }
         val targetSuffix = chapterTitleSuffixKey(targetTitle.displayTitle)
-        val ordinalMatches = catalog.chapters.filter { chapter -> chapter.ordinal == targetOrdinal }
-        ordinalMatches.firstOrNull { chapter ->
-            chapterTitleSuffixCompatible(targetSuffix, chapter.displayTitle)
-        }?.let { return it.sourceChapters.firstOrNull() }
-        ordinalMatches.firstOrNull { chapter ->
-            targetSuffix.isBlank() || chapterTitleSuffixKey(chapter.displayTitle).isBlank()
-        }?.let { return it.sourceChapters.firstOrNull() }
-        return null
+        val rankedMatches = ArrayList<Pair<Int, IndexedValue<CanonicalChapter>>>()
+        chapters.withIndex().forEach { indexed ->
+            val chapter = indexed.value
+            if (chapter.ordinal != targetOrdinal) return@forEach
+            val candidateSuffix = chapterTitleSuffixKey(chapter.displayTitle)
+            val tier = when {
+                targetSuffix.isNotBlank() && candidateSuffix == targetSuffix -> 0
+                targetSuffix.isNotBlank() &&
+                    candidateSuffix.isNotBlank() &&
+                    (targetSuffix.contains(candidateSuffix) || candidateSuffix.contains(targetSuffix)) -> 1
+                targetSuffix.isBlank() || candidateSuffix.isBlank() -> 2
+                else -> -1
+            }
+            if (tier >= 0) {
+                rankedMatches.add(tier to indexed)
+            }
+        }
+        if (rankedMatches.isEmpty()) return null
+        val bestTier = rankedMatches.minOf { (tier, _) -> tier }
+        val tierMatches = rankedMatches
+            .filter { (tier, _) -> tier == bestTier }
+            .map { (_, indexed) -> indexed }
+        return selectBestIndexedChapterMatch(tierMatches, preferredChapterIndex)
+    }
+
+    private fun selectBestIndexedChapterMatch(
+        matches: List<IndexedValue<CanonicalChapter>>,
+        preferredChapterIndex: Int
+    ): SourceChapter? {
+        if (matches.isEmpty()) return null
+        val selected = if (preferredChapterIndex >= 0) {
+            matches.minWithOrNull(
+                compareBy<IndexedValue<CanonicalChapter>> { kotlin.math.abs(it.index - preferredChapterIndex) }
+                    .thenBy { it.index }
+            )
+        } else {
+            matches.first()
+        }
+        return selected?.value?.sourceChapters?.firstOrNull()
     }
 
     private fun chapterTitleSuffixCompatible(
@@ -12666,6 +12736,10 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val MIN_SEARCH_CATALOG_PREFIX_DISTINCTIVE_TITLES = 2
         private const val MIN_SEARCH_CATALOG_PREFIX_DISTINCTIVE_SUFFIX_CHARS = 2
         private const val MIN_CONTAINED_SEARCH_KEY_CHARS = 2
+        private const val MIN_REVERSE_CONTAINED_SEARCH_KEY_CHARS = 3
+        private const val MIN_REVERSE_CONTAINED_SEARCH_KEY_PERCENT = 70
+        private const val MIN_REVERSE_PREFIX_SEARCH_KEY_CHARS = 4
+        private const val SEARCH_VALIDATION_MAX_TOC_PAGES = 2
         private const val MIN_CATALOG_ALIAS_TITLE_CHARS = 4
         private const val MIN_CATALOG_ALIAS_COMMON_PREFIX_CHARS = 3
         private const val MIN_CATALOG_ALIAS_COMMON_PREFIX_PERCENT = 75

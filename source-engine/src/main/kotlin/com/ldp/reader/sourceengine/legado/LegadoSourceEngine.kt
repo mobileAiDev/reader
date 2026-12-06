@@ -125,36 +125,100 @@ class LegadoSourceEngine(
         )
     }
 
-    fun getChapterList(detail: SourceBookDetail): EngineResult<List<SourceChapter>> {
+    fun getChapterList(detail: SourceBookDetail): EngineResult<List<SourceChapter>> =
+        getChapterList(detail, DEFAULT_MAX_TOC_PAGES)
+
+    fun getChapterList(
+        detail: SourceBookDetail,
+        maxTocPages: Int
+    ): EngineResult<List<SourceChapter>> {
+        val pageLimit = maxTocPages.coerceAtLeast(1)
         return runCatching {
-            val request = urlBuilder.buildConfiguredRequest(detail.book.source, detail.tocUrl)
-            val response = fetcher.fetch(request)
-            val context = evaluator.parseBody(response.body, response.finalUrl)
-            context.variables.putAll(detail.runtimeVariables)
-            context.variables.putIfAbsent("url", detail.book.bookUrl)
-            context.variables.putIfAbsent("bookUrl", detail.book.bookUrl)
-            context.variables.putIfAbsent("tocUrl", detail.tocUrl)
-            evaluator.list(detail.book.source.ruleToc.rules["chapterList"], context)
-                .mapIndexedNotNull { index, node ->
-                    workProbe?.onChapterNodeVisit(index)
+            val chapters = ArrayList<SourceChapter>()
+            val seenChapterUrls = HashSet<String>()
+            val visited = LinkedHashSet<String>()
+            val queued = LinkedHashSet<String>()
+            val pendingUrls = ArrayDeque<String>()
+            val initialUrl = detail.tocUrl.trim()
+            if (initialUrl.isNotBlank()) {
+                pendingUrls.addLast(initialUrl)
+                queued.add(initialUrl)
+            }
+            val nextRule = detail.book.source.ruleToc.rules["nextTocUrl"]
+            var visitedNodeCount = 0
+            var pageIndex = 0
+            while (pendingUrls.isNotEmpty() && visited.size < pageLimit) {
+                val currentUrl = pendingUrls.removeFirst()
+                queued.remove(currentUrl)
+                if (!visited.add(currentUrl)) continue
+                val response = try {
+                    val request = urlBuilder.buildConfiguredRequest(detail.book.source, currentUrl)
+                    fetcher.fetch(request)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Throwable) {
+                    if (pageIndex == 0) throw error
+                    break
+                }
+                val resolvedPageUrl = response.finalUrl.trim()
+                if (resolvedPageUrl.isNotBlank()) {
+                    visited.add(resolvedPageUrl)
+                }
+                val context = evaluator.parseBody(response.body, response.finalUrl)
+                context.variables.putAll(detail.runtimeVariables)
+                context.variables.putIfAbsent("url", detail.book.bookUrl)
+                context.variables.putIfAbsent("bookUrl", detail.book.bookUrl)
+                context.variables.putIfAbsent("tocUrl", detail.tocUrl)
+                val chapterListRule = detail.book.source.ruleToc.rules["chapterList"]
+                val chapterNameRule = detail.book.source.ruleToc.rules["chapterName"]
+                val chapterUrlRule = detail.book.source.ruleToc.rules["chapterUrl"]
+                evaluator.list(chapterListRule, context).forEach { node ->
+                    workProbe?.onChapterNodeVisit(visitedNodeCount++)
                     if (Thread.currentThread().isInterrupted) {
                         throw CancellationException("chapter list parsing cancelled")
                     }
-                    val name = evaluator.string(detail.book.source.ruleToc.rules["chapterName"], node)
-                    val url = evaluator.string(detail.book.source.ruleToc.rules["chapterUrl"], node)
-                    if (name.isBlank() || url.isBlank()) {
-                        null
-                    } else {
-                        SourceChapter(
-                            source = detail.book.source,
-                            book = detail.book,
-                            index = index,
-                            name = name,
-                            chapterUrl = evaluator.resolveUrl(response.finalUrl, url),
-                            runtimeVariables = node.variables.toMap()
-                        )
+                    val name = evaluator.string(chapterNameRule, node)
+                    val url = evaluator.string(chapterUrlRule, node)
+                    if (name.isNotBlank() && url.isNotBlank()) {
+                        val resolvedChapterUrl = evaluator.resolveUrl(response.finalUrl, url)
+                        if (seenChapterUrls.add(resolvedChapterUrl)) {
+                            chapters.add(
+                                SourceChapter(
+                                    source = detail.book.source,
+                                    book = detail.book,
+                                    index = chapters.size,
+                                    name = name,
+                                    chapterUrl = resolvedChapterUrl,
+                                    runtimeVariables = node.variables.toMap()
+                                )
+                            )
+                        }
                     }
                 }
+                pageIndex += 1
+                if (visited.size < pageLimit && !isScriptPaginationRule(nextRule) && !nextRule.isNullOrBlank()) {
+                    evaluator.string(nextRule, rootNode(context))
+                        .lineSequence()
+                        .map { it.trim() }
+                        .filter { raw ->
+                            raw.isNotBlank() &&
+                                raw != "#" &&
+                                !raw.startsWith("javascript:", ignoreCase = true)
+                        }
+                        .map { raw -> evaluator.resolveUrl(response.finalUrl, raw).trim() }
+                        .filter { resolved ->
+                            (resolved.startsWith("http://", ignoreCase = true) ||
+                                resolved.startsWith("https://", ignoreCase = true)) &&
+                                resolved !in visited &&
+                                resolved !in queued
+                        }
+                        .forEach { nextUrl ->
+                            pendingUrls.addLast(nextUrl)
+                            queued.add(nextUrl)
+                        }
+                }
+            }
+            chapters
         }.fold(
             onSuccess = { EngineResult.Success(it) },
             onFailure = { error ->
@@ -164,11 +228,23 @@ class LegadoSourceEngine(
         )
     }
 
-    fun getCanonicalChapterList(detail: SourceBookDetail): EngineResult<CanonicalChapterList> {
-        return when (val chapters = getChapterList(detail)) {
+    fun getCanonicalChapterList(detail: SourceBookDetail): EngineResult<CanonicalChapterList> =
+        getCanonicalChapterList(detail, DEFAULT_MAX_TOC_PAGES)
+
+    fun getCanonicalChapterList(
+        detail: SourceBookDetail,
+        maxTocPages: Int
+    ): EngineResult<CanonicalChapterList> {
+        return when (val chapters = getChapterList(detail, maxTocPages)) {
             is EngineResult.Success -> EngineResult.Success(chapterListFusion.fuse(listOf(chapters.value)))
             is EngineResult.Failure -> chapters
         }
+    }
+
+    private fun isScriptPaginationRule(rule: String?): Boolean {
+        if (rule.isNullOrBlank()) return false
+        return rule.contains("@js:", ignoreCase = true) ||
+            rule.contains("<js>", ignoreCase = true)
     }
 
     fun getContent(
@@ -305,5 +381,6 @@ class LegadoSourceEngine(
 
     companion object {
         private const val MAX_CONTENT_PAGES = 10
+        const val DEFAULT_MAX_TOC_PAGES = 20
     }
 }

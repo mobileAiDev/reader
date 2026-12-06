@@ -202,6 +202,14 @@ class ChapterNormalizer private constructor(
     }
 
     private fun parseChineseNumber(raw: String): Int? {
+        if (raw.length in 2..9 && raw.all { char -> char in CHINESE_DIGIT_CHARS && char !in CHINESE_UNITS }) {
+            var digitValue = 0
+            raw.forEach { char ->
+                val digit = CHINESE_DIGITS[char] ?: return null
+                digitValue = digitValue * 10 + digit
+            }
+            return digitValue.takeIf { it > 0 }
+        }
         var result = 0
         var section = 0
         var number = 0
@@ -258,7 +266,7 @@ class ChapterNormalizer private constructor(
     companion object {
         private val SHARED_HOT_PATTERNS = HotPatterns { pattern -> Regex(pattern) }
         private val CHINESE_ORDINAL_PATTERN =
-            Regex("""第\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*([章节回话卷])""")
+            Regex("""第\s*([0-9０-９]+|[零〇○一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*([章节回话卷])""")
         private const val LONG_CATALOG_ORDINAL = 1_000
         private val STRAY_CHINESE_DIGIT_AFTER_CHAPTER =
             Regex("""^(第\s*[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+\s*[章节回话])\s*([一二两三四五六七八九壹贰叁肆伍陆柒捌玖])(?=[\u4e00-\u9fff])""")
@@ -274,6 +282,7 @@ class ChapterNormalizer private constructor(
         private val CHINESE_DIGITS = mapOf(
             '零' to 0,
             '〇' to 0,
+            '○' to 0,
             '一' to 1,
             '二' to 2,
             '两' to 2,

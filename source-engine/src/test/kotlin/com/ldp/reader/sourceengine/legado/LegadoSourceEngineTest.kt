@@ -881,6 +881,187 @@ class LegadoSourceEngineTest {
         )
     }
 
+    @Test
+    fun paginatesChapterListAcrossNextTocUrlChainAndDeduplicatesOverlaps() {
+        val source = BookSource(
+            sourceName = "分页链源",
+            sourceUrl = "https://paged-toc.example",
+            sourceGroup = null,
+            sourceComment = null,
+            enabled = true,
+            headers = emptyMap(),
+            searchUrl = null,
+            ruleSearch = LegadoRuleSet("ruleSearch", emptyMap()),
+            ruleBookInfo = LegadoRuleSet("ruleBookInfo", emptyMap()),
+            ruleToc = LegadoRuleSet(
+                "ruleToc",
+                mapOf(
+                    "chapterList" to ".list a",
+                    "chapterName" to "text",
+                    "chapterUrl" to "href",
+                    "nextTocUrl" to "text.下一页@href"
+                )
+            ),
+            ruleContent = LegadoRuleSet("ruleContent", emptyMap()),
+            diagnostics = emptyList()
+        )
+        val book = SourceBook(source, "分页测试", "作者", "https://paged-toc.example/book/1/", "", "", "", "")
+        val detail = SourceBookDetail(book, "分页测试", "作者", "", "", "", "", "https://paged-toc.example/book/1/")
+        val engine = LegadoSourceEngine(
+            MapFetcher(
+                mapOf(
+                    "https://paged-toc.example/book/1/" to """
+                        <html><body>
+                          <div class="list">
+                            <a href="/book/1/1.html">第1章</a>
+                            <a href="/book/1/2.html">第2章</a>
+                          </div>
+                          <a href="/book/1/p2.html">下一页</a>
+                        </body></html>
+                    """.trimIndent(),
+                    "https://paged-toc.example/book/1/p2.html" to """
+                        <html><body>
+                          <div class="list">
+                            <a href="/book/1/2.html">第2章</a>
+                            <a href="/book/1/3.html">第3章</a>
+                          </div>
+                          <a href="/book/1/p3.html">下一页</a>
+                        </body></html>
+                    """.trimIndent(),
+                    "https://paged-toc.example/book/1/p3.html" to """
+                        <html><body>
+                          <div class="list">
+                            <a href="/book/1/4.html">第4章</a>
+                          </div>
+                        </body></html>
+                    """.trimIndent()
+                )
+            )
+        )
+
+        val chapters = (engine.getChapterList(detail) as EngineResult.Success).value
+        assertEquals(listOf("第1章", "第2章", "第3章", "第4章"), chapters.map { it.name })
+        assertEquals(listOf(0, 1, 2, 3), chapters.map { it.index })
+
+        val capped = (engine.getChapterList(detail, maxTocPages = 2) as EngineResult.Success).value
+        assertEquals(listOf("第1章", "第2章", "第3章"), capped.map { it.name })
+    }
+
+    @Test
+    fun paginatesChapterListUsingOptionValueMultiUrlsAndSkipsJsOrRedirectDuplicates() {
+        val fetched = ArrayList<String>()
+        val source = BookSource(
+            sourceName = "下拉分页源",
+            sourceUrl = "https://option-toc.example",
+            sourceGroup = null,
+            sourceComment = null,
+            enabled = true,
+            headers = emptyMap(),
+            searchUrl = null,
+            ruleSearch = LegadoRuleSet("ruleSearch", emptyMap()),
+            ruleBookInfo = LegadoRuleSet("ruleBookInfo", emptyMap()),
+            ruleToc = LegadoRuleSet(
+                "ruleToc",
+                mapOf(
+                    "chapterList" to ".list a",
+                    "chapterName" to "text",
+                    "chapterUrl" to "href",
+                    "nextTocUrl" to "option@value"
+                )
+            ),
+            ruleContent = LegadoRuleSet("ruleContent", emptyMap()),
+            diagnostics = emptyList()
+        )
+        val fetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                fetched.add(request.url)
+                return when (request.url) {
+                    "https://option-toc.example/book/1/" -> HttpResponse(
+                        finalUrl = "https://option-toc.example/book/1/index.html",
+                        body = """
+                            <html><body>
+                              <select>
+                                <option value="/book/1/index.html">第1页</option>
+                                <option value="/book/1/index_2.html">第2页</option>
+                              </select>
+                              <div class="list"><a href="/book/1/1.html">第1章</a></div>
+                            </body></html>
+                        """.trimIndent()
+                    )
+                    "https://option-toc.example/book/1/index_2.html" -> HttpResponse(
+                        finalUrl = "https://option-toc.example/book/1/index_2.html",
+                        body = """
+                            <html><body>
+                              <div class="list"><a href="/book/1/2.html">第2章</a></div>
+                            </body></html>
+                        """.trimIndent()
+                    )
+                    else -> error("unexpected fetch ${request.url}")
+                }
+            }
+        }
+        val engine = LegadoSourceEngine(fetcher)
+        val book = SourceBook(source, "下拉测试", "作者", "https://option-toc.example/book/1/", "", "", "", "")
+        val detail = SourceBookDetail(book, "下拉测试", "作者", "", "", "", "", "https://option-toc.example/book/1/")
+
+        val chapters = (engine.getChapterList(detail) as EngineResult.Success).value
+        assertEquals(listOf("第1章", "第2章"), chapters.map { it.name })
+        assertEquals(2, fetched.size)
+
+        val jsSource = source.copy(
+            ruleToc = LegadoRuleSet(
+                "ruleToc",
+                source.ruleToc.rules + ("nextTocUrl" to ".page-link@text\n@js:list=[]")
+            )
+        )
+        val jsDetail = detail.copy(book = book.copy(source = jsSource))
+        val jsChapters = (engine.getChapterList(jsDetail) as EngineResult.Success).value
+        assertEquals(listOf("第1章"), jsChapters.map { it.name })
+    }
+
+    @Test
+    fun retainsPageOneChaptersWhenSubsequentTocPageFails() {
+        val source = BookSource(
+            sourceName = "末页失败源",
+            sourceUrl = "https://partial-toc.example",
+            sourceGroup = null,
+            sourceComment = null,
+            enabled = true,
+            headers = emptyMap(),
+            searchUrl = null,
+            ruleSearch = LegadoRuleSet("ruleSearch", emptyMap()),
+            ruleBookInfo = LegadoRuleSet("ruleBookInfo", emptyMap()),
+            ruleToc = LegadoRuleSet(
+                "ruleToc",
+                mapOf(
+                    "chapterList" to ".list a",
+                    "chapterName" to "text",
+                    "chapterUrl" to "href",
+                    "nextTocUrl" to "text.下一页@href"
+                )
+            ),
+            ruleContent = LegadoRuleSet("ruleContent", emptyMap()),
+            diagnostics = emptyList()
+        )
+        val engine = LegadoSourceEngine(
+            MapFetcher(
+                mapOf(
+                    "https://partial-toc.example/book/1/" to """
+                        <html><body>
+                          <div class="list"><a href="/book/1/1.html">第1章</a></div>
+                          <a href="/book/1/missing-p2.html">下一页</a>
+                        </body></html>
+                    """.trimIndent()
+                )
+            )
+        )
+        val book = SourceBook(source, "断点保留", "作者", "https://partial-toc.example/book/1/", "", "", "", "")
+        val detail = SourceBookDetail(book, "断点保留", "作者", "", "", "", "", "https://partial-toc.example/book/1/")
+
+        val chapters = (engine.getChapterList(detail) as EngineResult.Success).value
+        assertEquals(listOf("第1章"), chapters.map { it.name })
+    }
+
     private fun pagedHtml(content: String, nextUrl: String?): String {
         val nextLink = nextUrl?.let { """<a href="$it">下一页</a>""" }.orEmpty()
         return """
