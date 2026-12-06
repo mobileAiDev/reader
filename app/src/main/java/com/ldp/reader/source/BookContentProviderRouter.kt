@@ -88,17 +88,19 @@ object BookContentProviderRouter {
     suspend fun getBookFolder(
         bookId: String?,
         collBookBean: CollBookBean,
-        triggerV8ForReading: Boolean = false
+        triggerV8ForReading: Boolean = false,
+        priority: SourceRequestPriority = SourceRequestPriority.FOREGROUND
     ): List<BookChapterBean> {
         val routeBookId = routeBookIdFor(bookId, collBookBean)
         val provider = providerForBook(routeBookId)
         logRoute("catalog", provider, routeBookId)
-        if (
-            triggerV8ForReading &&
-            ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled() &&
-            provider === sourceEngineProvider
-        ) {
-            return sourceEngineProvider.getBookFolder(routeBookId, collBookBean, triggerV8ForReading = true)
+        if (provider === sourceEngineProvider) {
+            return sourceEngineProvider.getBookFolder(
+                routeBookId,
+                collBookBean,
+                triggerV8ForReading = triggerV8ForReading && ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled(),
+                priority = priority
+            )
         }
         return provider.getBookFolder(routeBookId, collBookBean)
     }

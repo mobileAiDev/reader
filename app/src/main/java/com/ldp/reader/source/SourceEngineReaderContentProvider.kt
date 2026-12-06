@@ -6514,9 +6514,10 @@ class SourceEngineReaderContentProvider internal constructor(
     suspend fun getBookFolder(
         bookId: String?,
         collBookBean: CollBookBean,
-        triggerV8ForReading: Boolean
+        triggerV8ForReading: Boolean,
+        priority: SourceRequestPriority = SourceRequestPriority.FOREGROUND
     ): List<BookChapterBean> =
-        withSourceRequestScope("catalog", bookId) {
+        withSourceRequestScope("catalog", bookId, priority = priority) {
             val startedAt = System.currentTimeMillis()
             val materializationMemo = RequestCatalogMaterializationMemo()
             AiBridgeTrace.event(

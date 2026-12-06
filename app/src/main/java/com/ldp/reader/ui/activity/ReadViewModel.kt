@@ -97,6 +97,7 @@ class ReadViewModel : ViewModel() {
     private val prefetchJobs = LinkedHashMap<String, Job>()
     private val pendingPrefetchChapters = LinkedHashMap<String, ChapterLoadRequest>()
     private var refreshChapterJob: Job? = null
+    private var lastTailCatalogSyncAtMs = 0L
     private var contentTierJob: Job? = null
     private var fullTierFillJob: Job? = null
     private var v8RefreshJob: Job? = null
@@ -546,6 +547,28 @@ class ReadViewModel : ViewModel() {
                 _chapterErrorEvents.value = ++chapterErrorVersion
             }
         }
+    }
+
+    fun syncCatalogForTailRefresh(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        persistToShelf: Boolean,
+        reason: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (collBookBean.isLocal()) return false
+        if (categoryJob?.isActive == true) return false
+        if (lastTailCatalogSyncAtMs > 0L && nowMs - lastTailCatalogSyncAtMs < TAIL_CATALOG_SYNC_COOLDOWN_MS) {
+            return false
+        }
+        lastTailCatalogSyncAtMs = nowMs
+        AiBridgeTrace.event(
+            "source_read_tail_catalog_sync_triggered",
+            collBookBean.title.orEmpty(),
+            AiBridgeTrace.fields("reason" to reason, "bookId" to bookId.orEmpty())
+        )
+        loadCategory(bookId, collBookBean, persistToShelf = persistToShelf)
+        return true
     }
 
     fun triggerV8ForChapterRefresh(bookId: String?, collBookBean: CollBookBean) {
@@ -1518,6 +1541,17 @@ class ReadViewModel : ViewModel() {
         private const val SOURCE_ENGINE_READING_TIER_MAX_ATTEMPTS = 2
         private const val V8_READING_ENSURE_MIN_INTERVAL_MS = 60_000L
         private const val V8_ANALYSIS_ACTIVE_POLL_MS = 1_000L
+        private const val TAIL_CHAPTER_CATALOG_SYNC_WINDOW = 3
+        private const val TAIL_CATALOG_SYNC_COOLDOWN_MS = 15_000L
+
+        @JvmStatic
+        fun shouldSyncCatalogOnChapterRefresh(chapterIndex: Int, totalChapters: Int): Boolean {
+            if (chapterIndex < 0 || totalChapters <= 0 || chapterIndex >= totalChapters) {
+                return false
+            }
+            val startWindow = (totalChapters - TAIL_CHAPTER_CATALOG_SYNC_WINDOW).coerceAtLeast(0)
+            return chapterIndex in startWindow until totalChapters
+        }
     }
 }
 

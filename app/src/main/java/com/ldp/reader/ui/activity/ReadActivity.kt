@@ -745,6 +745,14 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
                 chapter,
                 sourceIndex
             )
+            if (ReadViewModel.shouldSyncCatalogOnChapterRefresh(chapterPos, mPageLoader!!.chapterCategory.size)) {
+                viewModel.syncCatalogForTailRefresh(
+                    mBookId,
+                    mCollBook!!,
+                    persistToShelf = isCollected,
+                    reason = "change-source"
+                )
+            }
         }
         mSettingDialog!!.onDismiss = {
             if (!isMenuVisible && !binding!!.readDlSlide.isDrawerOpen(Gravity.LEFT)) {
@@ -1315,7 +1323,26 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
         )
         when (mPageLoader!!.pageStatus) {
             PageLoader.STATUS_CATALOG_LOADING -> mPageLoader!!.showCatalogError()
-            PageLoader.STATUS_LOADING -> mPageLoader!!.chapterError()
+            PageLoader.STATUS_LOADING -> {
+                mPageLoader!!.chapterError()
+                val pageLoader = mPageLoader
+                val collBook = mCollBook
+                if (
+                    pageLoader != null &&
+                    collBook != null &&
+                    ReadViewModel.shouldSyncCatalogOnChapterRefresh(
+                        pageLoader.chapterPos,
+                        pageLoader.chapterCategory.size
+                    )
+                ) {
+                    viewModel.syncCatalogForTailRefresh(
+                        mBookId,
+                        collBook,
+                        persistToShelf = isCollected,
+                        reason = "tail-chapter-error"
+                    )
+                }
+            }
         }
     }
 

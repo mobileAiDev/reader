@@ -110,7 +110,11 @@ class BookRepository internal constructor(
      * 异步存储。
      * 同时保存BookChapter
      */
-    fun saveCollBooksWithAsync(beans: List<CollBookBean>) {
+    @JvmOverloads
+    fun saveCollBooksWithAsync(
+        beans: List<CollBookBean>,
+        onComplete: ((Boolean) -> Unit)? = null
+    ) {
         mBookStore.runInTxAsync(
             Runnable {
                 Log.d(TAG, "111saveCollBookWithAsync : " + "进行存储" + beans.toString())
@@ -127,6 +131,9 @@ class BookRepository internal constructor(
                     }
                 }
                 mBookStore.saveCollBooks(preparedBooks)
+            },
+            onComplete = { error ->
+                onComplete?.invoke(error == null)
             }
         )
     }

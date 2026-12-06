@@ -13,16 +13,32 @@ import com.ldp.reader.model.bean.CollBookBean
 import com.ldp.reader.model.bean.DirectSycBookShelfBean
 import com.ldp.reader.model.local.BookRepository
 import com.ldp.reader.model.remote.RemoteRepository
+import com.ldp.reader.source.AiBridgeTrace
+import com.ldp.reader.source.BookContentProviderRouter
+import com.ldp.reader.source.SourceEngineBookRoute
+import com.ldp.reader.source.SourceEngineCatalogPersistencePolicy
+import com.ldp.reader.source.SourceEnginePersistedCatalogMarks
+import com.ldp.reader.source.SourceRequestPriority
 import com.ldp.reader.utils.Constant
 import com.ldp.reader.utils.LogUtils
 import com.ldp.reader.utils.MD5Utils
 import com.ldp.reader.utils.SharedPreUtils
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
+import kotlin.coroutines.resume
 import java.text.DateFormat
 import java.text.ParseException
 import java.text.SimpleDateFormat
@@ -42,6 +58,14 @@ class BookShelfViewModel : ViewModel() {
     private var updateFinishedVersion = 0
     private var syncFinishedVersion = 0
     private var completeVersion = 0
+    private var shelfUpdateJob: Job? = null
+
+    data class SourceEngineShelfUpdateResult(
+        val applied: Boolean,
+        val hasNewChapters: Boolean,
+        val appendedChapters: Int,
+        val safeTitleUpgrades: Int
+    )
 
     val collBooks: LiveData<List<CollBookBean>> = _collBooks
     val updateFinishedEvents: LiveData<Int> = _updateFinishedEvents
@@ -218,45 +242,147 @@ class BookShelfViewModel : ViewModel() {
             return
         }
         val bookIdList = onlineBookLongIdsFrom(collBookBeans)
-        updateBookInfoBatch(bookIdList)
-    }
-
-    private fun updateBookInfoBatch(bookIdList: List<Long>?) {
-        if (bookIdList == null || bookIdList.isEmpty()) {
+        val sourceEngineBooks = sourceEngineShelfBooksFrom(collBookBeans)
+        if (bookIdList.isEmpty() && sourceEngineBooks.isEmpty()) {
             _completeEvents.value = ++completeVersion
             _updateFinishedEvents.value = ++updateFinishedVersion
             return
         }
-        val newCollBooksMerge: MutableList<CollBookBean> = ArrayList()
-        val body = Gson().toJson(bookIdList).toRequestBody(JSON)
-        viewModelScope.launch {
-            try {
-                val bookDetailBeanInOwns = RemoteRepository.getInstance().getBookInfoBatch(body)
-                for (bookDetailBeanInOwn in bookDetailBeanInOwns) {
-                    val oldCollBook = BookRepository.getInstance()
-                        .getCollBook(bookDetailBeanInOwn.bookId.toString())
-                    if (oldCollBook == null) {
-                        continue
-                    }
-                    val lastChapterChanged = oldCollBook.lastChapter == null ||
-                        oldCollBook.lastChapter != bookDetailBeanInOwn.lastChapter
-                    if (lastChapterChanged) {
-                        updateBookInfo(bookDetailBeanInOwn, oldCollBook)
-                        newCollBooksMerge.add(oldCollBook)
-                    } else if (isReadableFolderStale(oldCollBook)) {
-                        updateCategory(oldCollBook)
-                    }
-                    Log.d(TAG, "+检查更新")
+        shelfUpdateJob?.cancel()
+        shelfUpdateJob = viewModelScope.launch {
+            var anyNumericFailure = false
+            var anyNumericSucceeded = false
+            var sourceEngineCheckedCount = 0
+            val numericDeferred = if (bookIdList.isNotEmpty()) {
+                async { updateNumericBookInfoBatch(bookIdList) }
+            } else {
+                null
+            }
+            val sourceEngineDeferred = if (sourceEngineBooks.isNotEmpty()) {
+                async { updateSourceEngineShelfBooks(sourceEngineBooks) }
+            } else {
+                null
+            }
+            if (numericDeferred != null) {
+                try {
+                    numericDeferred.await()
+                    anyNumericSucceeded = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (throwable: Throwable) {
+                    anyNumericFailure = true
+                    reportFailure(BookshelfFailureContext.UPDATE, throwable)
                 }
-                BookRepository.getInstance().saveCollBooks(newCollBooksMerge)
-                _completeEvents.value = ++completeVersion
+            }
+            if (sourceEngineDeferred != null) {
+                sourceEngineCheckedCount = sourceEngineDeferred.await()
+            }
+            _completeEvents.value = ++completeVersion
+            if (!anyNumericFailure || anyNumericSucceeded || sourceEngineCheckedCount > 0) {
                 _updateFinishedEvents.value = ++updateFinishedVersion
-            } catch (throwable: Throwable) {
-                _completeEvents.value = ++completeVersion
-                reportFailure(BookshelfFailureContext.UPDATE, throwable)
             }
         }
     }
+
+    private suspend fun updateNumericBookInfoBatch(bookIdList: List<Long>) {
+        val newCollBooksMerge: MutableList<CollBookBean> = ArrayList()
+        val body = Gson().toJson(bookIdList).toRequestBody(JSON)
+        val bookDetailBeanInOwns = RemoteRepository.getInstance().getBookInfoBatch(body)
+        for (bookDetailBeanInOwn in bookDetailBeanInOwns) {
+            val oldCollBook = BookRepository.getInstance()
+                .getCollBook(bookDetailBeanInOwn.bookId.toString())
+            if (oldCollBook == null) {
+                continue
+            }
+            val lastChapterChanged = oldCollBook.lastChapter == null ||
+                oldCollBook.lastChapter != bookDetailBeanInOwn.lastChapter
+            if (lastChapterChanged) {
+                updateBookInfo(bookDetailBeanInOwn, oldCollBook)
+                newCollBooksMerge.add(oldCollBook)
+            } else if (isReadableFolderStale(oldCollBook)) {
+                updateCategory(oldCollBook)
+            }
+            Log.d(TAG, "+检查更新")
+        }
+        BookRepository.getInstance().saveCollBooks(newCollBooksMerge)
+    }
+
+    private suspend fun updateSourceEngineShelfBooks(books: List<CollBookBean>): Int =
+        withContext(Dispatchers.IO) {
+            AiBridgeTrace.event(
+                "source_shelf_update_started",
+                "bookshelf",
+                AiBridgeTrace.fields("books" to books.size)
+            )
+            val semaphore = Semaphore(SOURCE_ENGINE_SHELF_UPDATE_CONCURRENCY)
+            val updatedBooks = java.util.Collections.synchronizedList(ArrayList<CollBookBean>())
+            val newChapterBooks = java.util.concurrent.atomic.AtomicInteger(0)
+            val succeededChecks = java.util.concurrent.atomic.AtomicInteger(0)
+            coroutineScope {
+                books.map { shelfBook ->
+                    async {
+                        semaphore.withPermit {
+                            val bookId = shelfBook._id
+                            if (bookId.isNullOrBlank()) return@withPermit
+                            try {
+                                val existingChapters = BookRepository.getInstance()
+                                    .getBookChapters(bookId)
+                                    .orEmpty()
+                                    .ifEmpty { shelfBook.getBookChapters().orEmpty() }
+                                val refreshedChapters = withTimeoutOrNull(SOURCE_ENGINE_SHELF_UPDATE_TIMEOUT_MS) {
+                                    BookContentProviderRouter.getBookFolder(
+                                        bookId,
+                                        shelfBook,
+                                        triggerV8ForReading = false,
+                                        priority = SourceRequestPriority.BACKGROUND
+                                    )
+                                } ?: return@withPermit
+                                val storedBook = BookRepository.getInstance().getCollBook(bookId)
+                                    ?: return@withPermit
+                                succeededChecks.incrementAndGet()
+                                val result = applySourceEngineShelfUpdate(
+                                    existingBook = storedBook,
+                                    existingChapters = existingChapters,
+                                    refreshedChapters = refreshedChapters
+                                )
+                                if (result.applied) {
+                                    updatedBooks.add(storedBook)
+                                    if (result.hasNewChapters) {
+                                        newChapterBooks.incrementAndGet()
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (throwable: Throwable) {
+                                LogUtils.e(TAG, "Failed to update source-engine shelf book $bookId", throwable)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+            val booksToSave = synchronized(updatedBooks) { updatedBooks.toList() }
+            if (booksToSave.isNotEmpty()) {
+                suspendCancellableCoroutine<Boolean> { continuation ->
+                    BookRepository.getInstance().saveCollBooksWithAsync(booksToSave) { applied ->
+                        if (continuation.isActive) {
+                            continuation.resume(applied)
+                        }
+                    }
+                }
+            }
+            val checked = succeededChecks.get()
+            AiBridgeTrace.event(
+                "source_shelf_update_finished",
+                "bookshelf",
+                AiBridgeTrace.fields(
+                    "checked" to books.size,
+                    "succeeded" to checked,
+                    "updated" to booksToSave.size,
+                    "newChapters" to newChapterBooks.get()
+                )
+            )
+            checked
+        }
 
     private fun getBookInfoBatch(bookIdList: List<Long>?) {
         if (bookIdList == null || bookIdList.isEmpty()) {
@@ -358,6 +484,93 @@ class BookShelfViewModel : ViewModel() {
         private const val FINISHED_PROGRESS_TENTHS = 999
         private const val STALE_RELATION_TAIL_TOLERANCE = 3
         private const val START_READING = "开始阅读"
+        private const val SOURCE_ENGINE_SHELF_UPDATE_CONCURRENCY = 3
+        private const val SOURCE_ENGINE_SHELF_UPDATE_TIMEOUT_MS = 15_000L
+
+        @JvmStatic
+        fun sourceEngineShelfBooksFrom(collBooks: List<CollBookBean>?): List<CollBookBean> {
+            if (collBooks == null) {
+                return ArrayList()
+            }
+            val result: MutableList<CollBookBean> = ArrayList()
+            for (collBook in collBooks) {
+                if (collBook != null && !collBook.getIsLocal() && SourceEngineBookRoute.isShelfBookId(collBook.get_id())) {
+                    result.add(collBook)
+                }
+            }
+            return result
+        }
+
+        @JvmStatic
+        @JvmOverloads
+        fun applySourceEngineShelfUpdate(
+            existingBook: CollBookBean,
+            existingChapters: List<BookChapterBean>,
+            refreshedChapters: List<BookChapterBean>,
+            nowMillis: Long = System.currentTimeMillis()
+        ): SourceEngineShelfUpdateResult {
+            if (refreshedChapters.isEmpty()) {
+                return SourceEngineShelfUpdateResult(false, false, 0, 0)
+            }
+            val targetBookId = existingBook.get_id()
+            val preparedChapters = refreshedChapters.mapIndexed { index, chapter ->
+                BookChapterBean().apply {
+                    id = chapter.id
+                    link = chapter.link
+                    title = chapter.title
+                    taskName = chapter.taskName
+                    setUnreadble(chapter.isUnreadble())
+                    bookId = targetBookId?.takeIf { it.isNotBlank() } ?: chapter.bookId
+                    start = index.toLong()
+                    end = chapter.end
+                    sourceIntegrityState = chapter.sourceIntegrityState
+                    sourceIntegrityReason = chapter.sourceIntegrityReason
+                    sourceIntegrityConfidence = chapter.sourceIntegrityConfidence
+                }
+            }
+            val evaluation = SourceEngineCatalogPersistencePolicy.evaluate(existingChapters, preparedChapters)
+            if (!evaluation.compatible) {
+                return SourceEngineShelfUpdateResult(false, false, 0, 0)
+            }
+            val previousStoredCount = existingBook.chaptersCount.coerceAtLeast(0)
+            val hasNewChapters = if (existingChapters.isNotEmpty()) {
+                evaluation.appendedChapters > 0
+            } else {
+                previousStoredCount > 0 && preparedChapters.size > previousStoredCount
+            }
+            val reportedAppended = if (hasNewChapters) {
+                if (existingChapters.isNotEmpty()) {
+                    evaluation.appendedChapters
+                } else {
+                    (preparedChapters.size - previousStoredCount).coerceAtLeast(0)
+                }
+            } else {
+                0
+            }
+            val latestTitle = preparedChapters.lastOrNull()?.title?.takeIf { it.isNotBlank() }
+            val metadataDiffers = (latestTitle != null && latestTitle != existingBook.lastChapter) ||
+                previousStoredCount != preparedChapters.size
+            if (!evaluation.changed && !metadataDiffers) {
+                return SourceEngineShelfUpdateResult(false, false, 0, 0)
+            }
+            SourceEnginePersistedCatalogMarks.mergeInto(preparedChapters, existingChapters)
+            existingBook.bookChapters = preparedChapters
+            existingBook.chaptersCount = preparedChapters.size
+            if (latestTitle != null) {
+                existingBook.lastChapter = latestTitle
+            }
+            if (hasNewChapters) {
+                existingBook.setUpdate(true)
+                existingBook.updated = SimpleDateFormat(Constant.FORMAT_BOOK_DATE, Locale.CHINA)
+                    .format(Date(nowMillis))
+            }
+            return SourceEngineShelfUpdateResult(
+                applied = true,
+                hasNewChapters = hasNewChapters,
+                appendedChapters = reportedAppended,
+                safeTitleUpgrades = evaluation.safeTitleUpgrades
+            )
+        }
         private val VISIBLE_FILTER_KEYS = arrayOf(
             FilterKey.ALL,
             FilterKey.UPDATED_3_DAYS,
