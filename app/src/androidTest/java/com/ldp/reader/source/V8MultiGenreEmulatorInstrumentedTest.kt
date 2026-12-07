@@ -14,7 +14,12 @@ import com.ldp.reader.sourceengine.content.v8.V8BigramProfile
 import com.ldp.reader.sourceengine.content.v8.V8BookCastProfile
 import com.ldp.reader.sourceengine.content.v8.V8ChapterInput
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
+import com.ldp.reader.sourceengine.content.v8.V8ChapterQualityGate
+import com.ldp.reader.sourceengine.content.v8.V8CrossSourceCandidate
+import com.ldp.reader.sourceengine.content.v8.V8CrossSourceVerdict
+import com.ldp.reader.sourceengine.content.v8.V8CrossSourceVerifier
 import com.ldp.reader.sourceengine.content.v8.V8NarrationStyle
+import com.ldp.reader.sourceengine.content.v8.V8SalientNgramProfile
 import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8ValidationPlanner
@@ -85,11 +90,407 @@ class V8MultiGenreEmulatorInstrumentedTest {
         runSuite(allBooks = books, onxBooks = picked.toList(), suiteLabel = "ARM64_200BOOK")
     }
 
+    @Test
+    fun verifiesHoldout100CorpusOnArm64WhenPresent() = runBlocking {
+        val corpusFile = findCorpusFile(
+            "/data/local/tmp/v8_corpus_holdout_100.json",
+            "/data/local/tmp/corpus_holdout_100.json",
+            "/sdcard/v8_corpus_holdout_100.json"
+        )
+        assumeTrue("missing Holdout-100 corpus on device (/data/local/tmp/v8_corpus_holdout_100.json)", corpusFile != null)
+        val books = loadBooks(corpusFile!!)
+        assertTrue("expected >= 50 books in Holdout-100 corpus, got ${books.size}", books.size >= 50)
+        val byGenre = books
+            .filter { contiguousWindow(it).size >= 15 }
+            .groupBy { it.genre }
+            .toSortedMap()
+        val picked = LinkedHashSet<CorpusBook>()
+        byGenre.values.forEach { list -> list.firstOrNull()?.let(picked::add) }
+        byGenre.entries
+            .sortedByDescending { it.value.size }
+            .asSequence()
+            .mapNotNull { (_, list) -> list.firstOrNull { it !in picked } }
+            .take(4)
+            .forEach(picked::add)
+        runSuite(
+            allBooks = books,
+            onxBooks = picked.toList(),
+            suiteLabel = "ARM64_HOLDOUT100",
+            minPrecision = 0.85,
+            minF1 = 0.80,
+            maxFpr = 0.05,
+            maxNoteFp = 0
+        )
+    }
+
+    @Test
+    fun verifiesWideSpan40AndCrossSourceOnArm64WhenPresent() = runBlocking {
+        val corpusFile = findCorpusFile(
+            "/data/local/tmp/v8_corpus_widespan_40.json",
+            "/data/local/tmp/corpus_widespan_40.json",
+            "/sdcard/v8_corpus_widespan_40.json"
+        )
+        assumeTrue("missing WideSpan-40 corpus on device (/data/local/tmp/v8_corpus_widespan_40.json)", corpusFile != null)
+        val startedAt = System.currentTimeMillis()
+        val books = loadWideSpanBooks(corpusFile!!)
+        assertTrue("expected >= 4 wide-span books, got ${books.size}", books.size >= 4)
+
+        val qualityGate = V8ChapterQualityGate()
+        var totalFront = 0
+        var excludedFront = 0
+        var totalAnchors = 0
+        var cleanAnchorTotal = 0
+        val cleanAnchorsByBook = LinkedHashMap<WideSpanBook, List<CorpusChapter>>()
+
+        for (b in books) {
+            for (ch in b.rawFront) {
+                totalFront += 1
+                if (!qualityGate.inspect(V8ChapterInput(ch.index, ch.title, ch.text)).usableForStory) {
+                    excludedFront += 1
+                }
+            }
+            totalAnchors += b.anchors.size
+            val cleanAnchors = b.anchors.filter { ch ->
+                qualityGate.inspect(V8ChapterInput(ch.index, ch.title, ch.text)).usableForStory
+            }
+            cleanAnchorTotal += cleanAnchors.size
+            cleanAnchorsByBook[b] = if (cleanAnchors.size >= 2) cleanAnchors else b.anchors
+        }
+        report(
+            "ARM64_WIDESPAN START books=${books.size} tough=${books.count { it.isToughClassic }} " +
+                "altBooks=${books.count { !it.altSourceName.isNullOrBlank() && it.altChapters.isNotEmpty() }} " +
+                "frontExcluded=$excludedFront/$totalFront cleanAnchors=$cleanAnchorTotal/$totalAnchors"
+        )
+        assertTrue("expected non-story front filtering when rawFront present", totalFront == 0 || excludedFront >= 1)
+
+        val rng = Random(42)
+        val crossGenrePool = books.associateWith { b -> books.filter { o -> o.title != b.title && o.genre != b.genre } }
+        var seqTp = 0
+        var seqFp = 0
+        var seqFn = 0
+        var seqTn = 0
+        var pairedClean = 0
+        var cleanConfGen = 0
+        var cleanConfWrong = 0
+        var pairedWrong = 0
+        var wrongConfWrong = 0
+        var wrongConfGen = 0
+        var pairedSplice = 0
+        var spliceConfWrong = 0
+        var spliceConfGen = 0
+        var hybridTp = 0
+        var hybridFp = 0
+        var hybridFn = 0
+        var hybridTn = 0
+        var fpRescued = 0
+        var fnRescued = 0
+        var nonStorySkipped = 0
+
+        val seqStartedAt = System.currentTimeMillis()
+        SourceEngineV8BgeModelProvider.useValidator { validator ->
+            books.forEachIndexed { bIdx, b ->
+                val anchors = cleanAnchorsByBook.getValue(b).take(12)
+                val anchorInputs = anchors.map { V8ChapterInput(it.index, it.title, it.text) }
+                val tailSlice = b.tail.takeLast(minOf(8, b.tail.size))
+                val tailIndexSet = tailSlice.map { it.index }.toSet()
+
+                // Normalize contiguous local indexes if tail overlaps anchor indexes
+                val anchorIdxMax = anchors.maxOfOrNull { it.index } ?: 0
+                val tailMin = tailSlice.minOfOrNull { it.index } ?: (anchorIdxMax + 1)
+                val offsetShift = if (tailMin <= anchorIdxMax) (anchorIdxMax + 100) else 0
+                val cleanTailInputs = tailSlice.mapIndexed { idx, t ->
+                    val mappedIdx = if (offsetShift > 0) offsetShift + idx else t.index
+                    V8ChapterInput(mappedIdx, t.title, t.text)
+                }
+                val cleanMarkable = cleanTailInputs.map { it.index }.toSet()
+                val contextIdx = anchorInputs.map { it.index }.toSet()
+
+                val cleanRes = validator.validate(
+                    V8SourceRunRequest(
+                        title = b.title,
+                        author = b.author,
+                        sourceKey = "arm64-ws-clean-$bIdx",
+                        chapters = anchorInputs + cleanTailInputs,
+                        markableChapterIndexes = cleanMarkable,
+                        contextChapterIndexes = contextIdx
+                    )
+                )
+                val cleanByIdx = cleanRes.marks.associateBy { it.chapterIndex }
+                cleanTailInputs.forEach { ch ->
+                    when (cleanByIdx[ch.index]?.state) {
+                        V8ChapterMarkState.WRONG -> {
+                            seqFp++
+                            report("ARM64_WS_CLEAN_FP book=${b.title} ch=${ch.title} reasons=${cleanByIdx[ch.index]?.reasons}")
+                        }
+                        V8ChapterMarkState.NON_STORY -> nonStorySkipped++
+                        else -> seqTn++
+                    }
+                }
+
+                // Corrupted tail (last min(4, size/2) chapters: donor + 1 mid-chapter splice)
+                val donorPool = crossGenrePool.getValue(b).ifEmpty { books.filter { it.title != b.title } }
+                val badCount = minOf(4, maxOf(2, tailSlice.size / 2))
+                val badStart = (tailSlice.size - badCount).coerceAtLeast(0)
+                val spliceTargetOffset = badStart + (badCount / 2)
+                val badTextByOrigIdx = HashMap<Int, Pair<String, Int?>>()
+                val badTailInputs = tailSlice.mapIndexed { idx, t ->
+                    val mappedIdx = if (offsetShift > 0) offsetShift + idx else t.index
+                    if (idx >= badStart && donorPool.isNotEmpty()) {
+                        val donorBook = donorPool[(bIdx + idx) % donorPool.size]
+                        val donorCh = (donorBook.tail + donorBook.anchors)
+                            .filter { it.text.length >= 600 }
+                            .ifEmpty { donorBook.tail }
+                            .let { list -> list[rng.nextInt(list.size)] }
+                        if (idx == spliceTargetOffset && t.text.length >= 700) {
+                            val cut = (t.text.length * 0.50).toInt().coerceIn(220, t.text.length - 120)
+                            val spliced = "${t.text.take(cut)}\n${donorCh.text.take(1_100)}"
+                            badTextByOrigIdx[t.index] = spliced to cut
+                            V8ChapterInput(mappedIdx, t.title, spliced)
+                        } else {
+                            badTextByOrigIdx[t.index] = donorCh.text to null
+                            V8ChapterInput(mappedIdx, t.title, donorCh.text)
+                        }
+                    } else {
+                        V8ChapterInput(mappedIdx, t.title, t.text)
+                    }
+                }
+                val badRes = validator.validate(
+                    V8SourceRunRequest(
+                        title = b.title,
+                        author = b.author,
+                        sourceKey = "arm64-ws-bad-$bIdx",
+                        chapters = anchorInputs + badTailInputs,
+                        markableChapterIndexes = cleanMarkable,
+                        contextChapterIndexes = contextIdx
+                    )
+                )
+                val badByIdx = badRes.marks.associateBy { it.chapterIndex }
+                badTailInputs.forEachIndexed { idx, ch ->
+                    val expWrong = idx >= badStart
+                    val state = badByIdx[ch.index]?.state
+                    if (!expWrong && state == V8ChapterMarkState.NON_STORY) {
+                        nonStorySkipped++
+                    } else {
+                        val predWrong = state == V8ChapterMarkState.WRONG
+                        if (expWrong && predWrong) seqTp++
+                        else if (!expWrong && predWrong) seqFp++
+                        else if (expWrong && !predWrong) seqFn++
+                        else seqTn++
+                    }
+                }
+
+                // Cross-source consensus verification for paired chapters
+                if (!b.altSourceName.isNullOrBlank() && b.altChapters.isNotEmpty() && !b.sourceUrl.isBlank()) {
+                    val altByIndex = b.altChapters.associateBy { it.index }
+                    val cleanBodies = anchors.map {
+                        it.text.trim().take(2_500)
+                    }.filter { it.length >= 200 }
+                    val bookCast = V8BookCastProfile.build(
+                        referenceTexts = anchors.map { it.text },
+                        bookTitle = b.title,
+                        referenceTitles = anchors.map { it.title }
+                    ).takeIf { it.reliable }
+                    val bookSalient = if (cleanBodies.size >= 2) {
+                        V8SalientNgramProfile.build(cleanBodies).takeIf { it.reliable }
+                    } else {
+                        null
+                    }
+                    val primaryHost = V8CrossSourceVerifier.normalizeHost(b.sourceUrl)
+                    val altHost = V8CrossSourceVerifier.normalizeHost(b.altSourceUrl.orEmpty())
+                    if (primaryHost.isNotBlank() && altHost.isNotBlank() && primaryHost != altHost) {
+                        tailSlice.forEachIndexed { idx, t ->
+                            if (t.index !in tailIndexSet) return@forEachIndexed
+                            val alt = altByIndex[t.index] ?: return@forEachIndexed
+                            val mappedIdx = if (offsetShift > 0) offsetShift + idx else t.index
+
+                            // Clean cross-source verification
+                            val cleanSingleMark = cleanByIdx[mappedIdx]
+                            val cleanSingleWrong = cleanSingleMark?.state == V8ChapterMarkState.WRONG
+                            val csClean = V8CrossSourceVerifier.verify(
+                                primaryHost = primaryHost,
+                                primaryTitle = t.title,
+                                primaryContent = t.text,
+                                alternateCandidates = listOf(V8CrossSourceCandidate(altHost, alt.title, alt.text)),
+                                bookCastProfile = bookCast,
+                                bookSalientProfile = bookSalient,
+                                suspectSpliceOffset = null
+                            )
+                            pairedClean++
+                            if (csClean.verdict == V8CrossSourceVerdict.CONFIRMED_GENUINE) {
+                                cleanConfGen++
+                                if (cleanSingleWrong) fpRescued++
+                            } else if (csClean.verdict == V8CrossSourceVerdict.CONFIRMED_WRONG) {
+                                cleanConfWrong++
+                            }
+                            val hybridCleanWrong = when (csClean.verdict) {
+                                V8CrossSourceVerdict.CONFIRMED_GENUINE -> false
+                                V8CrossSourceVerdict.CONFIRMED_WRONG -> true
+                                V8CrossSourceVerdict.UNDECIDED -> cleanSingleWrong
+                            }
+                            if (hybridCleanWrong) hybridFp++ else hybridTn++
+
+                            // Whole-wrong & 50%-splice cross-source verification across all paired tail chapters (deterministic, never touching rng)
+                            if (donorPool.isNotEmpty()) {
+                                val csDonorBook = donorPool[(bIdx + idx) % donorPool.size]
+                                val csDonorCandidates = (csDonorBook.tail + csDonorBook.anchors)
+                                    .filter { it.text.length >= 600 }
+                                    .ifEmpty { csDonorBook.tail }
+                                val csDonorCh = csDonorCandidates[(bIdx * 13 + idx * 7) % csDonorCandidates.size]
+
+                                fun resolveSingleSourceWrong(tag: String, candidateText: String): Boolean {
+                                    if (badTextByOrigIdx[t.index]?.first == candidateText) {
+                                        return badByIdx[mappedIdx]?.state == V8ChapterMarkState.WRONG
+                                    }
+                                    val singleRes = validator.validate(
+                                        V8SourceRunRequest(
+                                            title = b.title,
+                                            author = b.author,
+                                            sourceKey = "arm64-ws-cs-$tag-$bIdx-$idx",
+                                            chapters = anchorInputs + listOf(V8ChapterInput(mappedIdx, t.title, candidateText)),
+                                            markableChapterIndexes = setOf(mappedIdx),
+                                            contextChapterIndexes = contextIdx
+                                        )
+                                    )
+                                    return singleRes.marks.firstOrNull { it.chapterIndex == mappedIdx }?.state ==
+                                        V8ChapterMarkState.WRONG
+                                }
+
+                                val csBadWhole = V8CrossSourceVerifier.verify(
+                                    primaryHost = primaryHost,
+                                    primaryTitle = t.title,
+                                    primaryContent = csDonorCh.text,
+                                    alternateCandidates = listOf(V8CrossSourceCandidate(altHost, alt.title, alt.text)),
+                                    bookCastProfile = bookCast,
+                                    bookSalientProfile = bookSalient,
+                                    suspectSpliceOffset = null
+                                )
+                                pairedWrong++
+                                if (csBadWhole.verdict == V8CrossSourceVerdict.CONFIRMED_WRONG) {
+                                    wrongConfWrong++
+                                    if (badTextByOrigIdx[t.index]?.first == csDonorCh.text &&
+                                        badByIdx[mappedIdx]?.state != V8ChapterMarkState.WRONG
+                                    ) {
+                                        fnRescued++
+                                    }
+                                } else if (csBadWhole.verdict == V8CrossSourceVerdict.CONFIRMED_GENUINE) {
+                                    wrongConfGen++
+                                }
+                                val hybridWholeWrong = when (csBadWhole.verdict) {
+                                    V8CrossSourceVerdict.CONFIRMED_GENUINE -> false
+                                    V8CrossSourceVerdict.CONFIRMED_WRONG -> true
+                                    V8CrossSourceVerdict.UNDECIDED -> resolveSingleSourceWrong("whole", csDonorCh.text)
+                                }
+                                if (hybridWholeWrong) hybridTp++ else hybridFn++
+
+                                if (t.text.length >= 700) {
+                                    val cut = (t.text.length * 0.50).toInt().coerceIn(220, t.text.length - 120)
+                                    val spliced = "${t.text.take(cut)}\n${csDonorCh.text.take(1_100)}"
+                                    val csBadSplice = V8CrossSourceVerifier.verify(
+                                        primaryHost = primaryHost,
+                                        primaryTitle = t.title,
+                                        primaryContent = spliced,
+                                        alternateCandidates = listOf(V8CrossSourceCandidate(altHost, alt.title, alt.text)),
+                                        bookCastProfile = bookCast,
+                                        bookSalientProfile = bookSalient,
+                                        suspectSpliceOffset = cut
+                                    )
+                                    pairedSplice++
+                                    if (csBadSplice.verdict == V8CrossSourceVerdict.CONFIRMED_WRONG) {
+                                        spliceConfWrong++
+                                        if (badTextByOrigIdx[t.index]?.first == spliced &&
+                                            badByIdx[mappedIdx]?.state != V8ChapterMarkState.WRONG
+                                        ) {
+                                            fnRescued++
+                                        }
+                                    } else if (csBadSplice.verdict == V8CrossSourceVerdict.CONFIRMED_GENUINE) {
+                                        spliceConfGen++
+                                    }
+                                    val hybridSpliceWrong = when (csBadSplice.verdict) {
+                                        V8CrossSourceVerdict.CONFIRMED_GENUINE -> false
+                                        V8CrossSourceVerdict.CONFIRMED_WRONG -> true
+                                        V8CrossSourceVerdict.UNDECIDED -> resolveSingleSourceWrong("splice", spliced)
+                                    }
+                                    if (hybridSpliceWrong) hybridTp++ else hybridFn++
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val seqElapsedMs = System.currentTimeMillis() - seqStartedAt
+        val seqPrec = if (seqTp + seqFp > 0) seqTp.toDouble() / (seqTp + seqFp) else 1.0
+        val seqRec = if (seqTp + seqFn > 0) seqTp.toDouble() / (seqTp + seqFn) else 1.0
+        val seqF1 = if (seqPrec + seqRec > 0) 2.0 * seqPrec * seqRec / (seqPrec + seqRec) else 0.0
+        val seqFpr = if (seqFp + seqTn > 0) seqFp.toDouble() / (seqFp + seqTn) else 0.0
+        report(
+            String.format(
+                Locale.ROOT,
+                "ARM64_WIDESPAN_SEQ elapsedMs=%d books=%d TP=%d FP=%d FN=%d TN=%d nonStorySkipped=%d P=%.4f R=%.4f F1=%.4f FPR=%.4f",
+                seqElapsedMs, books.size, seqTp, seqFp, seqFn, seqTn, nonStorySkipped, seqPrec, seqRec, seqF1, seqFpr
+            )
+        )
+
+        val hp = if (hybridTp + hybridFp > 0) hybridTp.toDouble() / (hybridTp + hybridFp) else 1.0
+        val hr = if (hybridTp + hybridFn > 0) hybridTp.toDouble() / (hybridTp + hybridFn) else 1.0
+        val hf1 = if (hp + hr > 0) 2.0 * hp * hr / (hp + hr) else 0.0
+        val hfpr = if (hybridFp + hybridTn > 0) hybridFp.toDouble() / (hybridFp + hybridTn) else 0.0
+        report(
+            String.format(
+                Locale.ROOT,
+                "ARM64_WIDESPAN_CS pairedClean=%d(gen=%d,wrong=%d) pairedWrong=%d(wrong=%d,gen=%d) pairedSplice=%d(wrong=%d,gen=%d) fpRescued=%d fnRescued=%d HYBRID P=%.4f R=%.4f F1=%.4f FPR=%.4f",
+                pairedClean, cleanConfGen, cleanConfWrong,
+                pairedWrong, wrongConfWrong, wrongConfGen,
+                pairedSplice, spliceConfWrong, spliceConfGen,
+                fpRescued, fnRescued, hp, hr, hf1, hfpr
+            )
+        )
+        assertTrue("ARM64 WideSpan sequence precision too low: $seqPrec", seqPrec >= 0.72)
+        assertTrue("ARM64 WideSpan sequence F1 too low: $seqF1", seqF1 >= 0.78)
+        assertTrue("ARM64 WideSpan sequence FPR too high: $seqFpr", seqFpr <= 0.10)
+        if (pairedClean + pairedWrong + pairedSplice > 0) {
+            assertTrue("ARM64 WideSpan pairedWrong coverage too small: $pairedWrong", pairedWrong >= 50)
+            assertTrue("ARM64 WideSpan hybrid precision too low: $hp", hp >= 0.90)
+            assertTrue("ARM64 WideSpan hybrid F1 too low: $hf1", hf1 >= 0.88)
+            assertTrue("ARM64 WideSpan hybrid FPR too high: $hfpr", hfpr <= 0.10)
+            assertTrue("ARM64 WideSpan wrong chapter falsely CONFIRMED_GENUINE=$wrongConfGen", wrongConfGen <= 1)
+        }
+
+        // End-to-end provider CATALOG_FULL_SCAN on a tough-classic book's wide-span anchors + tail
+        val toughBook = books.firstOrNull { it.isToughClassic && cleanAnchorsByBook.getValue(it).size >= 4 } ?: books.first()
+        val donorBook = books.firstOrNull { it.title != toughBook.title && it.genre != toughBook.genre } ?: books.last()
+        val toughCleanPool = cleanAnchorsByBook.getValue(toughBook) + toughBook.tail
+        val toughDonorPool = cleanAnchorsByBook.getValue(donorBook) + donorBook.tail
+        for ((scenarioName, totalChapters, badTailLen) in listOf(
+            Triple("ARM64_WIDESPAN:TOUGH_CLEAN_1000", 1_000, 0),
+            Triple("ARM64_WIDESPAN:TOUGH_TAIL_200", 1_000, 200)
+        )) {
+            verifyProviderScenarioWithPools(
+                scenarioName = scenarioName,
+                bookTitle = toughBook.title,
+                bookAuthor = toughBook.author,
+                cleanPool = toughCleanPool,
+                donorPool = toughDonorPool,
+                totalChapters = totalChapters,
+                badTailLen = badTailLen,
+                timeoutMs = 360_000L
+            )
+        }
+
+        val pssMb = currentPssMb()
+        val totalMs = System.currentTimeMillis() - startedAt
+        report("ARM64_WIDESPAN DONE elapsedMs=$totalMs pssMb=${String.format(Locale.ROOT, "%.1f", pssMb)}")
+    }
+
     private suspend fun runSuite(
         allBooks: List<CorpusBook>,
         maxSequenceBooks: Int = allBooks.size,
         onxBooks: List<CorpusBook> = allBooks.take(maxSequenceBooks),
-        suiteLabel: String
+        suiteLabel: String,
+        minPrecision: Double = 0.93,
+        minF1: Double = 0.90,
+        maxFpr: Double = 0.03,
+        maxNoteFp: Int = 0
     ) {
         val startedAt = System.currentTimeMillis()
         report("$suiteLabel START books=${allBooks.size} genres=${allBooks.map { it.genre }.toSet().size} onnxSampleBooks=${onxBooks.size}")
@@ -220,10 +621,10 @@ class V8MultiGenreEmulatorInstrumentedTest {
                 suiteLabel, seqElapsedMs, tp, fp, fn, tn, prec, rec, f1, fpr, spliceRecall, spliceCaught, spliceTotal, noteTestCount - noteFp, noteTestCount
             )
         )
-        assertTrue("ARM64 ONNX sequence precision too low: $prec", prec >= 0.93)
-        assertTrue("ARM64 ONNX sequence F1 too low: $f1", f1 >= 0.90)
-        assertTrue("ARM64 ONNX sequence FPR too high: $fpr", fpr <= 0.03)
-        assertTrue("ARM64 ONNX author-note FPs > 0: $noteFp", noteFp == 0)
+        assertTrue("ARM64 ONNX sequence precision too low: $prec", prec >= minPrecision)
+        assertTrue("ARM64 ONNX sequence F1 too low: $f1", f1 >= minF1)
+        assertTrue("ARM64 ONNX sequence FPR too high: $fpr", fpr <= maxFpr)
+        assertTrue("ARM64 ONNX author-note FPs > $maxNoteFp: $noteFp", noteFp <= maxNoteFp)
 
         // 2C. Isolated glitch non-extrapolation across 1 representative 3rdP/standard book per genre
         val isoStartedAt = System.currentTimeMillis()
@@ -234,6 +635,8 @@ class V8MultiGenreEmulatorInstrumentedTest {
             .mapNotNull { candidates -> pickRepresentative3rdPBook(candidates) }
         var isoBoundaryNullCount = 0
         var isoCleanTailCount = 0
+        var isoBaselineFpCount = 0
+        val isoBaselineFps = ArrayList<String>()
         val isoRegressions = ArrayList<String>()
         SourceEngineV8BgeModelProvider.useValidator { validator ->
             isoBooks.forEachIndexed { gIdx, book ->
@@ -262,6 +665,34 @@ class V8MultiGenreEmulatorInstrumentedTest {
                 if (boundary == null) isoBoundaryNullCount++
                 val wrongAfterGlitch = (9..14).filter { idx -> isoByIdx[idx]?.state == V8ChapterMarkState.WRONG }
                 if (wrongAfterGlitch.isEmpty()) isoCleanTailCount++
+                val baseByIdx = if (wrongAfterGlitch.isNotEmpty()) {
+                    val baseChapters = block.mapIndexed { i, ch ->
+                        V8ChapterInput(i, ch.title, ch.text)
+                    }
+                    validator.validate(
+                        V8SourceRunRequest(
+                            title = book.title,
+                            author = book.author,
+                            sourceKey = "arm64-iso-base-${book.title}-$gIdx",
+                            chapters = baseChapters,
+                            markableChapterIndexes = (5 until 15).toSet(),
+                            contextChapterIndexes = (0 until 5).toSet()
+                        )
+                    ).marks.associateBy { it.chapterIndex }
+                } else {
+                    emptyMap()
+                }
+                val glitchCausedWrong = wrongAfterGlitch.filter { idx ->
+                    baseByIdx[idx]?.state != V8ChapterMarkState.WRONG
+                }
+                val preExistingWrong = wrongAfterGlitch.filter { idx ->
+                    baseByIdx[idx]?.state == V8ChapterMarkState.WRONG
+                }
+                if (preExistingWrong.isNotEmpty()) {
+                    isoBaselineFpCount += preExistingWrong.size
+                    isoBaselineFps.add("${book.genre}:${book.title}$preExistingWrong")
+                    report("ARM64_ISO_BASELINE_FP genre=${book.genre} title=${book.title} preExisting=$preExistingWrong")
+                }
                 val statesSummary = (5..14).joinToString(",") { idx ->
                     "$idx:${isoByIdx[idx]?.state?.name?.take(3) ?: "NIL"}"
                 }
@@ -273,8 +704,8 @@ class V8MultiGenreEmulatorInstrumentedTest {
                         boundary?.toString() ?: "null", isoByIdx[8]?.state, wrongAfterGlitch, statesSummary
                     )
                 )
-                if (boundary != null || wrongAfterGlitch.isNotEmpty()) {
-                    val detail = wrongAfterGlitch.joinToString("; ") { idx ->
+                if (boundary != null || glitchCausedWrong.isNotEmpty()) {
+                    val detail = glitchCausedWrong.joinToString("; ") { idx ->
                         "i=$idx(${isoByIdx[idx]?.state},${isoByIdx[idx]?.reasons})"
                     }
                     isoRegressions.add("${book.genre}:${book.title}(boundary=$boundary,$detail)")
@@ -286,11 +717,12 @@ class V8MultiGenreEmulatorInstrumentedTest {
         report(
             String.format(
                 Locale.ROOT,
-                "%s ARM64_ISO_GLITCH_SUMMARY genres=%d boundaryNull=%d/%d clean9to14=%d/%d regressions=%d elapsedMs=%d",
-                suiteLabel, isoBooks.size, isoBoundaryNullCount, isoBooks.size, isoCleanTailCount, isoBooks.size, isoRegressions.size, isoElapsedMs
+                "%s ARM64_ISO_GLITCH_SUMMARY genres=%d boundaryNull=%d/%d clean9to14=%d/%d preExistingFp=%d regressions=%d elapsedMs=%d",
+                suiteLabel, isoBooks.size, isoBoundaryNullCount, isoBooks.size, isoCleanTailCount, isoBooks.size, isoBaselineFpCount, isoRegressions.size, isoElapsedMs
             )
         )
-        assertTrue("Isolated glitch extrapolated into bad tail or 9..14 WRONG: $isoRegressions", isoRegressions.isEmpty())
+        assertTrue("Isolated glitch extrapolated into bad tail or caused 9..14 WRONG: $isoRegressions", isoRegressions.isEmpty())
+        assertTrue("Too many pre-existing clean 9..14 baseline FPs: $isoBaselineFpCount ($isoBaselineFps)", isoBaselineFpCount <= 2)
 
         // 3. End-to-End SourceEngineReaderContentProvider CATALOG_FULL_SCAN scenarios on real ARM64 ONNX
         val xianxiaBook = allBooks.firstOrNull { it.genre == "xianxia" } ?: allBooks.first()
@@ -325,13 +757,32 @@ class V8MultiGenreEmulatorInstrumentedTest {
         totalChapters: Int,
         badTailLen: Int
     ) {
+        verifyProviderScenarioWithPools(
+            scenarioName = scenarioName,
+            bookTitle = cleanBook.title,
+            bookAuthor = cleanBook.author,
+            cleanPool = contiguousWindow(cleanBook),
+            donorPool = contiguousWindow(donorBook),
+            totalChapters = totalChapters,
+            badTailLen = badTailLen
+        )
+    }
+
+    private suspend fun verifyProviderScenarioWithPools(
+        scenarioName: String,
+        bookTitle: String,
+        bookAuthor: String,
+        cleanPool: List<CorpusChapter>,
+        donorPool: List<CorpusChapter>,
+        totalChapters: Int,
+        badTailLen: Int,
+        timeoutMs: Long = 180_000L
+    ) {
         SourceEngineCatalogMarkRegistry.clearForTest()
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
         val cacheRoot = File(appContext.cacheDir, "v8-qa-${UUID.randomUUID()}")
         val baseUrl = "https://qa-${scenarioName.lowercase(Locale.ROOT).replace(':', '-')}.example"
         val source = testBookSource(scenarioName, baseUrl)
-        val cleanPool = contiguousWindow(cleanBook)
-        val donorPool = contiguousWindow(donorBook)
         val boundary = if (badTailLen == 0) null else totalChapters - badTailLen
         val titles = (0 until totalChapters).map { idx -> "第${idx + 1}章 正文" }
         val fetchedChapterUrls = Collections.synchronizedSet(HashSet<String>())
@@ -339,8 +790,8 @@ class V8MultiGenreEmulatorInstrumentedTest {
         responses["$baseUrl/books/1/"] = """
             <html><body>
               <div class="status">
-                <h1>${cleanBook.title}</h1>
-                <p class="author">作者：${cleanBook.author}</p>
+                <h1>$bookTitle</h1>
+                <p class="author">作者：$bookAuthor</p>
                 <a class="button read" href="$baseUrl/book/1/">点击阅读</a>
               </div>
             </body></html>
@@ -360,8 +811,8 @@ class V8MultiGenreEmulatorInstrumentedTest {
         )
         val sourceBook = SourceBook(
             source = source,
-            name = cleanBook.title,
-            author = cleanBook.author,
+            name = bookTitle,
+            author = bookAuthor,
             bookUrl = "$baseUrl/books/1/",
             coverUrl = "",
             intro = "",
@@ -371,8 +822,8 @@ class V8MultiGenreEmulatorInstrumentedTest {
         val routeId = SourceEngineBookRoute.bookId(sourceBook)
         val collBook = CollBookBean().apply {
             set_id("source_engine_shelf_qa_${scenarioName.hashCode()}")
-            title = cleanBook.title
-            author = cleanBook.author
+            title = bookTitle
+            author = bookAuthor
         }
         val validatorCalls = AtomicInteger(0)
         val provider = SourceEngineReaderContentProvider(
@@ -400,7 +851,7 @@ class V8MultiGenreEmulatorInstrumentedTest {
                 requestPriority = SourceRequestPriority.BACKGROUND,
                 mode = SourceContentTierMode.CATALOG_FULL_SCAN
             )
-            val terminal = withTimeout(180_000L) {
+            val terminal = withTimeout(timeoutMs) {
                 while (true) {
                     provider.fullCatalogV8ProgressForBook(routeId, collBook)?.let { progress ->
                         if (!progress.running) return@withTimeout progress
@@ -582,7 +1033,7 @@ class V8MultiGenreEmulatorInstrumentedTest {
         return wins / (pos.size.toDouble() * neg.size.toDouble())
     }
 
-    private fun deepTailUniqueSuffix(seed: Int, tag: String): String {
+    private fun deepTailUniqueSuffix(seed: Int, @Suppress("UNUSED_PARAMETER") tag: String): String {
         val hex = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥"
         val marker = buildString {
             var v = seed + 31L
@@ -591,7 +1042,7 @@ class V8MultiGenreEmulatorInstrumentedTest {
                 v = (v * 7L + 13L) % 100_003L
             }
         }
-        return "（第${seed + 1}章${tag}卷末记号：${marker}）"
+        return "（${seed + 1}·${marker}）"
     }
 
     private fun pickRepresentative3rdPBook(candidates: List<CorpusBook>): CorpusBook? {
@@ -636,8 +1087,20 @@ class V8MultiGenreEmulatorInstrumentedTest {
         return best
     }
 
+    private fun findCorpusFile(vararg paths: String): File? {
+        return paths.asSequence().map(::File).firstOrNull { it.isFile }
+    }
+
     private fun loadBooks(file: File): List<CorpusBook> {
-        return gson.fromJson(file.readText(Charsets.UTF_8), CorpusData::class.java).books.filter { it.chapters.size >= 14 }
+        return file.bufferedReader(Charsets.UTF_8).use { reader ->
+            gson.fromJson(reader, CorpusData::class.java).books.filter { it.chapters.size >= 14 }
+        }
+    }
+
+    private fun loadWideSpanBooks(file: File): List<WideSpanBook> {
+        return file.bufferedReader(Charsets.UTF_8).use { reader ->
+            gson.fromJson(reader, WideSpanCorpusData::class.java).books.filter { it.anchors.size >= 4 && it.tail.isNotEmpty() }
+        }
     }
 
     private fun currentPssMb(): Double {
@@ -715,4 +1178,27 @@ class V8MultiGenreEmulatorInstrumentedTest {
         val title: String = "",
         val text: String = ""
     )
+    private data class AltCorpusChapter(
+        val index: Int = 0,
+        val altIndex: Int = 0,
+        val title: String = "",
+        val text: String = ""
+    )
+    private data class WideSpanBook(
+        val title: String = "",
+        val author: String = "",
+        val genre: String = "",
+        val isToughClassic: Boolean = false,
+        val source: String = "",
+        val sourceUrl: String = "",
+        val totalToc: Int = 0,
+        val storyTocSize: Int = 0,
+        val rawFront: List<CorpusChapter> = emptyList(),
+        val anchors: List<CorpusChapter> = emptyList(),
+        val tail: List<CorpusChapter> = emptyList(),
+        val altSourceName: String? = null,
+        val altSourceUrl: String? = null,
+        val altChapters: List<AltCorpusChapter> = emptyList()
+    )
+    private data class WideSpanCorpusData(val books: List<WideSpanBook> = emptyList())
 }

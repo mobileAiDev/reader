@@ -274,41 +274,72 @@ class V8ValidationPlanner(
         readContent: (position: Int, chapter: V8ValidationChapter) -> String,
         chapters: List<V8ValidationChapter>
     ): Set<Int> {
+        val desiredCount = targetContextCount(chapterCount)
         val safeEndExclusive = safeContextEndExclusive(chapterCount)
-        val startSkip = if (chapterCount >= 100) FRONT_SKIP_PROLOGUE_CHAPTERS else 0
-        val effectiveStart = startSkip.coerceAtMost((safeEndExclusive - MIN_USABLE_CONTEXT_CHAPTERS).coerceAtLeast(0))
+        val startSkip = prologueSkipCount(chapterCount)
+        val effectiveStart = startSkip.coerceAtMost((safeEndExclusive - desiredCount).coerceAtLeast(0))
 
-        val primaryCandidates = LinkedHashSet<Int>()
-        evenlySpacedPositions(effectiveStart, safeEndExclusive, MIN_USABLE_CONTEXT_CHAPTERS).forEach(primaryCandidates::add)
-        evenlySpacedPositions(0, safeEndExclusive, DENSE_CONTEXT_FALLBACK_SAMPLES).forEach(primaryCandidates::add)
-        for (pos in 0 until safeEndExclusive) {
-            if (primaryCandidates.size >= MAX_CONTEXT_CANDIDATES) break
-            primaryCandidates.add(pos)
+        val anchorSafePrimary = LinkedHashSet<Int>()
+        fun addIfAnchorSafe(pos: Int) {
+            if (pos in 0 until safeEndExclusive &&
+                pos !in skippedByTitle &&
+                V8CatalogTitleClassifier.isAnchorSafeTitle(chapters[pos].title)
+            ) {
+                anchorSafePrimary.add(pos)
+            }
+        }
+        evenlySpacedPositions(effectiveStart, safeEndExclusive, desiredCount).forEach(::addIfAnchorSafe)
+        evenlySpacedPositions(effectiveStart, safeEndExclusive, DENSE_CONTEXT_FALLBACK_SAMPLES).forEach(::addIfAnchorSafe)
+        for (pos in effectiveStart until safeEndExclusive) {
+            if (anchorSafePrimary.size >= MAX_CONTEXT_CANDIDATES) break
+            addIfAnchorSafe(pos)
+        }
+        for (pos in 0 until effectiveStart) {
+            if (anchorSafePrimary.size >= MAX_CONTEXT_CANDIDATES) break
+            addIfAnchorSafe(pos)
         }
 
         val selected = LinkedHashSet<Int>()
-        fun tryPickFrom(positions: Iterable<Int>) {
-            positions.forEach { position ->
-                if (selected.size >= MIN_USABLE_CONTEXT_CHAPTERS) return
+        val usableCache = HashMap<Int, Boolean>(MAX_CONTEXT_CANDIDATES)
+        var probes = 0
+
+        fun tryPickFrom(positions: Iterable<Int>, limit: Int) {
+            for (position in positions) {
+                if (selected.size >= limit) return
                 if (position !in 0 until chapterCount || position in skippedByTitle || position in selected) {
-                    return@forEach
+                    continue
                 }
-                val chapter = chapters[position]
-                val quality = qualityGate.inspect(
-                    V8ChapterInput(
-                        index = chapter.index,
-                        title = chapter.title,
-                        content = readContent(position, chapter)
+                val usable = usableCache[position] ?: run {
+                    if (probes >= MAX_CONTEXT_CANDIDATES) return
+                    probes += 1
+                    val chapter = chapters[position]
+                    val quality = qualityGate.inspect(
+                        V8ChapterInput(
+                            index = chapter.index,
+                            title = chapter.title,
+                            content = readContent(position, chapter)
+                        )
                     )
-                )
-                if (quality.usableForStory) selected.add(position)
+                    quality.usableForStory.also { result -> usableCache[position] = result }
+                }
+                if (usable) selected.add(position)
             }
         }
 
-        tryPickFrom(primaryCandidates)
+        tryPickFrom(anchorSafePrimary, desiredCount)
+        if (selected.size < MIN_USABLE_CONTEXT_CHAPTERS) {
+            // Fall back to non-anchor-safe story chapters (e.g. prologue/epilogue) only when anchor-safe count < 8.
+            tryPickFrom(0 until safeEndExclusive, MIN_USABLE_CONTEXT_CHAPTERS)
+        }
         if (selected.size < MIN_USABLE_CONTEXT_CHAPTERS) {
             // Only enter later chapters when the safe front-middle zone has fewer than MIN_USABLE_CONTEXT_CHAPTERS (e.g. short books).
-            tryPickFrom(safeEndExclusive until chapterCount)
+            val tailSafe = (safeEndExclusive until chapterCount).filter { pos ->
+                pos !in skippedByTitle && V8CatalogTitleClassifier.isAnchorSafeTitle(chapters[pos].title)
+            }
+            tryPickFrom(tailSafe, MIN_USABLE_CONTEXT_CHAPTERS)
+            if (selected.size < MIN_USABLE_CONTEXT_CHAPTERS) {
+                tryPickFrom(safeEndExclusive until chapterCount, MIN_USABLE_CONTEXT_CHAPTERS)
+            }
         }
         return selected
     }
@@ -337,7 +368,23 @@ class V8ValidationPlanner(
         const val MIN_USABLE_CONTEXT_CHAPTERS = 8
         const val ROLE_CONTEXT = "CONTEXT"
         const val ROLE_TARGET = "TARGET"
-        private const val FRONT_SKIP_PROLOGUE_CHAPTERS = 2
+
+        fun targetContextCount(chapterCount: Int): Int {
+            return when {
+                chapterCount >= 200 -> 12
+                chapterCount >= 60 -> 10
+                else -> MIN_USABLE_CONTEXT_CHAPTERS
+            }
+        }
+
+        fun prologueSkipCount(chapterCount: Int): Int {
+            return when {
+                chapterCount >= 150 -> 5
+                chapterCount >= 60 -> 2
+                else -> 0
+            }
+        }
+
         private const val DEEP_TAIL_SAFE_MARGIN_CHAPTERS = 400
         private const val DENSE_CONTEXT_FALLBACK_SAMPLES = 24
         private const val DENSE_TAIL_CHAPTERS = 16
@@ -373,34 +420,97 @@ object V8CatalogTitleClassifier {
     }
 
     fun isStoryChapterTitle(title: String): Boolean {
-        val spaced = title
+        val spaced = normalizeSpaced(title)
+        if (spaced.isBlank()) return false
+        val compact = compactTitle(spaced)
+
+        if (explicitNumberedBonusRegex.containsMatchIn(compact) ||
+            explicitNumberedBonusRegex.containsMatchIn(spaced)
+        ) {
+            return false
+        }
+
+        val hasNumberedChapter = numberedChapterOrSectionRegex.containsMatchIn(compact) ||
+            leadingNumberedChapterRegex.containsMatchIn(compact) ||
+            englishChapterRegex.containsMatchIn(spaced) ||
+            bracketedChapterRegex.containsMatchIn(compact) ||
+            spacedStoryChapterPatterns.any { pattern -> pattern.containsMatchIn(spaced) }
+
+        if (!hasNumberedChapter && (
+                nonStoryTitleExcludeRegex.containsMatchIn(compact) ||
+                    bareNonStoryTitleExcludeRegex.containsMatchIn(spaced)
+                )
+        ) {
+            return false
+        }
+
+        return storyChapterPatterns.any { pattern -> pattern.containsMatchIn(compact) } ||
+            spacedStoryChapterPatterns.any { pattern -> pattern.containsMatchIn(spaced) }
+    }
+
+    fun isAnchorSafeTitle(title: String): Boolean {
+        if (!isStoryChapterTitle(title)) return false
+        val spaced = normalizeSpaced(title)
+        val compact = compactTitle(spaced)
+        if (anchorUnsafeUnnumberedRegex.matches(compact)) return false
+        if (anchorUnsafeSubtitleRegex.containsMatchIn(spaced)) return false
+        return true
+    }
+
+    private fun normalizeSpaced(title: String): String {
+        return title
             .replace('\u3000', ' ')
             .replace('\u00a0', ' ')
             .replace(Regex("""\s+"""), " ")
             .trim()
-        if (spaced.isBlank()) return false
-        val compact = compactTitle(spaced)
-        return storyChapterPatterns.any { pattern -> pattern.containsMatchIn(compact) } ||
-            spacedStoryChapterPatterns.any { pattern -> pattern.containsMatchIn(spaced) }
     }
 
     private fun compactTitle(title: String): String {
         return title.replace(Regex("""\s+"""), "").trim()
     }
 
+    private val numberedChapterOrSectionRegex =
+        Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话节]""")
+    private val leadingNumberedChapterRegex =
+        Regex("""^[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节](?:$|[：:、，,.\-\s].*)""")
+    private val englishChapterRegex =
+        Regex("""^(?:chapter|chap\.?|ch\.?)\s*[0-9０-９]+""", RegexOption.IGNORE_CASE)
+    private val bracketedChapterRegex =
+        Regex("""^【[^】]{1,80}】[（(](?:第)?[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+(?:[-~—–至到][0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)?(?:[章节回篇话卷部节])?[）)](?:$|[：:、，,.\-].*)""")
+
+    private val explicitNumberedBonusRegex = Regex(
+        """[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说)\s*[】)）]|""" +
+            """(?:第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^\s*[0-9０-９]{1,5}\s*[.、\s])\s*(?:[：:\-—·]\s*)?(?:番外(?:[：:篇传一二两三四五六七八九十百0-9０-９（(【\s]|$)|请假(?:条|一天)?(?:[：:\s]|$)|单章(?:[：:\s]|$)|感言(?:[：:\s]|$)|求月票(?:[：:\s]|$)|上架感言|完本感言|完结感言|作者有话要说|作者的话)|""" +
+            """^\s*[0-9０-９]{1,5}\s*[.、\s]\s*(?:外篇|外传|简介|作者说|通知|公告|致谢|后记|前言|序言|自序|代序|停更|更新说明|完结说明|人物设定|主角档案|人物档案|角色档案|作品相关)(?:$|[：:、，,.\-\s])"""
+    )
+
+    private val nonStoryTitleExcludeRegex = Regex(
+        """(?:番外|外篇|外传|特别篇|彩蛋|小剧场|主角档案|人物档案|角色档案|人物介绍|角色介绍|人物设定|作品相关|行会相关|国器信息|世界观|境界划分|等级划分|势力划分|势力分布|装备介绍|功法介绍|背景介绍|内容简介|转贴|作者的话|作者说|作者有话要说|上架感言|完本感言|完结感言|请假条?|求票|求月票|致谢|后记|前言|序言|自序|代序|题外话|通知|公告|卷末总结|新书发布|新书预告|停更|更新说明|完结说明|致读者|写作计划)"""
+    )
+
+    private val bareNonStoryTitleExcludeRegex = Regex(
+        """(?:^|[\s：:、，,.\-【(（])(?:简介|感言|单章|推书)(?:$|[\s：:、，,.\-】)）])"""
+    )
+
+    private val anchorUnsafeUnnumberedRegex = Regex(
+        """^(?:引子|楔子|序章|序幕|序曲|序|尾声|终章|前传|后传)(?:$|[：:、，,.\-].*)"""
+    )
+    private val anchorUnsafeSubtitleRegex = Regex(
+        """(?:^|[：:、，,.\-\s])(?:引子|楔子|序章|序幕|序曲|序|尾声|终章|前传|后传)$"""
+    )
+
     private val storyChapterPatterns = listOf(
         Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]"""),
-        Regex("""^[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节](?:$|[：:、，,.\-\s].*)"""),
+        leadingNumberedChapterRegex,
         Regex("""^(?:chapter|chap\.?|ch\.?)[0-9０-９]+""", RegexOption.IGNORE_CASE),
-        Regex("""^番(?:外)?[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+"""),
-        Regex("""^【[^】]{1,80}】[（(](?:第)?[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+(?:[-~—–至到][0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)?(?:[章节回篇话卷部节])?[）)](?:$|[：:、，,.\-].*)"""),
-        Regex("""^(?:楔子|序章|引子|序幕|终章|尾声)(?:$|[：:、，,.\-].*)""")
+        bracketedChapterRegex,
+        Regex("""^(?:楔子|序章|引子|序幕|序曲|终章|尾声)(?:$|[：:、，,.\-].*)""")
     )
 
     private val spacedStoryChapterPatterns = listOf(
         Regex("""^\s*[0-9０-９]{1,5}\s*[.、]\s*\S+"""),
         Regex("""^\s*[0-9０-９]{1,5}\s+(?![年月日])\S+"""),
-        Regex("""^\s*(?:chapter|chap\.?|ch\.?)\s*[0-9０-９]+""", RegexOption.IGNORE_CASE)
+        englishChapterRegex
     )
 }
 

@@ -8999,6 +8999,565 @@ class SourceEngineReaderContentProviderTest {
         }
     }
 
+    @Test
+    fun fullScopeCrossSourceRescuesBorderlineMarkWhileQuickScopeSkipsCrossSource() = runBlocking {
+        val baseStoryBody = (
+            "青云宗山脚雾气弥漫，林渊背着木箱沿着青石台阶走上外门广场，苏晴早已在碑亭等候多时。" +
+                "林渊说道：「师妹早。」苏晴笑道：「林渊师兄请先核对镜城港传讯玉牌。」两人步入传功殿。"
+            ).repeat(4)
+        val multiPovTailBody = (
+            "深夜细雨敲打着江南茶馆的木窗，我握紧掌心那枚旧铜钱听楼下说书人提起北境战事。" +
+                "我回忆起三年前雪夜里收到的一封密信，长巷石板路上突然响起急促马蹄声与巡夜火把声。" +
+                "茶馆掌柜送来热茶低声提醒夜深莫要出门，我微微点头却依然守在二楼窗前等待城门接应信号。"
+            ).repeat(3)
+        val chapterTitles = (1..24).map { idx -> "第${idx}章 正文" }
+        val fullTitle = "跨源复核全量救回书"
+        val fullAuthor = "测试作者"
+        val primaryFullUrl = "https://cs-rescue-a.example"
+        val altFullUrl = "https://cs-rescue-b.example"
+        val primaryFullSource = changduSource("跨源主源A", primaryFullUrl)
+        val altFullSource = changduSource("跨源备源B", altFullUrl)
+        fun htmlForChapter(index: Int): String {
+            if (index >= 23) return "<html><body><div id=\"content\">第${index}章，$multiPovTailBody</div></body></html>"
+            val p2 = "第${index}节，陈迹与老耳朵站在船舷旁说起镜城港，凭姨在艉楼里斟茶，宁姚和陈平安御剑掠过海雾。"
+            return "<html><body><div id=\"content\">第${index}章，$baseStoryBody\n$p2</div></body></html>"
+        }
+        val fullFixtures = customCatalogFixture(primaryFullUrl, fullTitle, fullAuthor, chapterTitles) { index, _ ->
+            htmlForChapter(index)
+        } + customCatalogFixture(altFullUrl, fullTitle, fullAuthor, chapterTitles) { index, _ ->
+            htmlForChapter(index)
+        }
+        val fullFetchedUrls = Collections.synchronizedList(ArrayList<String>())
+        val fullEngine = LegadoSourceEngine(MapFetcher(fullFixtures, onFetch = fullFetchedUrls::add))
+        val fullSearchFetcher = OkHttpSourceEngineFetcher(5_000, 5_000, callFactory = { req -> FixtureCall(req, fullFixtures) })
+        val fullCacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-cs-full").toFile()
+        val fullQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage())
+        val fullProvider = SourceEngineReaderContentProvider(
+            searchEngineFetcher = fullSearchFetcher,
+            engine = fullEngine,
+            searchEngine = LegadoSourceEngine(fetcher = fullSearchFetcher),
+            detailProbeEngine = fullEngine,
+            sourceProvider = { listOf(primaryFullSource, altFullSource) },
+            sourceFinder = { url -> listOf(primaryFullSource, altFullSource).first { it.sourceUrl == url } },
+            sourceQualityRouter = fullQualityRouter,
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { fullCacheRoot } },
+            v8Validator = { request: V8SourceRunRequest ->
+                val targets = request.markableChapterIndexes.orEmpty().toSortedSet()
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    val borderlineWrong = idx in 22..23
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = if (borderlineWrong) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                        confidence = if (borderlineWrong) 0.78 else 0.92,
+                        qualityType = null,
+                        suggestionState = if (borderlineWrong) {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.POLLUTED_SUFFIX
+                        } else {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.NORMAL
+                        },
+                        action = if (borderlineWrong) {
+                            com.ldp.reader.sourceengine.content.v8.V8CleanAction.MARK_ONLY
+                        } else {
+                            com.ldp.reader.sourceengine.content.v8.V8CleanAction.KEEP
+                        },
+                        reasons = listOf("v8 test borderline=$borderlineWrong")
+                    )
+                }
+                V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+            }
+        )
+        val fullPrimaryBook = sourceBook(primaryFullSource, fullTitle, fullAuthor, chapterTitles.last())
+        val fullRouteId = SourceEngineBookRoute.bookId(fullPrimaryBook)
+        val fullCollBook = CollBookBean().apply {
+            set_id("source_engine_shelf_cs-full-rescue")
+            this.title = fullTitle
+            this.author = fullAuthor
+        }
+        val fullTierFolder = java.io.File(testBookCacheFolderPath(fullCollBook.get_id()))
+        fullTierFolder.deleteRecursively()
+
+        try {
+            // Pre-populate both primary and alt sources into the tier waterfall before running FULL V8
+            fullProvider.prepareBookContentTierResult(
+                fullRouteId,
+                fullCollBook,
+                persist = true,
+                triggerV8 = false,
+                requestPriority = SourceRequestPriority.FOREGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+            fullFetchedUrls.clear()
+            fullProvider.prepareBookContentTierResult(
+                fullRouteId,
+                fullCollBook,
+                persist = true,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+
+            val fullDisplayChapters = chapterTitles.mapIndexed { offset, title ->
+                val chapter = SourceChapter(primaryFullSource, fullPrimaryBook, offset, title, "$primaryFullUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(chapter)
+                    this.title = title
+                }
+            }
+            withTimeout(15_000L) {
+                while (true) {
+                    val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(fullDisplayChapters)
+                    if (stats.matched > 0 && fullDisplayChapters[23].sourceIntegrityState == V8ChapterMarkState.NORMAL.name) {
+                        break
+                    }
+                    delay(20L)
+                }
+            }
+            assertEquals(V8ChapterMarkState.NORMAL.name, fullDisplayChapters[23].sourceIntegrityState)
+            assertTrue(
+                "Expected alternate chapter 24 fetched for FULL-scope cross-source verification, fetched=$fullFetchedUrls",
+                fullFetchedUrls.any { it.startsWith("$altFullUrl/book/1/24.html") }
+            )
+        } finally {
+            fullProvider.cancelV8ValidationForBook(fullRouteId, fullCollBook, "test-finished")
+            fullCacheRoot.deleteRecursively()
+            fullTierFolder.deleteRecursively()
+        }
+
+        // Part 2: QUICK scope (READING_LIGHT) must NOT invoke cross-source fetches or rescue borderline mark
+        val quickTitle = "跨源快速模式跳过书"
+        val quickAuthor = "测试作者"
+        val primaryQuickUrl = "https://cs-quick-a.example"
+        val altQuickUrl = "https://cs-quick-b.example"
+        val primaryQuickSource = changduSource("快速主源A", primaryQuickUrl)
+        val altQuickSource = changduSource("快速备源B", altQuickUrl)
+        val quickFixtures = customCatalogFixture(primaryQuickUrl, quickTitle, quickAuthor, chapterTitles) { index, _ ->
+            htmlForChapter(index)
+        } + customCatalogFixture(altQuickUrl, quickTitle, quickAuthor, chapterTitles) { index, _ ->
+            htmlForChapter(index)
+        }
+        val quickFetchedUrls = Collections.synchronizedList(ArrayList<String>())
+        val quickEngine = LegadoSourceEngine(MapFetcher(quickFixtures, onFetch = quickFetchedUrls::add))
+        val quickSearchFetcher = OkHttpSourceEngineFetcher(5_000, 5_000, callFactory = { req -> FixtureCall(req, quickFixtures) })
+        val quickCacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-cs-quick").toFile()
+        val quickValidatorCount = AtomicInteger(0)
+        val quickProvider = SourceEngineReaderContentProvider(
+            searchEngineFetcher = quickSearchFetcher,
+            engine = quickEngine,
+            searchEngine = LegadoSourceEngine(fetcher = quickSearchFetcher),
+            detailProbeEngine = quickEngine,
+            sourceProvider = { listOf(primaryQuickSource, altQuickSource) },
+            sourceFinder = { url -> listOf(primaryQuickSource, altQuickSource).first { it.sourceUrl == url } },
+            sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { quickCacheRoot } },
+            v8Validator = { request: V8SourceRunRequest ->
+                quickValidatorCount.incrementAndGet()
+                val targets = request.markableChapterIndexes.orEmpty().toSortedSet()
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    val borderlineWrong = idx == 23
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = if (borderlineWrong) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                        confidence = if (borderlineWrong) 0.78 else 0.92,
+                        qualityType = null,
+                        suggestionState = if (borderlineWrong) {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.POLLUTED_SUFFIX
+                        } else {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.NORMAL
+                        },
+                        action = if (borderlineWrong) {
+                            com.ldp.reader.sourceengine.content.v8.V8CleanAction.MARK_ONLY
+                        } else {
+                            com.ldp.reader.sourceengine.content.v8.V8CleanAction.KEEP
+                        },
+                        reasons = listOf("v8 quick test")
+                    )
+                }
+                V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+            }
+        )
+        val quickPrimaryBook = sourceBook(primaryQuickSource, quickTitle, quickAuthor, chapterTitles.last())
+        val quickRouteId = SourceEngineBookRoute.bookId(quickPrimaryBook)
+        val quickCollBook = CollBookBean().apply {
+            set_id("source_engine_shelf_cs-quick-skip")
+            this.title = quickTitle
+            this.author = quickAuthor
+        }
+        val quickTierFolder = java.io.File(testBookCacheFolderPath(quickCollBook.get_id()))
+        quickTierFolder.deleteRecursively()
+
+        try {
+            quickProvider.prepareBookContentTierResult(
+                quickRouteId,
+                quickCollBook,
+                persist = true,
+                triggerV8 = false,
+                requestPriority = SourceRequestPriority.FOREGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+            quickFetchedUrls.clear()
+            quickProvider.prepareBookContentTierResult(
+                quickRouteId,
+                quickCollBook,
+                persist = true,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.READING_LIGHT
+            )
+            val quickDisplayChapters = chapterTitles.mapIndexed { offset, title ->
+                val chapter = SourceChapter(primaryQuickSource, quickPrimaryBook, offset, title, "$primaryQuickUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(chapter)
+                    this.title = title
+                }
+            }
+            withTimeout(15_000L) {
+                while (true) {
+                    val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(quickDisplayChapters)
+                    if (quickValidatorCount.get() > 0 && stats.matched > 0) break
+                    delay(20L)
+                }
+            }
+            assertEquals(V8ChapterMarkState.WRONG.name, quickDisplayChapters[23].sourceIntegrityState)
+            assertFalse(
+                "QUICK scope must NOT fetch alternate chapter 24 for cross-source verification, fetched=$quickFetchedUrls",
+                quickFetchedUrls.any { it.startsWith("$altQuickUrl/book/1/24.html") }
+            )
+        } finally {
+            quickProvider.cancelV8ValidationForBook(quickRouteId, quickCollBook, "test-finished")
+            quickCacheRoot.deleteRecursively()
+            quickTierFolder.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun fullScopeCrossSourceTimeoutIsIsolatedAndDoesNotBlockValidationPersistence() = runBlocking {
+        val storyBody = (
+            "青云宗山脚雾气弥漫，林渊背着木箱沿着青石台阶走上外门广场，苏晴早已在碑亭等候多时。" +
+                "林渊说道：「师妹早。」苏晴笑道：「林渊师兄请先核对镜城港传讯玉牌。」两人步入传功殿。"
+            ).repeat(5)
+        val chapterTitles = (1..24).map { idx -> "第${idx}章 正文" }
+        val title = "跨源超时隔离书"
+        val author = "测试作者"
+        val primaryUrl = "https://cs-timeout-a.example"
+        val altUrl = "https://cs-timeout-b.example"
+        val primarySource = changduSource("超时主源A", primaryUrl)
+        val altSource = changduSource("超时备源B", altUrl)
+        val fixtures = customCatalogFixture(primaryUrl, title, author, chapterTitles) { idx, _ ->
+            val p2 = "第${idx}节，陈迹与老耳朵站在船舷旁说起镜城港，凭姨在艉楼里斟茶，宁姚和陈平安御剑掠过海雾。"
+            "<html><body><div id=\"content\">第${idx}章，$storyBody\n$p2</div></body></html>"
+        } + customCatalogFixture(altUrl, title, author, chapterTitles) { idx, _ ->
+            val p2 = "第${idx}节，陈迹与老耳朵站在船舷旁说起镜城港，凭姨在艉楼里斟茶，宁姚和陈平安御剑掠过海雾。"
+            "<html><body><div id=\"content\">第${idx}章，$storyBody\n$p2</div></body></html>"
+        }
+        val slowEngine = LegadoSourceEngine(
+            MapFetcher(
+                responses = fixtures,
+                exactDelays = mapOf("$altUrl/book/1/24.html" to 6_000L)
+            )
+        )
+        val searchFetcher = OkHttpSourceEngineFetcher(5_000, 5_000, callFactory = { req -> FixtureCall(req, fixtures) })
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-cs-timeout").toFile()
+        val provider = SourceEngineReaderContentProvider(
+            searchEngineFetcher = searchFetcher,
+            engine = slowEngine,
+            searchEngine = LegadoSourceEngine(fetcher = searchFetcher),
+            detailProbeEngine = slowEngine,
+            sourceProvider = { listOf(primarySource, altSource) },
+            sourceFinder = { url -> listOf(primarySource, altSource).first { it.sourceUrl == url } },
+            sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+            v8Validator = { request: V8SourceRunRequest ->
+                val targets = request.markableChapterIndexes.orEmpty().toSortedSet()
+                println("DBG_VALIDATOR source=${request.sourceKey} chapters=${request.chapters.size} ctx=${request.contextChapterIndexes.size} targets=$targets")
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    val isTailWrong = idx in 22..23
+                    val borderlineWrong = idx == 23
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = if (isTailWrong) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                        confidence = if (borderlineWrong) 0.78 else 0.95,
+                        qualityType = null,
+                        suggestionState = if (isTailWrong) {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.POLLUTED_SUFFIX
+                        } else {
+                            com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.NORMAL
+                        },
+                        action = if (isTailWrong) {
+                            com.ldp.reader.sourceengine.content.v8.V8CleanAction.MARK_ONLY
+                        } else {
+                            com.ldp.reader.sourceengine.content.v8.V8CleanAction.KEEP
+                        },
+                        reasons = listOf("v8 timeout test")
+                    )
+                }
+                V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+            }
+        )
+        val primaryBook = sourceBook(primarySource, title, author, chapterTitles.last())
+        val routeId = SourceEngineBookRoute.bookId(primaryBook)
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_cs-timeout")
+            this.title = title
+            this.author = author
+        }
+        val tierFolder = java.io.File(testBookCacheFolderPath(collBook.get_id()))
+        tierFolder.deleteRecursively()
+
+        try {
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = true,
+                triggerV8 = false,
+                requestPriority = SourceRequestPriority.FOREGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = true,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+            val displayChapters = chapterTitles.mapIndexed { offset, chTitle ->
+                val chapter = SourceChapter(primarySource, primaryBook, offset, chTitle, "$primaryUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(chapter)
+                    this.title = chTitle
+                }
+            }
+            withTimeout(15_000L) {
+                while (true) {
+                    val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+                    if (stats.matched > 0) break
+                    delay(20L)
+                }
+            }
+            // Must finish despite 6s alt delay (>4s timeout) and persist original mark cleanly
+            assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[23].sourceIntegrityState)
+        } finally {
+            provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+            cacheRoot.deleteRecursively()
+            tierFolder.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun crossSourceUpgradeToWrongRequiresTitleOrNumberAlignmentWhileRescueAllowsMisalignedToc() = runBlocking {
+        fun genuineProse(index: Int): String = (
+            "第${index}章，清晨雾气弥漫青云宗山脚，林渊背着木箱沿青石台阶登上外门广场，苏晴早已在碑亭前等候多时。" +
+                "林渊说道：「苏晴师妹早，青州城护山大阵已然开启。」苏晴点头笑道：「林渊师兄请先过目九霄剑诀与焚天灵剑阵图。」" +
+                "陈迹说道：「镜城港今夜潮声稳妥，老耳朵和凭姨已在艉楼备好茶水，宁姚与陈平安也已抵达玄剑门。」"
+            ).repeat(3)
+
+        val foreignUrbanProse = (
+            "顾沉舟推开华尔街盛世集团顶层办公室的玻璃门，财务总监陆景琛正盯着纳斯达克大屏上的实时波动。" +
+                "这轮针对海外半导体公司的跨境恶意并购协议已经送达董事会，首席执行官必须在服务器防火墙关闭前完成股权交割，" +
+                "加密货币冷钱包里的两亿美元保证金正通过私人飞机航线调拨至离岸清算银行。"
+            ).repeat(3)
+
+        fun multiPovGenuineProse(): String = (
+            "夜潮漫过镜城港石阶，陈迹收起铜哨望向码头栈桥，老耳朵拎着风灯走下石阶。" +
+                "与此同时青云宗后山灵脉微震，林渊与苏晴并肩守在护山大阵阵眼，凭姨与宁姚、陈平安遥遥传讯，" +
+                "玄剑门众位师兄仍在灯下梳理古卷，只等黎明潮声一响便启程渡海。"
+            ).repeat(3)
+
+        suspend fun runAlignmentScenario(
+            scenarioId: String,
+            primaryTitles: List<String>,
+            altTitles: List<String>,
+            primaryBodyForChapter: (Int) -> String,
+            altBodyForChapter: (Int) -> String,
+            suspectIndexes: Set<Int>,
+            waitUntilReady: (List<BookChapterBean>) -> Boolean,
+            verify: (List<BookChapterBean>, List<String>, String) -> Unit
+        ) {
+            val title = "跨源目录对齐测试_$scenarioId"
+            val author = "测试作者"
+            val primaryUrl = "https://cs-align-a-$scenarioId.example"
+            val altUrl = "https://cs-align-b-$scenarioId.example"
+            val primarySource = changduSource("对齐主源_$scenarioId", primaryUrl)
+            val altSource = changduSource("对齐备源_$scenarioId", altUrl)
+            val fixtures = customCatalogFixture(primaryUrl, title, author, primaryTitles) { index, _ ->
+                "<html><body><div id=\"content\">${primaryBodyForChapter(index)}</div></body></html>"
+            } + customCatalogFixture(altUrl, title, author, altTitles) { index, _ ->
+                "<html><body><div id=\"content\">${altBodyForChapter(index)}</div></body></html>"
+            }
+            val fetchedUrls = Collections.synchronizedList(ArrayList<String>())
+            val engine = LegadoSourceEngine(MapFetcher(fixtures, onFetch = fetchedUrls::add))
+            val searchFetcher = OkHttpSourceEngineFetcher(5_000, 5_000, callFactory = { req -> FixtureCall(req, fixtures) })
+            val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-cs-align-$scenarioId").toFile()
+            val provider = SourceEngineReaderContentProvider(
+                searchEngineFetcher = searchFetcher,
+                engine = engine,
+                searchEngine = LegadoSourceEngine(fetcher = searchFetcher),
+                detailProbeEngine = engine,
+                sourceProvider = { listOf(primarySource, altSource) },
+                sourceFinder = { url -> listOf(primarySource, altSource).first { it.sourceUrl == url } },
+                sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
+                bookCacheFolderPath = ::testBookCacheFolderPath,
+                wrongChapterAnalysisEnabled = { true },
+                v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+                v8Validator = { request: V8SourceRunRequest ->
+                    val targets = request.markableChapterIndexes.orEmpty().toSortedSet()
+                    val titlesByIndex = request.chapters.associateBy { it.index }
+                    val marks = targets.map { idx ->
+                        val isSuspect = idx in suspectIndexes
+                        V8ChapterMarkResult(
+                            chapterIndex = idx,
+                            chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                            state = if (isSuspect) V8ChapterMarkState.INCONCLUSIVE else V8ChapterMarkState.NORMAL,
+                            confidence = if (isSuspect) 0.72 else 0.92,
+                            qualityType = null,
+                            suggestionState = if (isSuspect) {
+                                com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.UNCERTAIN
+                            } else {
+                                com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType.NORMAL
+                            },
+                            action = if (isSuspect) {
+                                com.ldp.reader.sourceengine.content.v8.V8CleanAction.MARK_ONLY
+                            } else {
+                                com.ldp.reader.sourceengine.content.v8.V8CleanAction.KEEP
+                            },
+                            reasons = listOf("v8 suspect=$isSuspect")
+                        )
+                    }
+                    V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+                }
+            )
+            val primaryBook = sourceBook(primarySource, title, author, primaryTitles.last())
+            val routeId = SourceEngineBookRoute.bookId(primaryBook)
+            val collBook = CollBookBean().apply {
+                set_id("source_engine_shelf_cs-align-$scenarioId")
+                this.title = title
+                this.author = author
+            }
+            val tierFolder = java.io.File(testBookCacheFolderPath(collBook.get_id()))
+            tierFolder.deleteRecursively()
+
+            try {
+                provider.prepareBookContentTierResult(
+                    routeId,
+                    collBook,
+                    persist = true,
+                    triggerV8 = false,
+                    requestPriority = SourceRequestPriority.FOREGROUND,
+                    mode = SourceContentTierMode.FULL
+                )
+                fetchedUrls.clear()
+                provider.prepareBookContentTierResult(
+                    routeId,
+                    collBook,
+                    persist = true,
+                    triggerV8 = true,
+                    requestPriority = SourceRequestPriority.BACKGROUND,
+                    mode = SourceContentTierMode.FULL
+                )
+                val displayChapters = primaryTitles.mapIndexed { offset, chTitle ->
+                    val chapter = SourceChapter(primarySource, primaryBook, offset, chTitle, "$primaryUrl/book/1/${offset + 1}.html")
+                    BookChapterBean().apply {
+                        link = SourceEngineBookRoute.chapterId(chapter)
+                        this.title = chTitle
+                    }
+                }
+                try {
+                    withTimeout(15_000L) {
+                        while (true) {
+                            val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+                            if (stats.matched > 0 && waitUntilReady(displayChapters)) {
+                                break
+                            }
+                            delay(20L)
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    val lastStats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+                    val tailStates = displayChapters.takeLast(4).map { it.title to it.sourceIntegrityState }
+                    throw AssertionError(
+                        "Scenario '$scenarioId' timed out: matched=${lastStats.matched}, tailStates=$tailStates, fetchedUrls=$fetchedUrls",
+                        e
+                    )
+                }
+                verify(displayChapters, fetchedUrls, altUrl)
+            } finally {
+                provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+                cacheRoot.deleteRecursively()
+                tierFolder.deleteRecursively()
+            }
+        }
+
+        val primaryTitles = (1..23).map { "第${it}章 正文${it}" } + "第24章 决战"
+
+        // Case A: misaligned alt TOC ("第20章 海雾旧事" at idx 23, no 第24章 in alt) MUST NOT upgrade SUSPECT -> WRONG;
+        // sentinel aligned SUSPECT at idx 22 rescues to NORMAL in the same cross-source pass.
+        runAlignmentScenario(
+            scenarioId = "misaligned-no-wrong-upgrade",
+            primaryTitles = primaryTitles,
+            altTitles = (1..23).map { "第${it}章 正文${it}" } + "第20章 海雾旧事",
+            primaryBodyForChapter = { idx -> if (idx == 24) foreignUrbanProse else genuineProse(idx) },
+            altBodyForChapter = { idx -> genuineProse(idx) },
+            suspectIndexes = setOf(22, 23),
+            waitUntilReady = { chapters -> chapters[22].sourceIntegrityState == V8ChapterMarkState.NORMAL.name },
+            verify = { chapters, fetched, altUrl ->
+                assertEquals(V8ChapterMarkState.NORMAL.name, chapters[22].sourceIntegrityState)
+                assertEquals(V8ChapterMarkState.INCONCLUSIVE.name, chapters[23].sourceIntegrityState)
+                assertTrue(
+                    "Expected fallback raw-index alt chapter fetch in Case A, fetched=$fetched",
+                    fetched.any { it.startsWith("$altUrl/book/1/24.html") }
+                )
+            }
+        )
+
+        // Case B: aligned ordinal/title ("第24章 决战") shifted to raw index 21 (22.html) upgrades SUSPECT -> WRONG.
+        runAlignmentScenario(
+            scenarioId = "shifted-ordinal-wrong-upgrade",
+            primaryTitles = primaryTitles,
+            altTitles = (1..21).map { "第${it}章 正文${it}" } + "第24章 决战",
+            primaryBodyForChapter = { idx -> if (idx == 24) foreignUrbanProse else genuineProse(idx) },
+            altBodyForChapter = { idx -> if (idx == 22) genuineProse(24) else genuineProse(idx) },
+            suspectIndexes = setOf(23),
+            waitUntilReady = { chapters -> chapters[23].sourceIntegrityState == V8ChapterMarkState.WRONG.name },
+            verify = { chapters, fetched, altUrl ->
+                assertEquals(V8ChapterMarkState.WRONG.name, chapters[23].sourceIntegrityState)
+                assertTrue(
+                    "Expected aligned shifted alt chapter 22.html fetch in Case B, fetched=$fetched",
+                    fetched.any { it.startsWith("$altUrl/book/1/22.html") }
+                )
+            }
+        )
+
+        // Case C: misaligned alt TOC ("第23章 海雾渐散" at idx 23 vs "第24章 决战") still rescues genuine matching chapter -> NORMAL.
+        runAlignmentScenario(
+            scenarioId = "misaligned-genuine-rescue",
+            primaryTitles = primaryTitles,
+            altTitles = (1..22).map { "第${it}章 正文${it}" } + listOf("序章 海雾初起", "第23章 海雾渐散"),
+            primaryBodyForChapter = { idx -> if (idx == 24) multiPovGenuineProse() else genuineProse(idx) },
+            altBodyForChapter = { idx -> if (idx == 24) multiPovGenuineProse() else genuineProse(idx) },
+            suspectIndexes = setOf(23),
+            waitUntilReady = { chapters -> chapters[23].sourceIntegrityState == V8ChapterMarkState.NORMAL.name },
+            verify = { chapters, fetched, altUrl ->
+                assertEquals(V8ChapterMarkState.NORMAL.name, chapters[23].sourceIntegrityState)
+                assertTrue(
+                    "Expected alt chapter 24.html fetch in Case C, fetched=$fetched",
+                    fetched.any { it.startsWith("$altUrl/book/1/24.html") }
+                )
+            }
+        )
+    }
+
     private fun changduSource(): BookSource {
         return changduSource("55读书", "https://www.changduzw.com#未月十八repair")
     }

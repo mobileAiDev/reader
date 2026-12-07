@@ -540,6 +540,157 @@ class V8SourceChapterValidatorTest {
         assertEquals("expected ch9 WRONG, got $mark9", V8ChapterMarkState.WRONG, mark9.state)
     }
 
+    @Test
+    fun bridgedRerunPreservesWrongToSuspectDowngradeOnIsolatedChapterWhilePromotingInsideSustainedBadTail() {
+        val book = bookChapters()
+        val refAngles = doubleArrayOf(0.30, 0.42, 0.54, 0.36, 0.48)
+        val bandSemanticModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = ArrayList<String>()
+                val chapterIndexes = ArrayList<Int>()
+                val refVectors = ArrayList<V8SparseVector>()
+                fun vec(text: String, refIdx: Int?): V8SparseVector {
+                    val angle = when {
+                        text.contains("FOREIGN_END_MARKER") -> 1.65
+                        text.contains("TARGET_BAND_MARKER") -> 1.05
+                        refIdx != null -> refAngles[refIdx % refAngles.size]
+                        else -> 0.42
+                    }
+                    return mapOf("d0" to kotlin.math.cos(angle), "d1" to kotlin.math.sin(angle))
+                }
+                referenceTexts.forEachIndexed { chIdx, ref ->
+                    v8SlidingWindows(ref.take(5_000), config.windowSize, config.windowStride, config.minWindowChars).forEach { w ->
+                        windows.add(w)
+                        chapterIndexes.add(chIdx)
+                        refVectors.add(vec(w, chIdx))
+                    }
+                }
+                val idf = v8BuildIdf(
+                    windows + v8SlidingWindows(currentText.take(2_800), config.windowSize, config.windowStride, config.minWindowChars),
+                    config
+                )
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = refVectors,
+                    idf = idf,
+                    vectorizer = { w -> vec(w, null) },
+                    config = config,
+                    referenceWindowChapterIndexes = chapterIndexes.toIntArray()
+                )
+            }
+        }
+        val testValidator = V8SourceChapterValidator(
+            semanticModel = bandSemanticModel,
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12,
+                maxFutureChapters = 0,
+                minDualWrongSemanticMedian = 0.45
+            )
+        )
+        val sharedPlainScene = "窗纸微温，檐角滴水，茶盏泛黄。"
+        fun ownBaseChapter(seed: Int): String =
+            book[seed % book.size].joinToString("\n") + "\n" +
+                sharedPlainScene + "\n" +
+                richUniqueProse(offset = seed * 11, count = 16, castLead = "顾南衣", foreign = false)
+
+        // Chapters 5 & 6 cleanly bridge associated character "苏晚舟" via protagonist "顾南衣".
+        val bridgeCleanA = ownBaseChapter(5) + "\n" +
+            ("顾南衣看向前方说道：「苏晚舟你先去查看药库。」苏晚舟笑道：「顾南衣师兄放心，苏晚舟这就前往。」").repeat(3)
+        val bridgeCleanB = ownBaseChapter(6) + "\n" +
+            ("顾南衣在长廊停步对苏晚舟说道：「小心伏兵。」苏晚舟点头道：「苏晚舟早已备好信号。」").repeat(3)
+
+        // Target chapter 8 omits base cast and shares zero WorldFingerprint terms with refs. Block 0 (~210 chars) carries
+        // TARGET_BAND_MARKER (1/4 windows low semantic -> prefixBelongs=false, semanticLowRatio=0.25, semanticMedian=0.99);
+        // remaining ~600 chars carry 3 clean semantic windows + bridged associate "苏晚舟" + ordinary 4-char overlaps:
+        // Pass 1 (castZeroRel=1, logit~4.2) -> WRONG_CONFIRMED; Pass 2 (bridged 苏晚舟, logit~2.0 -> prob~0.88) -> SUSPECT!
+        val bridgedSuspectBody = buildString {
+            append("TARGET_BAND_MARKER 檐角滴水。寒夜霜风掠过荒凉戈壁，孤零零的泥墙外只剩干枯荆棘在沙地上来回滚动，")
+            append("牧羊人熄灭炭盆里的最后一点火星，把羊皮袄裹紧肩头，仰望阴沉天幕下迟迟不肯消散的浓云与远山雪线，")
+            append("远处砂砾被风卷起敲打着残破木栅，几只寒鸦掠过灰白地平线渐渐消失在低垂暮霭深处，")
+            append("狂风呼啸着越过干涸盐沼，将残存的枯叶吹散到荒原尽头。")
+            append("\n窗纸微温。苏晚舟把干瘪的水囊系回腰间，沿着龟裂河床缓缓向北行进，沿途只见风蚀砾石与废弃驼铃，")
+            append("干燥的北风吹散沙丘表面的足印，远方干涸盐沼泛着惨淡微光，仿佛千万片碎裂云母散落在无人荒原之间，")
+            append("行囊角落里那半枚旧木牌随步伐轻轻晃动，提醒他尽快赶在落日前穿过前方那片无人沙梁。")
+            append("\n茶盏泛黄。荒草掩映的旧磨坊内积满尘埃，苏晚舟拨开蛛网检查木门插销，又仔细辨认石槽边缘留下的干涸印记，")
+            append("暮色逐渐合拢四野，旅人坐在石坎旁掰开半块麦饼，静待夜风平息后继续赶路前往下一处干涸渡槽，")
+            append("夜凉如水，远处沙丘轮廓在星光下静静起伏，风声穿行废墟之间发出低沉呜咽，旅人重新背起行囊踏上北行古路，")
+            append("微弱星辉洒落在斑驳墙垣与裂石之间，苏晚舟借着天边清冷微光辨明方向，一步一步走入苍茫夜色深处。")
+        }
+
+        val foreignTail = (0..3).map { k ->
+            buildString {
+                repeat(4) { lineIdx ->
+                    append("FOREIGN_END_MARKER ")
+                    append(richUniqueProse(offset = 5_000 + k * 700 + lineIdx * 90, count = 6, castLead = "韩砚", foreign = true))
+                    append("\n")
+                }
+            }
+        }
+
+        val isolatedChapters = (0..15).map { idx ->
+            val content = when (idx) {
+                5 -> bridgeCleanA
+                6 -> bridgeCleanB
+                11 -> bridgedSuspectBody
+                else -> ownBaseChapter(idx)
+            }
+            V8ChapterInput(idx, "第${idx + 1}章", content)
+        }
+        val isolatedResult = testValidator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-bridge-suspect-isolated",
+                chapters = isolatedChapters,
+                markableChapterIndexes = (5..15).toSet(),
+                contextChapterIndexes = setOf(0, 1, 2, 3, 4)
+            )
+        )
+        val isolatedMark11 = isolatedResult.marks.single { it.chapterIndex == 11 }
+        assertEquals("Expected isolated bridged chapter 11 downgraded WRONG -> INCONCLUSIVE, got=$isolatedMark11", V8ChapterMarkState.INCONCLUSIVE, isolatedMark11.state)
+        assertEquals(V8NovelStateOutputType.UNCERTAIN, isolatedMark11.suggestionState)
+        assertTrue("Expected v8 castBridged=true reason on ch11, got=${isolatedMark11.reasons}", isolatedMark11.reasons.any { it.contains("castBridged=true") })
+
+        val badTailChapters = (0..15).map { idx ->
+            val content = when {
+                idx == 5 -> bridgeCleanA
+                idx == 6 -> bridgeCleanB
+                idx == 11 -> bridgedSuspectBody
+                idx >= 12 -> foreignTail[idx - 12]
+                else -> ownBaseChapter(idx)
+            }
+            V8ChapterInput(idx, "第${idx + 1}章", content)
+        }
+        val badTailResult = testValidator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-bridge-suspect-badtail",
+                chapters = badTailChapters,
+                markableChapterIndexes = (5..15).toSet(),
+                contextChapterIndexes = setOf(0, 1, 2, 3, 4)
+            )
+        )
+        val badTailMark11 = badTailResult.marks.single { it.chapterIndex == 11 }
+        val tailSummary = badTailResult.marks.map { "${it.chapterIndex}:${it.state}:${it.reasons.firstOrNull().orEmpty()}" }
+        assertEquals(
+            "Expected bridged SUSPECT ch11 inside sustained bad tail 11..15 still promoted to WRONG, boundary=${badTailResult.firstBadTailOrdinal}, marks=$tailSummary, ch11=$badTailMark11",
+            V8ChapterMarkState.WRONG,
+            badTailMark11.state
+        )
+    }
+
     private fun nonRepeatingProse(seed: Int, sentenceCount: Int): String {
         val lexicon = "春夏秋冬风雨雷电霜雪雾露云霞虹霓日月星辰天地玄黄宇宙洪荒山川湖海江河溪涧松竹梅兰菊荷桃李梧桐杨柳" +
             "琴棋书画诗酒花茶剑戟刀枪弓矢矛盾钟鼓磬瑟笙箫笛筝青红紫绿蓝白黑灰金银铜铁玉石琉璃琥珀玛瑙翡翠" +

@@ -162,27 +162,6 @@ class V8TailBoundarySelectorTest {
         assertEquals(V8ChapterMarkState.NORMAL, stable.single { mark -> mark.chapterIndex == 32 }.state)
     }
 
-    private fun mark(
-        index: Int,
-        state: V8ChapterMarkState,
-        confidence: Double = 0.9
-    ): V8ChapterMarkResult {
-        return V8ChapterMarkResult(
-            chapterIndex = index,
-            chapterTitle = "Chapter ${index + 1}",
-            state = state,
-            confidence = confidence,
-            qualityType = null,
-            suggestionState = if (state == V8ChapterMarkState.WRONG) {
-                V8NovelStateOutputType.POLLUTED_SUFFIX
-            } else {
-                V8NovelStateOutputType.NORMAL
-            },
-            action = if (state == V8ChapterMarkState.WRONG) V8CleanAction.MARK_ONLY else V8CleanAction.KEEP,
-            reasons = emptyList()
-        )
-    }
-
     @Test
     fun promotesWholeChapterForeignSuspectWhenSustainedInTailCluster() {
         val marks = (0..5).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
@@ -318,6 +297,57 @@ class V8TailBoundarySelectorTest {
         assertEquals(recoveredMarks, recoveredExtrapolated)
     }
 
+    @Test
+    fun allowsOneNonRiskInconclusiveInCleanGuardWhenRiskCountIsZero() {
+        val marks = (0..4).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            listOf(genericInconclusive(5)) +
+            (6..8).map { idx -> mark(idx, V8ChapterMarkState.WRONG) }
+
+        val stable = V8TailBoundarySelector.stabilize(marks)
+        assertEquals(7, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 6 }.state)
+    }
+
+    @Test
+    fun promotesDualSalientHoleWhileNotPromotingSoloDualWorldHoleInsideTailCluster() {
+        val guard = (5..10).map { index ->
+            mark(index, V8ChapterMarkState.NORMAL, reasons = listOf(V8TailBoundarySelector.OWN_CAST_CLEAN_REASON))
+        }
+        val tail = listOf(
+            tailClusterSuspect(11),
+            mark(12, V8ChapterMarkState.NORMAL, reasons = listOf(V8TailBoundarySelector.DUAL_SALIENT_BAD_TAIL_REASON)),
+            mark(13, V8ChapterMarkState.NORMAL, reasons = listOf(V8TailBoundarySelector.DUAL_WORLD_BAD_TAIL_REASON)),
+            tailClusterSuspect(14)
+        )
+        val stable = V8TailBoundarySelector.stabilize(guard + tail)
+
+        assertEquals(11, V8TailBoundarySelector.firstCredibleBadTailIndex(stable))
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 12 }.state)
+        assertEquals(V8ChapterMarkState.NORMAL, stable.single { it.chapterIndex == 13 }.state)
+    }
+
+    private fun mark(
+        index: Int,
+        state: V8ChapterMarkState,
+        confidence: Double = 0.9,
+        reasons: List<String> = emptyList()
+    ): V8ChapterMarkResult {
+        return V8ChapterMarkResult(
+            chapterIndex = index,
+            chapterTitle = "Chapter ${index + 1}",
+            state = state,
+            confidence = confidence,
+            qualityType = null,
+            suggestionState = if (state == V8ChapterMarkState.WRONG) {
+                V8NovelStateOutputType.POLLUTED_SUFFIX
+            } else {
+                V8NovelStateOutputType.NORMAL
+            },
+            action = if (state == V8ChapterMarkState.WRONG) V8CleanAction.MARK_ONLY else V8CleanAction.KEEP,
+            reasons = reasons
+        )
+    }
+
     private fun tailClusterSuspect(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,
@@ -328,6 +358,18 @@ class V8TailBoundarySelectorTest {
                 "v8 confidence=0.3800 ms=10"
             )
         )
+    }
+
+    @Test
+    fun stabilizesIsolatedCrossSourceConfirmedWrongWithoutDowngradingToInconclusive() {
+        val marks = (0..10).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            listOf(
+                mark(11, V8ChapterMarkState.WRONG).copy(
+                    reasons = listOf("v8 suspect", "cross_source=CONFIRMED_WRONG(book_cast_mismatch)")
+                )
+            )
+        val stable = V8TailBoundarySelector.stabilize(marks)
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 11 }.state)
     }
 
     private fun genericInconclusive(index: Int): V8ChapterMarkResult {

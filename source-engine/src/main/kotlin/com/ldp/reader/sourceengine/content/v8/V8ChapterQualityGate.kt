@@ -138,6 +138,10 @@ class V8ChapterQualityGate {
         )
     }
 
+    fun isAuthorNoteOrMetaChapter(title: String, body: String): Boolean {
+        return Companion.isAuthorNoteOrMetaChapter(title, body)
+    }
+
     private fun classifyChapter(
         title: String,
         cleanText: String,
@@ -145,6 +149,8 @@ class V8ChapterQualityGate {
         reasons: MutableList<String>
     ): V8ChapterQualityType {
         val numberedTitle = isNumberedChapterTitle(title)
+        val explicitNumberedBonus = numberedTitle &&
+            explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(title) }
         val strongTitleMeta = strongNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(title) }
         val weakTitleMeta = weakNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(title) }
         val bodyMetaHits = nonStoryBodyPatterns.count { pattern -> pattern.containsMatchIn(cleanText) }
@@ -152,12 +158,20 @@ class V8ChapterQualityGate {
             metrics.narrativeSentenceCount >= 2 &&
             metrics.chineseCharRatio >= 0.55
 
-        if (!numberedTitle && strongTitleMeta && (bodyMetaHits >= 1 || !hasStoryShape || metrics.cleanedChars <= 1_200)) {
-            reasons.add("title/body indicate non-story chapter")
+        if (explicitNumberedBonus) {
+            reasons.add("numbered chapter carries explicit non-story marker")
+            return V8ChapterQualityType.NON_STORY
+        }
+        if (!numberedTitle && strongTitleMeta) {
+            reasons.add("title indicates non-story chapter")
             return V8ChapterQualityType.NON_STORY
         }
         if (!numberedTitle && weakTitleMeta && (bodyMetaHits >= 1 || !hasStoryShape || metrics.cleanedChars <= 1_200)) {
             reasons.add("weak title meta indicates non-story chapter")
+            return V8ChapterQualityType.NON_STORY
+        }
+        if (!numberedTitle && nonStoryBodyStartPattern.containsMatchIn(cleanText.trimStart())) {
+            reasons.add("body opening indicates author note or meta chapter")
             return V8ChapterQualityType.NON_STORY
         }
         if (bodyMetaHits >= 4 && metrics.narrativeSentenceCount <= 3) {
@@ -301,7 +315,7 @@ class V8ChapterQualityGate {
     }
 
     private fun isNumberedChapterTitle(title: String): Boolean {
-        return Regex("""第[零一二三四五六七八九十百千万\d]+[章节卷部]""").containsMatchIn(title)
+        return Companion.isNumberedChapterTitle(title)
     }
 
     private fun confidenceFor(type: V8ChapterQualityType, metrics: V8QualityMetrics): Double {
@@ -364,7 +378,8 @@ class V8ChapterQualityGate {
         private val codePatterns = listOf(
             Regex("""(?i)\b(?:script|document|window|function|var |let |const |return |ajax|xhr|XMLHttpRequest|JSON\.stringify|localStorage|sessionStorage|setTimeout|decodeURIComponent)\b"""),
             Regex("""(?i)(?:</?\w+[^>]*>|class=|id=|href=|onclick=|src=|rel=|stylesheet)"""),
-            Regex("""(?i)(?:\.appendChild|\.getElementById|\.querySelector|xhr\.send|fetch\(|eval\()""")
+            Regex("""(?i)(?:\.appendChild|\.getElementById|\.querySelector|xhr\.send|fetch\(|eval\()"""),
+            Regex("""^\s*[a-zA-Z_$][\w$]*\([^)]{0,80}\);\s*$""")
         )
 
         private val sitePatterns = listOf(
@@ -396,17 +411,52 @@ class V8ChapterQualityGate {
             Regex("""(?:本章未完，?请翻页|点击下一页继续阅读|上一章|下一章|返回目录|加入书架)""")
         )
 
+        private val numberedChapterTitlePattern =
+            Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万]+[章节回篇话节]|^\s*[0-9０-９]{1,5}\s*[.、]""")
+
+        private val explicitNumberedBonusPatterns = listOf(
+            Regex("""[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说)\s*[】)）]"""),
+            Regex("""(?:第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^\s*[0-9０-９]{1,5}[.、\s])\s*(?:[：:\-—·]\s*)?(?:番外(?:[：:篇传一二两三四五六七八九十百0-9０-９（(【\s]|$)|请假(?:条|一天)?(?:[：:\s]|$)|单章(?:[：:\s]|$)|感言(?:[：:\s]|$)|求月票(?:[：:\s]|$)|上架感言|完本感言|完结感言|作者有话要说|作者的话)""")
+        )
+
         private val strongNonStoryTitlePatterns = listOf(
-            Regex("""(?:请假|请假条|休息一天|停更|更新说明|更新调整|通知|公告|作者的话|作者说|上架感言|完本感言|完结感言|新书|推书|推一本书|推荐一本书|番外说明|中奖|抽奖|求票|求月票|致谢|写在最后|后记|完结|写给书友|书友的一封信|茶话会)""")
+            Regex("""(?:番外|外篇|外传|特别篇|彩蛋|小剧场|主角档案|人物档案|角色档案|人物介绍|角色介绍|人物设定|作品相关|行会相关|国器信息|世界观|境界划分|等级划分|势力划分|势力分布|装备介绍|功法介绍|背景介绍|内容简介|转贴|作者的话|作者说|作者有话要说|上架感言|完本感言|完结感言|请假|请假条|休息一天|停更|更新说明|更新调整|完结说明|通知|公告|卷末总结|新书|新书发布|新书预告|推书|推一本书|推荐一本书|番外说明|中奖|抽奖|求票|求月票|致谢|写在最后|后记|前言|序言|自序|代序|题外话|致读者|写作计划|完结|写给书友|书友的一封信|茶话会)"""),
+            Regex("""(?:^|[\s：:、，,.\-【(（])(?:简介|感言|单章|推书)(?:$|[\s：:、，,.\-】)）])""")
         )
 
         private val weakNonStoryTitlePatterns = listOf(
             Regex("""(?:补更|加更|月票|推荐票|感谢|打赏|盟主|白银盟|黄金盟)""")
         )
 
+        private val nonStoryBodyStartPattern = Regex(
+            """^(?:由于文章|首先申明|本章节专门用于|看了书评|各位书友|今天请假|抱歉今天|本月总结|求个月票)"""
+        )
+
         private val nonStoryBodyPatterns = listOf(
             Regex("""(?:今天请假|明天恢复|休息一天|身体不舒服|状态不好|更新会晚|更新推迟|卡文|整理大纲|请一天假)"""),
             Regex("""(?:新书已发|新书发布|新书起航|求收藏|求追读|求月票|求推荐票|月票抽奖|中奖名单|感谢大家|谢谢大家|书友群|QQ群|完本感言|完结感言|上架感言|写给书友|书友的一封信|茶话会)""")
         )
+
+        fun isNumberedChapterTitle(title: String): Boolean {
+            return numberedChapterTitlePattern.containsMatchIn(title)
+        }
+
+        fun isAuthorNoteOrMetaChapter(title: String, body: String): Boolean {
+            val normalizedTitle = title.replace(Regex("""\s+"""), " ").trim()
+            val cleanBody = body.trim()
+            val numbered = isNumberedChapterTitle(normalizedTitle)
+            if (numbered && explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(normalizedTitle) }) {
+                return true
+            }
+            if (!numbered && (strongNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(normalizedTitle) } ||
+                    weakNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(normalizedTitle) })
+            ) {
+                return true
+            }
+            if (!numbered && nonStoryBodyStartPattern.containsMatchIn(cleanBody)) {
+                return true
+            }
+            return !numbered && nonStoryBodyPatterns.count { pattern -> pattern.containsMatchIn(cleanBody) } >= 3
+        }
     }
 }

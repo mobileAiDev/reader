@@ -19,8 +19,8 @@ class V8ValidationPlannerTest {
         }
 
         assertEquals(97, plan.targetIndexes.size)
-        assertEquals(V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS, plan.usableContext)
-        assertEquals(V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS, plan.contextPositions.size)
+        assertEquals(V8ValidationPlanner.targetContextCount(97), plan.usableContext)
+        assertEquals(V8ValidationPlanner.targetContextCount(97), plan.contextPositions.size)
         assertTrue(plan.contextPositions.all { position -> position in chapters.indices })
         assertTrue(plan.contextPositions.any { position -> position < 97 / 2 })
     }
@@ -77,6 +77,11 @@ class V8ValidationPlannerTest {
         assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("【琼明神女录】（1-3）"))
         assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("【琼明神女录】（第4-6章）"))
         assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("鹤守抄，真可笑！"))
+        assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("第一百四十五章 合作的请求（求月票）"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("第12章 求月票"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("求月票"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("第2283章 番外篇：聂无名10"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("第221章 番外一 玉珠"))
     }
 
     @Test
@@ -127,9 +132,9 @@ class V8ValidationPlannerTest {
             storyContent(position)
         }
 
-        assertEquals(8, plan.contextPositions.size)
+        assertEquals(V8ValidationPlanner.targetContextCount(2_871), plan.contextPositions.size)
         assertTrue(
-            "expected all 8 anchors < 1580, got ${plan.contextPositions.sorted()}",
+            "expected all ${plan.contextPositions.size} anchors < 1580, got ${plan.contextPositions.sorted()}",
             plan.contextPositions.all { position -> position < 1_580 }
         )
     }
@@ -240,6 +245,111 @@ class V8ValidationPlannerTest {
     }
 
     @Test
+    fun v5CatalogTitleClassifierExcludesNonStoryWhileKeepingNumberedStoryChapters() {
+        listOf(
+            "番外 初雪",
+            "番外1：风起",
+            "外篇 银月",
+            "外传 往事",
+            "特别篇",
+            "主角档案（银月版）",
+            "人物档案",
+            "角色介绍",
+            "第一卷 作品相关：人物设定",
+            "行会相关",
+            "国器信息",
+            "世界观",
+            "境界划分",
+            "内容简介",
+            "转贴：升级表",
+            "作者的话",
+            "上架感言",
+            "完本感言",
+            "请假条",
+            "求月票",
+            "后记",
+            "前言",
+            "序言",
+            "简介",
+            "感言",
+            "单章",
+            "推书",
+            "第五百九十一章 融合成功！【番外】",
+            "第10章 番外：初雪",
+            "第5章 请假",
+            "第8章 单章",
+            "第9章 感言",
+            "第12章 求月票"
+        ).forEach { nonStoryTitle ->
+            assertFalse("expected non-story title to be rejected: $nonStoryTitle", V8CatalogTitleClassifier.isStoryChapterTitle(nonStoryTitle))
+        }
+
+        listOf(
+            "第十章 终章之战",
+            "第5章 序幕",
+            "第一章 介绍对象",
+            "第一百二十二节 第一次试车",
+            "685、举国搜拿",
+            "第六十九章：膏黄仙人",
+            "楔子",
+            "序章",
+            "引子"
+        ).forEach { storyTitle ->
+            assertTrue("expected story title to be accepted: $storyTitle", V8CatalogTitleClassifier.isStoryChapterTitle(storyTitle))
+        }
+
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("引子"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("楔子"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("序章"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("序幕"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("终章"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("尾声"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("第0章 序章"))
+        assertFalse(V8CatalogTitleClassifier.isAnchorSafeTitle("第5章 序幕"))
+        assertTrue(V8CatalogTitleClassifier.isAnchorSafeTitle("第十章 终章之战"))
+        assertTrue(V8CatalogTitleClassifier.isAnchorSafeTitle("第一章 介绍对象"))
+    }
+
+    @Test
+    fun v5PlannerPrefersAnchorSafeTitlesWithAdaptivePrologueSkipAndBoundedProbes() {
+        val chapters = (0 until 220).map { index ->
+            val title = when (index) {
+                0 -> "楔子"
+                1 -> "序章：初遇"
+                2 -> "序幕"
+                in 3..4 -> "第${index}章 序曲"
+                else -> "第${index + 1}章 正文"
+            }
+            V8ValidationChapter(index, title)
+        }
+        var probes = 0
+        val plan = planner.selectChapters(chapters) { position, _ ->
+            probes += 1
+            storyContent(position)
+        }
+
+        assertEquals(12, plan.usableContext)
+        assertTrue("expected probe budget <= 64, got $probes", probes <= 64)
+        assertTrue("expected prologue positions 0..4 skipped, got ${plan.contextPositions.sorted()}", plan.contextPositions.all { it >= 5 })
+
+        val shortMixedChapters = listOf(
+            V8ValidationChapter(0, "楔子"),
+            V8ValidationChapter(1, "序章"),
+            V8ValidationChapter(2, "第一章 启程"),
+            V8ValidationChapter(3, "第二章 山门"),
+            V8ValidationChapter(4, "第三章 问道"),
+            V8ValidationChapter(5, "第四章 古阵"),
+            V8ValidationChapter(6, "第五章 归途"),
+            V8ValidationChapter(7, "第六章 余波"),
+            V8ValidationChapter(8, "尾声"),
+            V8ValidationChapter(9, "终章")
+        )
+        val shortPlan = planner.selectChapters(shortMixedChapters) { position, _ -> storyContent(position) }
+        assertEquals(V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS, shortPlan.usableContext)
+        assertTrue((2..7).all { it in shortPlan.contextPositions })
+    }
+
+    @Test
     fun isolatedEarlyBadSampleDoesNotDriveTailExpansion() {
         val chapters = (0 until 95).map { index ->
             V8ValidationChapter(index, "第${index + 1}章 正文")
@@ -287,6 +397,7 @@ class V8ValidationPlannerTest {
 
         assertEquals(initial, expanded)
     }
+
 
     private fun mark(index: Int, state: V8ChapterMarkState): V8ChapterMarkResult {
         return V8ChapterMarkResult(

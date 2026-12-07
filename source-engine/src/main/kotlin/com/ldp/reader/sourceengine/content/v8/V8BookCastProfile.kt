@@ -182,12 +182,15 @@ class V8BookCastProfile(
         var maxEnd = -1
         members.forEach { member ->
             if (member.role != V8CastRole.PROTAGONIST && member.role != V8CastRole.SUPPORTING) return@forEach
+            val alnum = isAlnumHandle(member.name)
             var fromIndex = 0
             while (true) {
                 val found = text.indexOf(member.name, fromIndex)
                 if (found < 0) break
                 val end = found + member.name.length
-                if (end > maxEnd) maxEnd = end
+                if ((!alnum || isAlnumBoundaryMatch(text, found, end)) && end > maxEnd) {
+                    maxEnd = end
+                }
                 fromIndex = end
             }
         }
@@ -218,7 +221,8 @@ class V8BookCastProfile(
 
     fun discoverBridgedNames(
         cleanChapters: List<Pair<Int, String>>,
-        maxGapChapters: Int = DEFAULT_BRIDGE_MAX_CHAPTER_GAP
+        maxGapChapters: Int = DEFAULT_BRIDGE_MAX_CHAPTER_GAP,
+        allowAssociatedAnchors: Boolean = false
     ): BridgedCastResult {
         if (!reliable || cleanChapters.isEmpty()) {
             return BridgedCastResult(this, emptyMap())
@@ -226,7 +230,13 @@ class V8BookCastProfile(
         val candidates = LinkedHashMap<String, MutableCandidateStat>()
         val sourceChaptersByName = LinkedHashMap<String, LinkedHashSet<Int>>()
         cleanChapters.forEach { (chapterIndex, text) ->
-            if (!hasBodyOwnCast(text)) return@forEach
+            val anchorOk = hasBodyOwnCast(text) || (
+                allowAssociatedAnchors && associated.isNotEmpty() && run {
+                    val tailMatch = match(tailSliceForOwnershipCheck(text))
+                    tailMatch.associatedHits >= 1 && tailMatch.foreignLeadScore < HOP2_MAX_ANCHOR_FOREIGN_LEAD_SCORE
+                }
+                )
+            if (!anchorOk) return@forEach
             val frames = extractChapterFrames(text)
             frames.forEach { (name, frameCount) ->
                 if (frameCount < BRIDGE_MIN_CHAPTER_FRAME_HITS) return@forEach
@@ -234,7 +244,7 @@ class V8BookCastProfile(
                 if (!looksLikeName(name, frameChapters = 1, frameHits = frameCount)) return@forEach
                 val totalCount = countOccurrences(text, name)
                 if (totalCount < BRIDGE_MIN_CHAPTER_RAW_HITS) return@forEach
-                if (!coOccursInSameRegion(text, name)) return@forEach
+                if (!coOccursInSameRegion(text, name, includeAssociated = allowAssociatedAnchors)) return@forEach
                 val stat = candidates.getOrPut(name) { MutableCandidateStat() }
                 stat.chapterHits += 1
                 stat.totalHits += totalCount
@@ -264,6 +274,8 @@ class V8BookCastProfile(
 
     private fun appendAssociatedCandidates(candidates: Map<String, MutableCandidateStat>): V8BookCastProfile {
         if (candidates.isEmpty()) return this
+        val remainingSlots = (MAX_ASSOCIATED_MEMBERS - associated.size).coerceAtLeast(0)
+        if (remainingSlots == 0) return this
         val additions = candidates.entries
             .sortedWith(
                 compareByDescending<Map.Entry<String, MutableCandidateStat>> { it.value.chapterHits }
@@ -281,7 +293,7 @@ class V8BookCastProfile(
                     weight = ROLE_WEIGHT_ASSOCIATED
                 )
             }
-            .take(MAX_ASSOCIATED_MEMBERS)
+            .take(remainingSlots)
         if (additions.isEmpty()) return this
         val combined = members + additions
         return V8BookCastProfile(
@@ -293,12 +305,19 @@ class V8BookCastProfile(
         )
     }
 
-    private fun coOccursInSameRegion(text: String, candidate: String): Boolean {
+    private fun coOccursInSameRegion(
+        text: String,
+        candidate: String,
+        includeAssociated: Boolean = false
+    ): Boolean {
         val candPositions = findAllOccurrences(text, candidate)
         if (candPositions.isEmpty()) return false
         val ownPositions = ArrayList<Int>()
         members.forEach { member ->
-            if (member.role == V8CastRole.PROTAGONIST || member.role == V8CastRole.SUPPORTING) {
+            if (member.role == V8CastRole.PROTAGONIST ||
+                member.role == V8CastRole.SUPPORTING ||
+                (includeAssociated && member.role == V8CastRole.ASSOCIATED)
+            ) {
                 ownPositions.addAll(findAllOccurrences(text, member.name))
             }
         }
@@ -310,13 +329,17 @@ class V8BookCastProfile(
 
     private fun findAllOccurrences(text: String, needle: String): List<Int> {
         if (needle.isEmpty() || text.length < needle.length) return emptyList()
+        val alnum = isAlnumHandle(needle)
         val offsets = ArrayList<Int>()
         var fromIndex = 0
         while (true) {
             val found = text.indexOf(needle, fromIndex)
             if (found < 0) break
-            offsets.add(found)
-            fromIndex = found + needle.length
+            val end = found + needle.length
+            if (!alnum || isAlnumBoundaryMatch(text, found, end)) {
+                offsets.add(found)
+            }
+            fromIndex = end
         }
         return offsets
     }
@@ -356,7 +379,7 @@ class V8BookCastProfile(
         fun canRescueChapter(chapterIndex: Int, chapterText: String): Boolean {
             if (sourceChaptersByAssociatedName.isEmpty()) return false
             return sourceChaptersByAssociatedName.any { (name, sourceIndexes) ->
-                chapterText.contains(name) &&
+                countOccurrences(chapterText, name) > 0 &&
                     sourceIndexes.any { sourceIndex -> abs(chapterIndex - sourceIndex) <= maxGapChapters }
             }
         }
@@ -383,6 +406,8 @@ class V8BookCastProfile(
 
             val frameChapterCounts = LinkedHashMap<String, Int>()
             val frameTotalHits = LinkedHashMap<String, Int>()
+            val standaloneAlnumCounts = LinkedHashMap<String, Int>()
+            val standaloneAlnumChapters = LinkedHashMap<String, Int>()
             val rawChapterHitsByText = ArrayList<Set<String>>(n)
 
             cleanedRefs.forEach { text ->
@@ -391,14 +416,29 @@ class V8BookCastProfile(
                     frameChapterCounts[candidate] = (frameChapterCounts[candidate] ?: 0) + 1
                     frameTotalHits[candidate] = (frameTotalHits[candidate] ?: 0) + count
                 }
+                val alnumInChapter = extractStandaloneAlnumHandles(text)
+                alnumInChapter.forEach { (handle, count) ->
+                    standaloneAlnumChapters[handle] = (standaloneAlnumChapters[handle] ?: 0) + 1
+                    standaloneAlnumCounts[handle] = (standaloneAlnumCounts[handle] ?: 0) + count
+                }
             }
 
-            val qualifiedNames = frameTotalHits.keys.filter { candidate ->
-                looksLikeName(
-                    s = candidate,
-                    frameChapters = frameChapterCounts[candidate] ?: 0,
-                    frameHits = frameTotalHits[candidate] ?: 0
-                )
+            val qualifiedNames = LinkedHashSet<String>()
+            frameTotalHits.keys.forEach { candidate ->
+                if (looksLikeName(
+                        s = candidate,
+                        frameChapters = frameChapterCounts[candidate] ?: 0,
+                        frameHits = frameTotalHits[candidate] ?: 0
+                    )
+                ) {
+                    qualifiedNames.add(candidate)
+                }
+            }
+            standaloneAlnumChapters.forEach { (handle, chHits) ->
+                val tot = standaloneAlnumCounts[handle] ?: 0
+                if (chHits >= 2 && tot >= ALNUM_STANDALONE_MIN_HITS) {
+                    qualifiedNames.add(handle)
+                }
             }
 
             val rawChapterCounts = LinkedHashMap<String, Int>()
@@ -424,7 +464,11 @@ class V8BookCastProfile(
                 val chHits = rawChapterCounts[candidate] ?: 0
                 val fh = frameTotalHits[candidate] ?: 0
                 val rh = rawTotalHits[candidate] ?: 0
-                chHits >= minChapters && (fh >= 2 || rh >= 3)
+                if (isAlnumHandle(candidate)) {
+                    chHits >= minChapters && (fh >= 2 || (candidate[0] in 'A'..'Z' && rh >= ALNUM_STANDALONE_MIN_HITS))
+                } else {
+                    chHits >= minChapters && (fh >= 2 || rh >= 3)
+                }
             }.sortedWith(
                 compareByDescending<String> { candidate -> rawChapterCounts[candidate] ?: 0 }
                     .thenByDescending { candidate -> frameTotalHits[candidate] ?: 0 }
@@ -465,10 +509,12 @@ class V8BookCastProfile(
                     .thenBy { it.name }
             )
 
+            val maxProtags = if (n >= MULTI_POV_REF_THRESHOLD) MULTI_POV_MAX_PROTAGONISTS else MAX_PROTAGONISTS
+            val minProtagCoverage = if (n >= MULTI_POV_REF_THRESHOLD) MULTI_POV_PROTAGONIST_MIN_COVERAGE else PROTAGONIST_MIN_COVERAGE
             val protagonists = scoredNames
-                .take(MAX_PROTAGONISTS)
+                .take(maxProtags)
                 .filter { item ->
-                    item.chapterHits.toDouble() / n.toDouble() >= PROTAGONIST_MIN_COVERAGE &&
+                    item.chapterHits.toDouble() / n.toDouble() >= minProtagCoverage &&
                         item.totalHits >= n * PROTAGONIST_MIN_AVG_HITS
                 }
                 .ifEmpty {
@@ -545,7 +591,7 @@ class V8BookCastProfile(
             cleanedRefs.forEach { text ->
                 val present = LinkedHashSet<String>()
                 members.forEach { member ->
-                    if (member.chapterHits >= minChapters && text.contains(member.name)) {
+                    if (member.chapterHits >= minChapters && countOccurrences(text, member.name) > 0) {
                         present.add(member.name)
                     }
                 }
@@ -583,6 +629,11 @@ class V8BookCastProfile(
             val maxEvictions = (chapters.size - minKeep).coerceAtMost(MAX_OUTLIER_EVICTIONS)
             if (maxEvictions <= 0) return chapters
 
+            val normalizedContents = chapters.map { normalizeForScan(it.content) }
+            val maxPairwiseSalient = V8SalientNgramProfile.maxPairwiseCosines(normalizedContents)
+            val sortedPairwise = maxPairwiseSalient.sortedArray()
+            val medianMaxPairwise = sortedPairwise[sortedPairwise.size / 2]
+
             val scored = chapters.indices.map { excludedIdx ->
                 val remaining = chapters.filterIndexed { idx, _ -> idx != excludedIdx }
                 val profile = build(
@@ -593,16 +644,22 @@ class V8BookCastProfile(
                 if (!profile.reliable || profile.referenceHitRatio < OUTLIER_MIN_REST_HIT_RATIO) {
                     excludedIdx to null
                 } else {
-                    excludedIdx to profile.match(normalizeForScan(chapters[excludedIdx].content))
+                    excludedIdx to profile.match(normalizedContents[excludedIdx])
                 }
             }
 
             val outlierIndices = scored
                 .mapNotNull { (idx, match) ->
-                    if (match != null && match.ownScore == 0.0 && match.foreignLeadScore >= OUTLIER_FOREIGN_LEAD_THRESHOLD) {
-                        idx to match.foreignLeadScore
-                    } else {
-                        null
+                    val foreignOutlier = match != null &&
+                        match.ownScore == 0.0 &&
+                        match.foreignLeadScore >= OUTLIER_FOREIGN_LEAD_THRESHOLD
+                    val salientIsolatedOutlier = medianMaxPairwise >= OUTLIER_SALIENT_RELIABLE_MEDIAN &&
+                        maxPairwiseSalient[idx] < OUTLIER_MAX_PAIRWISE_SALIENT_COS &&
+                        (match == null || match.protagonistHits == 0)
+                    when {
+                        foreignOutlier -> idx to (100.0 + match!!.foreignLeadScore)
+                        salientIsolatedOutlier -> idx to (10.0 + (OUTLIER_MAX_PAIRWISE_SALIENT_COS - maxPairwiseSalient[idx]))
+                        else -> null
                     }
                 }
                 .sortedByDescending { it.second }
@@ -680,7 +737,79 @@ class V8BookCastProfile(
                 val cand = cleanCandidate(match.groupValues[1]) ?: return@forEach
                 counts[cand] = (counts[cand] ?: 0) + 1
             }
+            if (containsAsciiLetter(text)) {
+                text.lineSequence().forEach { line ->
+                    if (isUrlOrCodeLine(line)) return@forEach
+                    ALNUM_SUBJ_PATTERN.findAll(line).forEach { match ->
+                        val cand = cleanAlnumCandidate(match.groupValues[1]) ?: return@forEach
+                        counts[cand] = (counts[cand] ?: 0) + 2
+                    }
+                    ALNUM_OBJ_PATTERN.findAll(line).forEach { match ->
+                        val cand = cleanAlnumCandidate(match.groupValues[1]) ?: return@forEach
+                        counts[cand] = (counts[cand] ?: 0) + 1
+                    }
+                    ALNUM_VOC_PATTERN.findAll(line).forEach { match ->
+                        val cand = cleanAlnumCandidate(match.groupValues[1]) ?: return@forEach
+                        counts[cand] = (counts[cand] ?: 0) + 1
+                    }
+                }
+            }
             return counts
+        }
+
+        private fun extractStandaloneAlnumHandles(text: String): Map<String, Int> {
+            if (!containsAsciiLetter(text)) return emptyMap()
+            val counts = LinkedHashMap<String, Int>()
+            text.lineSequence().forEach { line ->
+                if (isUrlOrCodeLine(line)) return@forEach
+                ALNUM_HANDLE_PATTERN.findAll(line).forEach { match ->
+                    val cand = cleanAlnumCandidate(match.groupValues[0]) ?: return@forEach
+                    if (cand[0] in 'A'..'Z') {
+                        counts[cand] = (counts[cand] ?: 0) + 1
+                    }
+                }
+            }
+            return counts
+        }
+
+        private fun cleanAlnumCandidate(raw: String): String? {
+            if (raw.length !in 2..14) return null
+            val low = raw.lowercase()
+            if (low in ALNUM_STOP_WORDS || low in ROMAN_NUMERAL_STOPS) return null
+            if (raw.all { it.isDigit() }) return null
+            return raw
+        }
+
+        private fun containsAsciiLetter(text: String): Boolean {
+            for (i in text.indices) {
+                val c = text[i]
+                if (c in 'A'..'Z' || c in 'a'..'z') return true
+            }
+            return false
+        }
+
+        private fun isUrlOrCodeLine(line: String): Boolean {
+            val low = line.lowercase()
+            return low.contains("http://") ||
+                low.contains("https://") ||
+                low.contains("www.") ||
+                low.contains("function(") ||
+                low.contains("();") ||
+                low.contains("script")
+        }
+
+        private fun isAlnumHandle(s: String): Boolean {
+            return s.isNotEmpty() && (s[0] in 'A'..'Z' || s[0] in 'a'..'z')
+        }
+
+        private fun isAlnumChar(c: Char): Boolean {
+            return c in 'A'..'Z' || c in 'a'..'z' || c in '0'..'9' || c == '_' || c == '-'
+        }
+
+        private fun isAlnumBoundaryMatch(text: String, start: Int, end: Int): Boolean {
+            if (start > 0 && isAlnumChar(text[start - 1])) return false
+            if (end < text.length && isAlnumChar(text[end])) return false
+            return true
         }
 
         private fun cleanCandidate(raw: String): String? {
@@ -702,7 +831,11 @@ class V8BookCastProfile(
             if (s.length !in 2..4) return null
             if (s in STOP_WORDS) return null
             if (s.length == 3 && s.substring(1) in TRAILING_TWO_CHAR_STOPS) return null
-            if (s.length == 3 && s[1] == s[2]) return null
+            if (s.length == 3 && s[1] == s[2]) {
+                if (s.substring(1) in ABB_ADVERB_TAILS || s[1] in HARD_STOP_CHARS || s[1] == '何') return null
+                if (s[0] !in SURNAMES && s[0] !in AFFIX_NAME_CHARS && !s.hasHonorificSuffix()) return null
+            }
+            if ('何' in s && (s in QUESTION_HE_WORDS || s[0] != '何')) return null
             if (s.any { ch -> ch in HARD_STOP_CHARS }) {
                 val allowedMiddleFunction = s.length == 3 &&
                     s[0] in SURNAMES &&
@@ -718,11 +851,15 @@ class V8BookCastProfile(
         }
 
         private fun looksLikeName(s: String, frameChapters: Int, frameHits: Int): Boolean {
+            if (isAlnumHandle(s)) {
+                return cleanAlnumCandidate(s) != null && (frameHits >= 2 || (s[0] in 'A'..'Z' && frameChapters >= 2))
+            }
             if (s.length in 2..3 && s[0] in SURNAMES) return true
             if (s.length in 3..4 && s.hasCompoundSurname()) return true
             if (s.length in 3..4 && s.hasHonorificSuffix() && s !in STOP_WORDS) return true
             if (s.length in 2..4 && s.count { ch -> ch in TRANSLIT_CHARS } >= maxOf(2, s.length - 1)) return true
             if (s.length == 2 && s[0] in AFFIX_NAME_CHARS && frameHits >= 2) return true
+            if (s.length == 3 && s[1] == s[2] && s[0] in AFFIX_NAME_CHARS && frameHits >= 2) return true
             if (s.length in 2..3 && frameChapters >= 2 && frameHits >= 4) return true
             return false
         }
@@ -737,13 +874,17 @@ class V8BookCastProfile(
 
         private fun countOccurrences(text: String, needle: String): Int {
             if (needle.isEmpty() || text.length < needle.length) return 0
+            val alnum = isAlnumHandle(needle)
             var count = 0
             var fromIndex = 0
             while (true) {
                 val found = text.indexOf(needle, fromIndex)
                 if (found < 0) break
-                count += 1
-                fromIndex = found + needle.length
+                val end = found + needle.length
+                if (!alnum || isAlnumBoundaryMatch(text, found, end)) {
+                    count += 1
+                }
+                fromIndex = end
             }
             return count
         }
@@ -780,6 +921,19 @@ class V8BookCastProfile(
                 bodyOffset += line.length
             }
             return offsets
+        }
+
+        internal fun extractCandidateNamesForCrossSource(text: String): Set<String> {
+            if (text.isBlank()) return emptySet()
+            val normalized = normalizeForScan(text)
+            val frames = extractChapterFrames(normalized)
+            val out = LinkedHashSet<String>()
+            frames.forEach { (cand, count) ->
+                if (looksLikeName(cand, frameChapters = 1, frameHits = count)) {
+                    out.add(cand)
+                }
+            }
+            return out
         }
 
         private fun normalizeForScan(raw: String): String {
@@ -819,10 +973,14 @@ class V8BookCastProfile(
         private const val MIN_RELIABLE_CHAPTERS = 2
         private const val MIN_RELIABLE_HIT_RATIO = 0.50
         private const val MAX_PROTAGONISTS = 2
-        private const val MAX_SUPPORTING_MEMBERS = 10
+        private const val MULTI_POV_REF_THRESHOLD = 6
+        private const val MULTI_POV_MAX_PROTAGONISTS = 4
+        private const val MULTI_POV_PROTAGONIST_MIN_COVERAGE = 0.35
+        private const val MAX_SUPPORTING_MEMBERS = 16
         private const val MAX_RELATED_CHARACTERS = 8
-        private const val MAX_WORLD_MEMBERS = 6
+        private const val MAX_WORLD_MEMBERS = 14
         private const val MAX_ASSOCIATED_MEMBERS = 12
+        private const val ALNUM_STANDALONE_MIN_HITS = 4
         private const val PROTAGONIST_MIN_COVERAGE = 0.50
         private const val PROTAGONIST_MIN_AVG_HITS = 1.5
         private const val FALLBACK_PROTAGONIST_MIN_COVERAGE = 0.40
@@ -846,12 +1004,15 @@ class V8BookCastProfile(
             Regex("""^第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话](?:$|[\s：:、，,.\-].{0,24}$)""")
         private const val BRIDGE_MIN_CHAPTER_FRAME_HITS = 3
         private const val BRIDGE_MIN_CHAPTER_RAW_HITS = 3
+        private const val HOP2_MAX_ANCHOR_FOREIGN_LEAD_SCORE = 5.5
         private const val DEFAULT_BRIDGE_MAX_CHAPTER_GAP = 15
         private const val FOREIGN_LEAD_MIN_FRAME_HITS = 4
         private const val FOREIGN_LEAD_MIN_RAW_HITS = 3
         private const val MAX_OUTLIER_EVICTIONS = 2
         private const val OUTLIER_MIN_REST_HIT_RATIO = 0.75
         private const val OUTLIER_FOREIGN_LEAD_THRESHOLD = 4.0
+        private const val OUTLIER_SALIENT_RELIABLE_MEDIAN = 0.12
+        private const val OUTLIER_MAX_PAIRWISE_SALIENT_COS = 0.08
 
         private val HTML_BREAK_REGEX = Regex("""(?i)<\s*(?:br|/p)\s*/?\s*>""")
         private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
@@ -870,6 +1031,10 @@ class V8BookCastProfile(
         private val SUBJ_PATTERN = Regex("""([\u4e00-\u9fff]{2,4})(?=(?:$SUBJ_VERBS))""")
         private val OBJ_PATTERN = Regex("""(?:$OBJ_PREPS)([\u4e00-\u9fff]{2,4})(?=$PUNCT_BREAK|[的说问道笑也都在又就还便才])""")
         private val VOC_PATTERN = Regex("""[“「『]([\u4e00-\u9fff]{2,4})[，！、]""")
+        private val ALNUM_HANDLE_PATTERN = Regex("""(?<![A-Za-z0-9_./:-])[A-Za-z][A-Za-z0-9_-]{1,13}(?![A-Za-z0-9_./:-])""")
+        private val ALNUM_SUBJ_PATTERN = Regex("""(?<![A-Za-z0-9_./:-])([A-Za-z][A-Za-z0-9_-]{1,13})(?=(?:$SUBJ_VERBS))""")
+        private val ALNUM_OBJ_PATTERN = Regex("""(?:$OBJ_PREPS)([A-Za-z][A-Za-z0-9_-]{1,13})(?=$PUNCT_BREAK|[的说问道笑也都在又就还便才])""")
+        private val ALNUM_VOC_PATTERN = Regex("""[“「『]([A-Za-z][A-Za-z0-9_-]{1,13})[，！、]""")
         private val WORLD_NOUN_PATTERN = Regex("""([\u4e00-\u9fff]{1,3}(?:宗|门|派|阁|殿|峰|谷|观|寺|山|城|镇|村|崖|渊|岛|国|府|院|帮|盟|会|局|司|舰|基地|计划))""")
 
         private val LEAD_TRIM = setOf(
@@ -900,7 +1065,18 @@ class V8BookCastProfile(
             '的', '了', '着', '过', '是', '在', '有', '和', '与', '及', '或', '也', '都', '就', '还', '又',
             '很', '更', '最', '这', '那', '哪', '个', '些', '么', '吗', '呢', '啊', '吧', '把', '被', '从',
             '对', '为', '以', '而', '但', '却', '所', '其', '谁', '不', '我', '也', '你', '他', '她', '它',
-            '两', '几', '半', '每', '各', '怎', '何'
+            '两', '几', '半', '每', '各', '怎'
+        )
+        private val QUESTION_HE_WORDS = setOf(
+            "如何", "为何", "几何", "任何", "奈何", "缘何", "因何", "作何", "是何", "有何", "无何",
+            "何人", "何事", "何时", "何处", "何必", "何故", "何苦", "何尝", "何况", "何止", "何等",
+            "何方", "何须", "何不", "何曾", "何其", "何物", "何去", "何来", "何在", "何用", "何干",
+            "何谓", "何解", "何从", "何堪", "何足", "何异", "何妨", "何至于", "何以"
+        )
+        private val ABB_ADVERB_TAILS = setOf(
+            "巴巴", "睁睁", "狠狠", "翼翼", "诺诺", "洋洋", "哈哈", "丽丽", "慢慢", "默默", "大大",
+            "悄悄", "茫茫", "漆漆", "冰冰", "眯眯", "吞吞", "匆匆", "甸甸", "腾腾", "冲冲", "森森",
+            "沉沉", "昏昏", "幽幽", "惶惶", "凄凄", "惨惨", "凛凛"
         )
         private val MIDDLE_FUNCTION_CHARS = setOf('之', '以', '亦', '若', '如')
         private val NUMERAL_CHARS = setOf('零', '〇', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿')
@@ -937,7 +1113,7 @@ class V8BookCastProfile(
             '廖', '庾', '终', '居', '衡', '步', '都', '耿', '满', '弘', '匡', '国', '文', '寇', '广', '禄',
             '东', '欧', '沃', '利', '蔚', '越', '夔', '隆', '师', '巩', '晁', '敖', '融', '冷', '辛', '阚',
             '简', '饶', '空', '曾', '沙', '养', '鞠', '须', '丰', '巢', '关', '相', '查', '后', '荆', '红',
-            '游', '竺', '权', '盖', '益', '桓', '墨', '楚', '洛', '鬼', '寂'
+            '游', '竺', '权', '盖', '益', '桓', '墨', '楚', '洛', '鬼', '寂', '风'
         )
         private val COMPOUND_SURNAMES = listOf(
             "欧阳", "太史", "端木", "上官", "司马", "东方", "独孤", "南宫", "闻人", "夏侯", "诸葛", "尉迟",
@@ -1046,7 +1222,39 @@ class V8BookCastProfile(
             "家里", "房里", "安静", "起来", "闻言", "下意识", "老大", "发现", "直接", "小小", "下去", "下来",
             "好意思", "后来", "干净", "吩咐", "双眼", "方面", "游戏", "安排", "大叫", "高手", "上来", "房门",
             "家族", "相信", "相比", "没好气", "小厮", "毕业", "转头", "悠悠", "脸期待", "小鬼", "条斯理",
-            "管事", "应付", "解决", "试探", "成员", "引路人", "经脉", "经商", "古墓", "水面", "色如常"
+            "管事", "应付", "解决", "试探", "成员", "引路人", "经脉", "经商", "古墓", "水面", "色如常",
+            // 28 verified STOP_WORD_LEAK_AUDIT non-names
+            "后退", "大吃", "没错", "干嘛", "房子", "武林", "高明", "老夫人", "大喝", "大喜",
+            "路边", "前走", "无表情", "当即", "重重", "淡定", "家中", "包裹", "高高", "甘心",
+            "恭敬", "时刻", "庞大", "幽幽", "诧异", "焦急", "后者", "大怒"
+        ) + QUESTION_HE_WORDS
+
+        internal val V5_STOP_WORDS: Set<String>
+            get() = STOP_WORDS
+
+        internal val ALNUM_STOP_WORDS: Set<String> = setOf(
+            "http", "https", "www", "com", "net", "org", "cn", "html", "htm", "php", "jsp", "asp",
+            "script", "function", "var", "let", "const", "return", "null", "true", "false", "undefined",
+            "nbsp", "amp", "quot", "div", "span", "href", "src", "onclick", "document", "window",
+            "vip", "svip", "app", "ok", "ps", "id", "qq", "pk", "hp", "mp", "xp", "exp", "lv", "npc",
+            "boss", "bgm", "cg", "op", "ed", "tv", "pc", "usb", "cpu", "led", "wifi", "ai", "vr", "ar",
+            "ui", "ux", "api", "sdk", "url", "ios", "mac", "win", "pdf", "txt", "jpg", "png", "gif",
+            "mp3", "mp4", "kg", "km", "cm", "mm", "dm", "mg", "ml", "hz", "khz", "mhz", "ghz",
+            "mb", "gb", "kb", "tb", "ms", "am", "pm", "fps", "dpi", "mvp", "ssr", "sr", "ur",
+            "pvp", "pve", "max", "min", "no", "btw", "etc", "vs", "iq", "eq", "dna", "rna", "atm",
+            "ceo", "cto", "cfo", "coo", "hr", "pr", "it",
+            "the", "and", "for", "are", "but", "not", "you", "with", "this", "that", "from", "have",
+            "one", "all", "what", "when", "where", "who", "why", "how", "yes", "she", "her",
+            "his", "him", "its", "our", "out", "off", "way", "man", "day", "get", "got", "can", "will",
+            "just", "like", "time", "know", "take", "see", "come", "over", "back", "only", "into",
+            "your", "than", "then", "them", "some", "more", "very", "good", "well", "love", "life",
+            "best", "last", "long", "make", "much", "most", "even", "also", "such", "here", "need",
+            "want", "say", "said", "told", "look", "down", "chapter", "page", "index", "loading",
+            "error", "alert", "console", "log", "push", "zj_bktj"
+        )
+
+        private val ROMAN_NUMERAL_STOPS: Set<String> = setOf(
+            "ii", "iii", "iv", "vi", "vii", "viii", "ix", "xi", "xii", "xx"
         )
         private val TRAILING_TWO_CHAR_STOPS = setOf(
             "自己", "众人", "对方", "平静", "沉默", "点头", "摇头", "起身", "转身", "开口", "说道", "问道", "笑道",

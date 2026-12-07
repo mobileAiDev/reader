@@ -3,14 +3,14 @@ package com.ldp.reader.sourceengine.content.v8
 object V8TailBoundarySelector {
     fun stabilize(marks: List<V8ChapterMarkResult>): List<V8ChapterMarkResult> {
         val boundary = firstCredibleBadTailIndex(marks) ?: return marks.map { mark ->
-            if (mark.state == V8ChapterMarkState.WRONG && !mark.isDualStrongWrong()) {
+            if (mark.state == V8ChapterMarkState.WRONG && !mark.isStrongConfirmedWrong()) {
                 mark.downgradeIsolatedWrong()
             } else {
                 mark
             }
         }
         val boundaryStable = marks.map { mark ->
-            if (mark.chapterIndex < boundary && mark.state == V8ChapterMarkState.WRONG && !mark.isDualStrongWrong()) {
+            if (mark.chapterIndex < boundary && mark.state == V8ChapterMarkState.WRONG && !mark.isStrongConfirmedWrong()) {
                 mark.downgradeIsolatedWrong()
             } else {
                 mark
@@ -49,7 +49,18 @@ object V8TailBoundarySelector {
         if (previous.size < MIN_CLEAN_GUARD_MARKS) return false
         val riskCount = previous.count { mark -> mark.isTailBoundaryRisk() }
         val normalCount = previous.count { mark -> mark.state == V8ChapterMarkState.NORMAL }
-        if (riskCount == 0 && normalCount >= MIN_CLEAN_GUARD_NORMALS) return true
+        val nonRiskInconclusiveCount = previous.count { mark ->
+            mark.state == V8ChapterMarkState.INCONCLUSIVE && !mark.isTailBoundaryRisk()
+        }
+        if (riskCount == 0 && (
+                normalCount >= MIN_CLEAN_GUARD_NORMALS ||
+                    (normalCount >= MIN_CLEAN_GUARD_NORMALS_WITH_ONE_INCONCLUSIVE &&
+                        nonRiskInconclusiveCount <= 1 &&
+                        normalCount + nonRiskInconclusiveCount >= MIN_CLEAN_GUARD_MARKS)
+                )
+        ) {
+            return true
+        }
         return riskCount == 1 &&
             previous.size >= MIN_CLEAN_GUARD_MARKS &&
             previous.takeLast(2).all { mark -> mark.state == V8ChapterMarkState.NORMAL } &&
@@ -93,7 +104,8 @@ object V8TailBoundarySelector {
             if (mark.state != V8ChapterMarkState.WRONG && !ownCastClean) {
                 if (mark.hasReason(DUAL_CAST_BAD_TAIL_REASON) ||
                     mark.hasReason(DUAL_SEMANTIC_BAD_TAIL_REASON) ||
-                    mark.hasReason(DUAL_BIGRAM_BAD_TAIL_REASON)
+                    mark.hasReason(DUAL_BIGRAM_BAD_TAIL_REASON) ||
+                    mark.hasReason(DUAL_SALIENT_BAD_TAIL_REASON)
                 ) {
                     return@map mark.promoteBadTailHole(
                         confidence = maxOf(mark.confidence, 0.74),
@@ -177,9 +189,13 @@ object V8TailBoundarySelector {
         return state.isBadForTail || isTailClusterSuspect()
     }
 
-    private fun V8ChapterMarkResult.isDualStrongWrong(): Boolean {
+    private fun V8ChapterMarkResult.isStrongConfirmedWrong(): Boolean {
         return state == V8ChapterMarkState.WRONG &&
-            reasons.any { reason -> reason.trim() == DUAL_STRONG_WRONG_REASON }
+            reasons.any { reason ->
+                val trimmed = reason.trim()
+                trimmed == DUAL_STRONG_WRONG_REASON ||
+                    trimmed.startsWith(CROSS_SOURCE_CONFIRMED_WRONG_PREFIX)
+            }
     }
 
     private fun V8ChapterMarkResult.isTailClusterSuspect(): Boolean {
@@ -222,11 +238,15 @@ object V8TailBoundarySelector {
     internal const val DUAL_CAST_BAD_TAIL_REASON = "v8 dualCastBadTail=true"
     internal const val DUAL_SEMANTIC_BAD_TAIL_REASON = "v8 dualSemanticBadTail=true"
     internal const val DUAL_BIGRAM_BAD_TAIL_REASON = "v8 dualBigramBadTail=true"
+    internal const val DUAL_SALIENT_BAD_TAIL_REASON = "v8 dualSalientBadTail=true"
+    internal const val DUAL_WORLD_BAD_TAIL_REASON = "v8 dualWorldBadTail=true"
 
     private const val CLEAN_GUARD_CHAPTERS = 8
     private const val DUAL_STRONG_WRONG_REASON = "v8 dualStrongWrong=true"
+    private const val CROSS_SOURCE_CONFIRMED_WRONG_PREFIX = "cross_source=CONFIRMED_WRONG("
     private const val MIN_CLEAN_GUARD_MARKS = 6
     private const val MIN_CLEAN_GUARD_NORMALS = 6
+    private const val MIN_CLEAN_GUARD_NORMALS_WITH_ONE_INCONCLUSIVE = 5
     private const val MIN_NEAR_TAIL_BAD_MARKS = 2
     private const val MIN_SUSTAINED_BAD_MARKS = 3
     private const val SUSTAINED_BAD_RATIO = 0.55
