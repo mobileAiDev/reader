@@ -37,6 +37,15 @@ object SourceEngineCatalogMarkRegistry {
         val hidden: Int
     )
 
+    private const val MAX_DECODED_CHAPTER_CACHE = 8192
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val decodedChapterPayloadCache =
+        object : LinkedHashMap<String, SourceEngineBookRoute.ChapterPayload?>(1024, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, SourceEngineBookRoute.ChapterPayload?>?
+            ): Boolean = size > MAX_DECODED_CHAPTER_CACHE
+        }
+
     private val markUpdates = MutableLiveData<MarkUpdate>()
     private val marksBySourceBook = LinkedHashMap<String, MarkSet>()
     private val marksBySourceBookIdentity = LinkedHashMap<String, MarkSet>()
@@ -262,27 +271,29 @@ object SourceEngineCatalogMarkRegistry {
 
     @Synchronized
     fun updateTargetsChapters(update: MarkUpdate, chapters: List<TxtChapter>): Boolean {
-        val contexts = chapters.mapNotNull { chapter -> chapterContext(chapter.link, chapter.title) }
-        if (contexts.isEmpty()) return false
-        if (contexts.any { chapter ->
-                sourceBookKey(chapter.payload.sourceUrl, chapter.payload.bookUrl) == update.sourceBookKey
-            }) {
-            return true
-        }
+        if (chapters.isEmpty()) return false
         val updateSourceIdentityKey = sourceBookIdentityKey(update.sourceUrl, update.bookName, update.author)
-        if (updateSourceIdentityKey != null && contexts.any { chapter ->
-                sourceBookIdentityKey(
-                    chapter.payload.sourceUrl,
-                    chapter.payload.bookName,
-                    chapter.payload.author
-                ) == updateSourceIdentityKey
-            }) {
-            return true
-        }
         val updateBookIdentityKey = bookIdentityKey(update.bookName, update.author)
-        return updateBookIdentityKey != null && contexts.any { chapter ->
-            bookIdentityKey(chapter.payload.bookName, chapter.payload.author) == updateBookIdentityKey
+        val seenTuples = HashSet<String>(4)
+        for (chapter in chapters) {
+            val payload = decodeChapterPayloadCached(chapter.link) ?: continue
+            val rawTuple = "${payload.sourceUrl}\u0000${payload.bookUrl}\u0000${payload.bookName}\u0000${payload.author}"
+            if (!seenTuples.add(rawTuple)) continue
+            if (sourceBookKey(payload.sourceUrl, payload.bookUrl) == update.sourceBookKey) {
+                return true
+            }
+            if (updateSourceIdentityKey != null &&
+                sourceBookIdentityKey(payload.sourceUrl, payload.bookName, payload.author) == updateSourceIdentityKey
+            ) {
+                return true
+            }
+            if (updateBookIdentityKey != null &&
+                bookIdentityKey(payload.bookName, payload.author) == updateBookIdentityKey
+            ) {
+                return true
+            }
         }
+        return false
     }
 
     @Synchronized
@@ -292,6 +303,7 @@ object SourceEngineCatalogMarkRegistry {
         marksByBookIdentityTitle.clear()
         runtimeContentMarksByChapterLink.clear()
         displayedContentSourcesByChapterLink.clear()
+        decodedChapterPayloadCache.clear()
     }
 
     fun sourceBookKey(sourceUrl: String, bookUrl: String): String {
@@ -317,7 +329,7 @@ object SourceEngineCatalogMarkRegistry {
     ): MarkResolution {
         if (!SourceEngineBookRoute.isChapterId(link)) return MarkResolution.NoRegistry
         val chapterLink = requireNotNull(link)
-        val payload = runCatching { SourceEngineBookRoute.decodeChapterId(chapterLink) }.getOrNull()
+        val payload = decodeChapterPayloadCached(chapterLink)
             ?: return MarkResolution.NoRegistry
         val sourceBookKey = sourceBookKey(payload.sourceUrl, payload.bookUrl)
         val bookIdentityKey = bookIdentityKey(payload.bookName, payload.author)
@@ -531,11 +543,14 @@ object SourceEngineCatalogMarkRegistry {
     }
 
     private fun normalizedIdentityPart(value: String?): String {
-        return value
-            ?.trim()
-            ?.lowercase(Locale.ROOT)
-            ?.replace(Regex("""\s+"""), "")
-            .orEmpty()
+        val trimmed = value?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val lowered = trimmed.lowercase(Locale.ROOT)
+        return if (lowered.any { it.isWhitespace() }) {
+            lowered.replace(WHITESPACE_REGEX, "")
+        } else {
+            lowered
+        }
     }
 
     private fun normalizedChapterTitle(value: String?): String {
@@ -630,10 +645,19 @@ object SourceEngineCatalogMarkRegistry {
     }
 
     private fun chapterContext(link: String?, displayTitle: String?): ChapterContext? {
-        if (!SourceEngineBookRoute.isChapterId(link)) return null
-        val payload = runCatching { SourceEngineBookRoute.decodeChapterId(requireNotNull(link)) }.getOrNull()
-            ?: return null
+        val payload = decodeChapterPayloadCached(link) ?: return null
         return ChapterContext(payload, displayTitle.orEmpty())
+    }
+
+    private fun decodeChapterPayloadCached(link: String?): SourceEngineBookRoute.ChapterPayload? {
+        if (!SourceEngineBookRoute.isChapterId(link)) return null
+        val chapterLink = requireNotNull(link)
+        if (decodedChapterPayloadCache.containsKey(chapterLink)) {
+            return decodedChapterPayloadCache[chapterLink]
+        }
+        val decoded = runCatching { SourceEngineBookRoute.decodeChapterId(chapterLink) }.getOrNull()
+        decodedChapterPayloadCache[chapterLink] = decoded
+        return decoded
     }
 
     private fun md5(value: String): String {

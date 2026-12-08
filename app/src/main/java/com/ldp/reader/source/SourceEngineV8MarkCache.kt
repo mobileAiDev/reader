@@ -16,6 +16,8 @@ import java.nio.charset.Charset
 import java.security.MessageDigest
 import java.util.Locale
 
+private val MARK_CACHE_WHITESPACE_REGEX = Regex("""\s+""")
+
 internal class SourceEngineV8MarkCache(
     private val rootDirectory: () -> File = { File(Constant.BOOK_CACHE_PATH, CACHE_DIR_NAME) }
 ) {
@@ -260,11 +262,14 @@ internal class SourceEngineV8MarkCache(
     }
 
     private fun normalizedIdentityPart(value: String?): String {
-        return value
-            ?.trim()
-            ?.lowercase(Locale.ROOT)
-            ?.replace(Regex("""\s+"""), "")
-            .orEmpty()
+        val trimmed = value?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val lowered = trimmed.lowercase(Locale.ROOT)
+        return if (lowered.any { it.isWhitespace() }) {
+            lowered.replace(MARK_CACHE_WHITESPACE_REGEX, "")
+        } else {
+            lowered
+        }
     }
 
     private fun deleteObsoleteCacheDirectories() {

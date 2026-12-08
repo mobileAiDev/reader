@@ -5,6 +5,8 @@ import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
 import java.util.Locale
 
 object SourceEnginePersistedCatalogMarks {
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+
     data class MergeResult(
         val incomingMarkedBefore: Int,
         val persistedMarked: Int,
@@ -86,11 +88,14 @@ object SourceEnginePersistedCatalogMarks {
     }
 
     private fun normalizedIdentityPart(value: String?): String {
-        return value
-            ?.trim()
-            ?.lowercase(Locale.ROOT)
-            ?.replace(Regex("""\s+"""), "")
-            .orEmpty()
+        val trimmed = value?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        val lowered = trimmed.lowercase(Locale.ROOT)
+        return if (lowered.any { it.isWhitespace() }) {
+            lowered.replace(WHITESPACE_REGEX, "")
+        } else {
+            lowered
+        }
     }
 }
 
