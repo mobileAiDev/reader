@@ -259,10 +259,15 @@ class V8ValidationPlanner(
     }
 
     private fun skippedTitlePositions(chapters: List<V8ValidationChapter>): Set<Int> {
+        val lastTwoStart = (chapters.size - 2).coerceAtLeast(0)
         return chapters
             .withIndex()
-            .filter { (_, chapter) ->
-                V8CatalogTitleClassifier.shouldSkipBeforeContent(chapter.title)
+            .filter { (position, chapter) ->
+                if (position >= lastTwoStart && !V8CatalogTitleClassifier.isExplicitNonStoryTitle(chapter.title)) {
+                    false
+                } else {
+                    V8CatalogTitleClassifier.shouldSkipBeforeContent(chapter.title)
+                }
             }
             .map { (position, _) -> position }
             .toSet()
@@ -435,6 +440,26 @@ object V8CatalogTitleClassifier {
         val compact = compactTitle(title)
         if (compact.isBlank()) return true
         return !isStoryChapterTitle(title)
+    }
+
+    fun isExplicitNonStoryTitle(title: String): Boolean {
+        val spaced = normalizeSpaced(title)
+        if (spaced.isBlank()) return true
+        val compact = compactTitle(spaced)
+        if (explicitNumberedBonusRegex.containsMatchIn(compact) ||
+            explicitNumberedBonusRegex.containsMatchIn(spaced)
+        ) {
+            return true
+        }
+        val hasNumberedChapter = numberedChapterOrSectionRegex.containsMatchIn(compact) ||
+            leadingNumberedChapterRegex.containsMatchIn(compact) ||
+            englishChapterRegex.containsMatchIn(spaced) ||
+            bracketedChapterRegex.containsMatchIn(compact) ||
+            spacedStoryChapterPatterns.any { pattern -> pattern.containsMatchIn(spaced) }
+        return !hasNumberedChapter && (
+            nonStoryTitleExcludeRegex.containsMatchIn(compact) ||
+                bareNonStoryTitleExcludeRegex.containsMatchIn(spaced)
+            )
     }
 
     fun isStoryChapterTitle(title: String): Boolean {

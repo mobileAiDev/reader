@@ -1783,6 +1783,88 @@ class V8SourceChapterValidatorTest {
         assertEquals(V8ChapterMarkState.WRONG, planningByIdx.getValue(6).state)
     }
 
+    @Test
+    fun rescuesCoherentEnsemblePovChaptersViaAdjacentEntityContinuityWithoutRescuingForeignBook() {
+        val refs = (0..4).map { idx -> V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(idx)) }
+        val ensembleTailForCh5 = buildString {
+            append(richCleanStory(5))
+            repeat(4) { idx ->
+                append("严柏说道前坡雾重(${idx + 1})，林若愚点头说道确需小心行事。")
+                append("钟平开口说道先守住清溪谷栈道，严柏对钟平与林若愚说道各自备好信号。")
+            }
+        }
+        val ensembleCh6 = buildString {
+            repeat(22) { idx ->
+                append("严柏说道栈道湿滑(${idx + 1})，钟平点头询问是否已收到林若愚从北坡传回的讯号。")
+                append("林若愚开口说道碑文尚未残缺，严柏对钟平说道切莫惊动对岸埋伏的精锐。")
+            }
+        }
+        val foreignCh7 = buildString {
+            repeat(12) { idx ->
+                append("陆行舟在霓虹咖啡厅翻开并购协议，陈助理递来证券交易所的最新财务报表(${idx + 1})。")
+                append("陆行舟推开顶层会议室玻璃门，告知陈助理明早九点准时召开华尔街路演说明会。")
+            }
+        }
+        val chapters = refs + listOf(
+            V8ChapterInput(5, "第6章 栈道会合", ensembleTailForCh5),
+            V8ChapterInput(6, "第7章 雨夜共守", ensembleCh6),
+            V8ChapterInput(7, "第8章 资本并购", foreignCh7),
+            V8ChapterInput(8, "第9章 归途", richCleanStory(8))
+        )
+        val coherentSemantic = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = referenceTexts.flatMap { txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+                fun vec(s: String): Map<String, Double> {
+                    return if (s.contains("顾南衣") || s.contains("沈听澜") || s.contains("三江盟")) {
+                        mapOf("own" to 0.96, "other" to 0.28)
+                    } else {
+                        mapOf("own" to 0.12, "other" to 0.992)
+                    }
+                }
+                val chIdx = windows.indices.map { 0 }.toIntArray()
+                val allWin = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = v8BuildIdf(allWin, config),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx
+                )
+            }
+        }
+        val result = V8SourceChapterValidator(semanticModel = coherentSemantic).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "src-ensemble-continuity",
+                chapters = chapters,
+                markableChapterIndexes = setOf(5, 6, 7, 8),
+                contextChapterIndexes = (0..4).toSet()
+            )
+        )
+        val byIdx = result.marks.associateBy { it.chapterIndex }
+        assertEquals(V8ChapterMarkState.NORMAL, byIdx.getValue(5).state)
+        assertEquals(
+            "Coherent adjacent ensemble POV chapter sharing entities must be rescued: ${byIdx[6]}",
+            V8ChapterMarkState.NORMAL,
+            byIdx.getValue(6).state
+        )
+        assertTrue(byIdx.getValue(6).reasons.any { it.contains("adjacentEntityContinuity=true") })
+        assertEquals(
+            "Genuine foreign-book chapter sharing zero adjacent entities must stay WRONG: ${byIdx[7]}",
+            V8ChapterMarkState.WRONG,
+            byIdx.getValue(7).state
+        )
+    }
+
     private fun richCleanStory(seed: Int): String {
         val locales = listOf("东廊石阶", "西厢茶案", "后圃井栏", "南轩竹榻", "前厅木桌", "偏屋药碾", "青砖天井", "松下石凳")
         val props = listOf("粗瓷碗", "铁算盘", "檀香盒", "朱漆匣", "绿萼梅", "竹青砚", "油纸帖", "麻绳捆")

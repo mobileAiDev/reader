@@ -146,7 +146,8 @@ class V8PsbmtDetector(
                 wholeCastOwnScore = currentCast?.ownScore ?: 0.0,
                 wholeForeignLeadScore = currentCast?.foreignLeadScore ?: 0.0,
                 hasTailSceneBreak = hasTailSceneBreak,
-                titleKeywords = titleKeywords
+                titleKeywords = titleKeywords,
+                fragmentSoup = fragmentSoup
             )
         } else {
             V8MidSpliceEvalResult.NONE
@@ -165,6 +166,7 @@ class V8PsbmtDetector(
             wholeForeignLeadScore = currentCast?.foreignLeadScore ?: 0.0,
             hasTailSceneBreak = hasTailSceneBreak,
             titleKeywords = titleKeywords,
+            fragmentSoup = fragmentSoup,
             onNeedFuture = { wantedFuture = true }
         )
         val whole = wholeChapter(
@@ -565,7 +567,8 @@ class V8PsbmtDetector(
         wholeCastOwnScore: Double,
         wholeForeignLeadScore: Double,
         hasTailSceneBreak: Boolean,
-        titleKeywords: List<String>
+        titleKeywords: List<String>,
+        fragmentSoup: V8FragmentSoupResult = V8FragmentSoupResult(confirmed = false, suspect = false)
     ): V8MidSpliceEvalResult {
         if (midSplice == null) return V8MidSpliceEvalResult.NONE
         if (calibration.semanticMedian < config.minDualWrongSemanticMedian) return V8MidSpliceEvalResult.NONE
@@ -720,7 +723,27 @@ class V8PsbmtDetector(
             (midSplice.selfCosine <= 0.11 ||
                 postSemLowRatio >= 0.20 ||
                 (calibration.identityReliable && postIdLowRatio >= 0.35))
-        val confirmed = if (tailGuard.protected && !midSplice.embeddedHeading) {
+        val noSoupSignal = !fragmentSoup.confirmed && !fragmentSoup.suspect
+        val suffixLen = (currentText.length - midSplice.offset).coerceAtLeast(0)
+        val latePostscriptTailBlocked = noSoupSignal &&
+            !midSplice.embeddedHeading &&
+            currentText.length >= 1600 &&
+            midSplice.offset * 100 >= currentText.length * 72 &&
+            suffixLen <= 650 &&
+            wholeCastOwnScore >= 6.0 &&
+            midSplice.foreignLeadScore < 4.5
+        val zeroForeignFlashbackBlocked = noSoupSignal &&
+            !midSplice.embeddedHeading &&
+            !midSplice.suffixPersonFlip &&
+            midSplice.foreignLeadScore == 0.0 &&
+            wholeForeignLeadScore == 0.0 &&
+            wholeCastOwnScore >= 3.5 &&
+            sufWorld.foreignWorldAllScore < 2.5
+
+        val confirmed = if ((tailGuard.protected && !midSplice.embeddedHeading) ||
+            latePostscriptTailBlocked ||
+            zeroForeignFlashbackBlocked
+        ) {
             false
         } else {
             spatialTakeoverConfirmed ||
@@ -728,7 +751,11 @@ class V8PsbmtDetector(
                 (fusionAllowsConfirm && prob >= thrStrong) ||
                 (!tailGuard.protected && legacyTripleGate)
         }
-        val suspect = !confirmed && fusionAllowsConfirm && prob >= thrSuspect
+        val suspect = !confirmed &&
+            !latePostscriptTailBlocked &&
+            (!zeroForeignFlashbackBlocked || postSemLowRatio >= 0.65) &&
+            fusionAllowsConfirm &&
+            prob >= thrSuspect
         return V8MidSpliceEvalResult(
             confirmed = confirmed,
             suspect = suspect,
@@ -761,6 +788,7 @@ class V8PsbmtDetector(
         wholeForeignLeadScore: Double,
         hasTailSceneBreak: Boolean,
         titleKeywords: List<String>,
+        fragmentSoup: V8FragmentSoupResult = V8FragmentSoupResult(confirmed = false, suspect = false),
         onNeedFuture: () -> Unit = {}
     ): List<V8Candidate> {
         val offsets = candidateOffsets(text)
@@ -883,7 +911,25 @@ class V8PsbmtDetector(
                     hasTailSceneBreak = hasTailSceneBreak,
                     titleKeywords = titleKeywords
                 )
-                guard.protected
+                val latePostscriptInCandidate = !fragmentSoup.confirmed &&
+                    !fragmentSoup.suspect &&
+                    !fragmentTail &&
+                    text.length >= 1600 &&
+                    offset * 100 >= text.length * 72 &&
+                    (text.length - offset) <= 650 &&
+                    wholeCastOwnScore >= 6.0 &&
+                    (sufCast?.foreignLeadScore ?: 0.0) < 4.5
+                val zeroForeignFlashbackInCandidate = !fragmentSoup.confirmed &&
+                    !fragmentSoup.suspect &&
+                    !fragmentTail &&
+                    castProfile.reliable &&
+                    wholeCastOwnScore >= 3.5 &&
+                    wholeForeignLeadScore == 0.0 &&
+                    (sufCast?.foreignLeadScore ?: 0.0) == 0.0 &&
+                    sufWorld.foreignWorldAllScore < 2.5 &&
+                    text.length >= 1600 &&
+                    offset >= 256
+                guard.protected || latePostscriptInCandidate || zeroForeignFlashbackInCandidate
             } else {
                 false
             }
@@ -911,7 +957,13 @@ class V8PsbmtDetector(
                         val suffixFullMatch = suffixCastCache.getOrPut(offset) {
                             castProfile.match(text.substring(offset))
                         }
-                        suffixFullMatch.ownScore == 0.0 && (
+                        val lateNonForeignPostscript = !fragmentSoup.confirmed &&
+                            !fragmentSoup.suspect &&
+                            !fragmentTail &&
+                            suffixFullMatch.foreignLeadScore == 0.0 &&
+                            offset * 100 >= text.length * 72 &&
+                            text.length - offset <= 650
+                        !lateNonForeignPostscript && suffixFullMatch.ownScore == 0.0 && (
                             (suffixFullMatch.foreignLeadScore >= config.castSpliceForeignLead &&
                                 (suffixSemanticLowRatio >= 0.25 || suffixIdentityLowRatio >= 0.40)) ||
                                 (suffixSemanticLowRatio >= 0.45 && suffixIdentityLowRatio >= 0.45)
@@ -1618,12 +1670,28 @@ class V8PsbmtDetector(
             matchesTitleKeywordsInTail(bodyTailText, titleKeywords) &&
             wholeSalient.ratio >= 0.35
 
+        val zeroForeignFlashbackWholeProtected = !midSpliceConfirmed &&
+            !fragmentSoup.confirmed &&
+            !fragmentSoup.suspect &&
+            !fusionStrongWrong &&
+            castProfile.reliable &&
+            currentCast != null &&
+            currentCast.protagonistHits >= 1 &&
+            currentCast.ownScore >= 6.0 &&
+            currentCast.foreignLeadScore == 0.0 &&
+            wholeWorld.foreignWorldAllScore < 2.5 &&
+            bodyTailWorld.foreignWorldAllScore < 2.5 &&
+            (!salientProfile.reliable || wholeSalient.ratio >= 0.45) &&
+            lowRatio <= 0.78 &&
+            semanticLowRatio <= 0.78
+
         val protectedOwn = bodyProtectedOwnCast ||
             salientProtected ||
             bigramProtected ||
             tailWorldProtected ||
             sceneBreakProtected ||
-            titleTailProtected
+            titleTailProtected ||
+            zeroForeignFlashbackWholeProtected
         val tailRisk = !protectedOwn && (baseTailRisk || castTailRisk)
         val dualStrongWrong = !protectedOwn && (baseDualStrongWrong || castDualWrong || bigramDualWrong || fusionStrongWrong)
         val suspectWrong = !protectedOwn && (baseSuspectWrong || castSuspect || fusionSuspectWrong)

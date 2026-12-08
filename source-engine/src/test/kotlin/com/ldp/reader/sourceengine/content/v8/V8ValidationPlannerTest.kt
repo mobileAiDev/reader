@@ -415,6 +415,24 @@ class V8ValidationPlannerTest {
         assertEquals(candidates.toSet(), plan.contextPositions)
     }
 
+    @Test
+    fun allowsUnnumberedFinalChaptersUnlessExplicitNonStoryTitle() {
+        val chapters = (0 until 30).map { idx ->
+            val title = when (idx) {
+                12 -> "无题测试"
+                28 -> "请假"
+                29 -> "不好说"
+                else -> "第${idx + 1}章 青灯照影"
+            }
+            V8ValidationChapter(index = idx, title = title)
+        }
+        val plan = planner.selectChapters(chapters) { pos, _ -> storyContent(pos) }
+        assertTrue("middle unnumbered title must still be excluded", 12 !in plan.targetIndexes)
+        assertTrue("explicit final non-story title '请假' must stay excluded", 28 !in plan.targetIndexes)
+        assertTrue("non-excluded unnumbered final chapter '不好说' must be scanned", 29 in plan.targetIndexes)
+        assertTrue("non-excluded unnumbered final chapter must never be an anchor", 29 !in plan.contextIndexes)
+    }
+
     private fun mark(index: Int, state: V8ChapterMarkState): V8ChapterMarkResult {
         return V8ChapterMarkResult(
             chapterIndex = index,

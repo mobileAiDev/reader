@@ -968,17 +968,24 @@ class V8BookCastProfile(
             return offsets
         }
 
-        internal fun extractCandidateNamesForCrossSource(text: String): Set<String> {
+        internal fun extractStrongEntityNames(text: String, minRawHits: Int = 1): Set<String> {
             if (text.isBlank()) return emptySet()
             val normalized = normalizeForScan(text)
             val frames = extractChapterFrames(normalized)
             val out = LinkedHashSet<String>()
             frames.forEach { (cand, count) ->
-                if (looksLikeName(cand, frameChapters = 1, frameHits = count)) {
+                if (cand.length >= 2 &&
+                    looksLikeName(cand, frameChapters = 1, frameHits = count) &&
+                    (minRawHits <= 1 || countOccurrences(normalized, cand) >= minRawHits)
+                ) {
                     out.add(cand)
                 }
             }
             return out
+        }
+
+        internal fun extractCandidateNamesForCrossSource(text: String): Set<String> {
+            return extractStrongEntityNames(text, minRawHits = 1)
         }
 
         private fun normalizeForScan(raw: String): String {

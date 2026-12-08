@@ -445,6 +445,108 @@ class V8PsbmtDetectorTest {
     }
 
     @Test
+    fun blocksLatePostscriptAndZeroForeignFlashbackWithoutFragmentSoup() {
+        fun buildBookChapter(seed: Int): String = buildString {
+            val places = listOf("北荒古刹", "青石长阶", "山门禁地", "星图碑林")
+            val artifacts = listOf("青铜星纹", "赤玉符印", "玄铁古剑", "白玉阵盘")
+            val place = places[seed % places.size]
+            val artifact = artifacts[seed % artifacts.size]
+            repeat(15) { idx ->
+                append("林远站在${place}前审视第${seed + idx + 1}道${artifact}，陈平点头说道此处灵脉颇为稳固。")
+                append("苏雪看着林远与陈平低声说道今夜风雪太急，且先在殿外替林远护法，待阵成便回山门。")
+                append("林远笑道不妨事，陈平与苏雪各守一角，合力催动${artifact}镇住${place}。")
+            }
+        }
+        val ownBody = buildBookChapter(0)
+        val postscript = buildString {
+            append("\n这一卷写到这里总算告一段落，前面山门伏笔和因果总算收束了，谢谢各位道友一路订阅支持。")
+            append("下一卷我会调整下节奏，先把几条支线写透再开大场面，感谢大家陪伴，咱们下卷见。")
+        }
+        val flashbackTail = listOf(
+            "当年初入江湖之时，他背着一把缺口长刀走过漫长黄土驿道，鞋底早已磨穿却始终不肯回头。",
+            "春雨绵绵的日子里，他借宿在荒村破庙檐下生火烤衣，听着屋外蛙鸣直到东方微微泛白。",
+            "盛夏酷暑难熬，他挑着两桶山泉沿着崎岖小径爬上山顶，累极了便靠着松树歇息片刻。",
+            "入秋以后北风渐凉，集市上的行商纷纷收拾货摊南下，他独自坐在茶寮角落喝了一碗粗茶。",
+            "寒冬腊月大雪封路，老船夫摇着木桨带他渡过冰冷江面，两岸芦苇在风中沙沙作响。",
+            "少年时曾遇过一位瞎眼说书人，对方教他辨认天边星斗方位，又劝他莫因一时得失乱了心绪。",
+            "后来他在南方小镇打铁两年，日复一日挥锤锻打烧红生铁，练就了一双极其稳当的手腕。",
+            "偶有游方郎中路过铺子，见他气度沉稳便赠予半本残缺医方，嘱咐他遇人危难时酌情施救。",
+            "那几年四处漂泊虽清苦，却让他看遍世间百态，明白寻常百姓最盼望的不过安稳度日。",
+            "某日清晨他醒来推开木窗，忽见远方群峰云雾散尽，心中长久以来的郁结竟在瞬间化开。",
+            "从此无论置身喧嚣闹市还是幽静深谷，他都能静下心来倾听万物声音，再也不曾焦虑急躁。",
+            "回忆如流水般静静淌过心田，那些早已模糊的旧日面孔如今想来依然令人感到踏实温暖。",
+            "往昔种种艰辛早已随风散去，只留下沉甸甸的阅历支撑着他继续迈出下一步。",
+            "夜风拂过衣角带来阵阵清凉，他长吐一口浊气，慢慢从遥远记忆里抽回思绪重新睁开双眸。",
+            "过往的遗憾不必再去强求弥补，唯独这份历经磨砺而不改的本心值得用一生去守护。",
+            "思定之后他起身拍去衣衫尘土，神色恢复如常，目光比先前更加澄澈坚定。"
+        ).joinToString("") + listOf(
+            "记得幼时母亲常在油灯下缝补旧衣，轻声叮嘱做人应当守信重诺切不可忘本。",
+            "邻家老木匠手艺精湛，闲暇时总会削出几个精致木马送给巷口玩耍的孩童。",
+            "每当端午佳节来临，河岸两边便会响起整齐鼓点，两岸观战人群欢呼声此起彼伏。",
+            "清明时节细雨纷纷，村里长辈带着晚辈提着竹篮前往后山祭扫先人坟冢。",
+            "中秋夜晚圆月高悬，院中石桌上摆着几枚桂花饼与一壶清淡米酒，全家人围坐闲话家常。",
+            "这些平凡而琐碎的旧事虽然微不足道，却在岁月深处悄悄塑造了如今的性格与担当。",
+            "后来走过许多陌生城镇，见过繁华喧闹也见过冷清萧条，方知世事大多盛衰交替各有缘由。",
+            "每当夜深人静独自坐在窗前温习旧时功课，昔日师友叮嘱的言语便会悄然浮上心头。",
+            "路途再远总有抵达尽头的一天，重要的是每一步都踩在实地之上切勿心浮气躁。",
+            "风吹过屋檐铜铃发出清脆声响，将远方飘散的思绪轻轻拉回眼前这间宁静庭院。",
+            "他缓缓闭上眼睛回味当年在山间采药辨草的日子，鼻尖仿佛还能嗅到清晨露水气息。",
+            "无论前方道路还有多少曲折险阻，经历了漫长岁月沉淀的心境早已不会轻易动摇。"
+        ).joinToString("")
+        val postscriptChapter = ownBody + postscript
+        val flashbackChapter = ownBody.take(750) + "\n" + flashbackTail
+
+        val semanticModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = referenceTexts.flatMap { txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+                fun vec(s: String): Map<String, Double> {
+                    return if (s.contains("林远") || s.contains("陈平") || s.contains("北荒古刹")) {
+                        mapOf("story" to 0.96, "other" to 0.28)
+                    } else {
+                        mapOf("story" to 0.10, "other" to 0.995)
+                    }
+                }
+                val chIdx = windows.indices.map { 0 }.toIntArray()
+                val allWin = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = v8BuildIdf(allWin, config),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx
+                )
+            }
+        }
+
+        val refs = (0..3).map { i -> V8ChapterContext(i, "第${i + 1}章", buildBookChapter(i + 1)) }
+        val localDetector = V8PsbmtDetector(semanticModel = semanticModel)
+
+        val postResult = localDetector.detect(
+            V8PsbmtInput(refs, V8ChapterContext(4, "第5章 终章", postscriptChapter), emptyList())
+        )
+        assertTrue(
+            "Late non-soup author postscript must not confirm WRONG: $postResult",
+            postResult.status != V8PsbmtStatus.WRONG_CONFIRMED
+        )
+
+        val flashResult = localDetector.detect(
+            V8PsbmtInput(refs, V8ChapterContext(4, "第5章 入梦", flashbackChapter), emptyList())
+        )
+        assertTrue(
+            "Zero-foreign non-soup flashback must not confirm WRONG: $flashResult",
+            flashResult.status != V8PsbmtStatus.WRONG_CONFIRMED
+        )
+    }
+
+    @Test
     fun reportsBgeTargetBooksValidationWhenEnabled() {
         assumeTrue("set -Dv8BgeTargetValidation=true to run BGE target-book validation",
             System.getProperty("v8BgeTargetValidation", "false") == "true")

@@ -254,12 +254,19 @@ class V8SourceChapterValidator(
                 detectorMsAccumulator = { elapsed -> detectorMs += elapsed },
                 cacheHitAccumulator = { detectorCacheHits += 1 }
             )
-            if (bridgedResult != null) {
-                activeCast = bridgedResult
+                if (bridgedResult != null) {
+                    activeCast = bridgedResult
+                }
             }
-        }
 
-        applyDualClusterTailRefinement(
+            applyAdjacentEntityContinuityRescue(
+                marks = marks,
+                sortedByIndex = sortedByIndex,
+                qualityByIndex = qualityByIndex,
+                baselineLength = baselineLength
+            )
+
+            applyDualClusterTailRefinement(
             marks = marks,
             sortedByIndex = sortedByIndex,
             qualityByIndex = qualityByIndex,
@@ -733,6 +740,179 @@ class V8SourceChapterValidator(
         return if (hop1Changed || hop2Changed) latestProfile else null
     }
 
+    private fun applyAdjacentEntityContinuityRescue(
+        marks: MutableList<V8ChapterMarkResult>,
+        sortedByIndex: Map<Int, V8ChapterInput>,
+        qualityByIndex: Map<Int, V8ChapterQualityResult>,
+        baselineLength: Int?
+    ) {
+        if (marks.isEmpty()) return
+        val cleanedBodyCache = HashMap<Int, String>(marks.size * 2)
+        val entitiesCache = HashMap<String, Set<String>>(marks.size * 4)
+
+        fun cleanedBody(chapterIndex: Int): String? {
+            return cleanedBodyCache[chapterIndex] ?: run {
+                val chapter = sortedByIndex[chapterIndex] ?: return@run null
+                detector.cleanBody(chapter.content, chapter.title).also { body ->
+                    cleanedBodyCache[chapterIndex] = body
+                }
+            }
+        }
+
+        fun entitiesFor(chapterIndex: Int, tag: String, slice: String): Set<String> {
+            return entitiesCache.getOrPut("$chapterIndex#$tag") {
+                V8BookCastProfile.extractStrongEntityNames(slice, minRawHits = 1)
+            }
+        }
+
+        for (pass in 1..2) {
+            val snapshot = marks.toList()
+            var changedInPass = false
+            for (i in snapshot.indices) {
+                val mark = snapshot[i]
+                val isSuspectInconclusive = mark.state == V8ChapterMarkState.INCONCLUSIVE &&
+                    mark.reasons.any { it.contains("status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}") }
+                if (mark.state != V8ChapterMarkState.WRONG && !isSuspectInconclusive) continue
+                if (mark.reasons.any {
+                        it.contains("fragmentSoup") ||
+                            it.contains("extrapolated") ||
+                            it.contains("embeddedHeading") ||
+                            it.contains("duplicate")
+                    }
+                ) {
+                    continue
+                }
+                val quality = qualityByIndex[mark.chapterIndex] ?: continue
+                if (!quality.usableForStory) continue
+
+                val curText = cleanedBody(mark.chapterIndex) ?: continue
+                if (curText.length < ENTITY_CONTINUITY_MIN_BODY_CHARS) continue
+                if (baselineLength != null && baselineLength >= 1800 && curText.length < (baselineLength * 55) / 100) {
+                    continue
+                }
+
+                val header = mark.reasons.firstOrNull().orEmpty()
+                val typeName = V8_TYPE_REGEX.find(header)?.groupValues?.getOrNull(1)
+                val offset = OFFSET_REGEX.find(header)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+                val prevIdx = findAdjacentNormalMarkIndex(snapshot, i, step = -1)
+                val nextIdx = findAdjacentNormalMarkIndex(snapshot, i, step = 1)
+                if (prevIdx == null && nextIdx == null) continue
+
+                val prevMark = prevIdx?.let { snapshot[it] }
+                val nextMark = nextIdx?.let { snapshot[it] }
+                val prevTail = prevMark?.let { pm -> cleanedBody(pm.chapterIndex)?.takeLast(ENTITY_CONTINUITY_SLICE_CHARS) }
+                val nextHead = nextMark?.let { nm -> cleanedBody(nm.chapterIndex)?.take(ENTITY_CONTINUITY_SLICE_CHARS) }
+
+                val rescued = when (typeName) {
+                    V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT.name,
+                    V8PsbmtType.POSSIBLE_TAIL_CLUSTER.name -> {
+                        val curHead = curText.take(ENTITY_CONTINUITY_SLICE_CHARS)
+                        val curTail = curText.takeLast(ENTITY_CONTINUITY_SLICE_CHARS)
+                        val curHeadNames = entitiesFor(mark.chapterIndex, "H", curHead)
+                        val curTailNames = entitiesFor(mark.chapterIndex, "T", curTail)
+
+                        val prevNames = prevTail?.let { pt -> entitiesFor(prevMark.chapterIndex, "T", pt) }.orEmpty()
+                        val nextNames = nextHead?.let { nh -> entitiesFor(nextMark.chapterIndex, "H", nh) }.orEmpty()
+
+                        val prevBridge = if (prevTail != null) {
+                            sharedStrongEntityCount(prevTail, prevNames, curHead, curHeadNames)
+                        } else {
+                            0
+                        }
+                        val prevTailContinues = prevTail != null &&
+                            sharedStrongEntityCount(prevTail, prevNames, curTail, curTailNames) >= 1
+                        val nextBridge = if (nextHead != null) {
+                            sharedStrongEntityCount(curTail, curTailNames, nextHead, nextNames)
+                        } else {
+                            0
+                        }
+
+                        (prevBridge >= 2 && prevTailContinues) ||
+                            nextBridge >= 2 ||
+                            (prevBridge >= 1 && nextBridge >= 1)
+                    }
+
+                    V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT.name -> {
+                        if (offset != null && offset in 1 until curText.length) {
+                            val suffixText = curText.substring(offset)
+                            val suffixNames = entitiesFor(mark.chapterIndex, "S$offset", suffixText)
+                            val nextBridge = if (nextHead != null) {
+                                val nextNames = entitiesFor(nextMark.chapterIndex, "H", nextHead)
+                                sharedStrongEntityCount(suffixText, suffixNames, nextHead, nextNames)
+                            } else {
+                                0
+                            }
+                            val prevBridge = if (prevTail != null) {
+                                val prevNames = entitiesFor(prevMark.chapterIndex, "T", prevTail)
+                                sharedStrongEntityCount(prevTail, prevNames, suffixText, suffixNames)
+                            } else {
+                                0
+                            }
+                            nextBridge >= 2 || prevBridge >= 2
+                        } else {
+                            false
+                        }
+                    }
+
+                    else -> false
+                }
+
+                if (rescued) {
+                    marks[i] = mark.copy(
+                        state = V8ChapterMarkState.NORMAL,
+                        confidence = 0.78,
+                        suggestionState = V8NovelStateOutputType.NORMAL,
+                        action = V8CleanAction.KEEP,
+                        reasons = (mark.reasons + "v8 adjacentEntityContinuity=true").take(12)
+                    )
+                    changedInPass = true
+                }
+            }
+            if (!changedInPass) break
+        }
+    }
+
+    private fun findAdjacentNormalMarkIndex(
+        marks: List<V8ChapterMarkResult>,
+        originPos: Int,
+        step: Int
+    ): Int? {
+        val originChapterIndex = marks[originPos].chapterIndex
+        var cursor = originPos + step
+        var skippedNonStory = 0
+        while (cursor in marks.indices) {
+            val candidate = marks[cursor]
+            val gap = kotlin.math.abs(candidate.chapterIndex - originChapterIndex)
+            val maxGap = if (skippedNonStory > 0) 3 else 2
+            if (gap > maxGap) return null
+            if (candidate.state == V8ChapterMarkState.NON_STORY) {
+                if (skippedNonStory >= 1) return null
+                skippedNonStory += 1
+                cursor += step
+                continue
+            }
+            return if (candidate.state == V8ChapterMarkState.NORMAL) cursor else null
+        }
+        return null
+    }
+
+    private fun sharedStrongEntityCount(
+        sourceText: String,
+        sourceNames: Set<String>,
+        targetText: String,
+        targetNames: Set<String>
+    ): Int {
+        if (sourceNames.isEmpty() || targetNames.isEmpty()) return 0
+        val union = LinkedHashSet<String>(sourceNames.size + targetNames.size)
+        union.addAll(sourceNames)
+        union.addAll(targetNames)
+        return union.count { name ->
+            (name in sourceNames && (name in targetNames || targetText.contains(name))) ||
+                (name in targetNames && sourceText.contains(name))
+        }
+    }
+
     private fun applyDualClusterTailRefinement(
         marks: MutableList<V8ChapterMarkResult>,
         sortedByIndex: Map<Int, V8ChapterInput>,
@@ -1050,7 +1230,10 @@ class V8SourceChapterValidator(
         private const val CLIFF_BASELINE_MIN_CHARS = 2_400
         private const val REFERENCE_PROFILE_CACHE_MAX_ENTRIES = 4
         private const val QUALITY_CACHE_MAX_ENTRIES = 512
+        private const val ENTITY_CONTINUITY_SLICE_CHARS = 1400
+        private const val ENTITY_CONTINUITY_MIN_BODY_CHARS = 1200
         private val OFFSET_REGEX = Regex("""\boffset=(\d+)\b""")
+        private val V8_TYPE_REGEX = Regex("""\btype=([A-Z0-9_]+)\b""")
     }
 }
 

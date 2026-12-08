@@ -255,6 +255,30 @@ class V8TailBoundarySearchSessionTest {
         assertTrue(epilogueSession.earlyStoppedClean)
     }
 
+    @Test
+    fun expandsInternalPatchyWrongGapsAndRightCleanGuardBeyondTailLo() {
+        val total = 500
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(index = idx, title = "第${idx + 1}章") }
+        val session = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        // Corrupt blocks: trailing cluster 489..499, patchy cluster 467..469? Notice INITIAL_SPARSE_TAIL_OFFSETS=32
+        // lands on 499-32=467 and 24->475, 16->483. Putting an earlier bad mark at 467 with clean 468(N) tests
+        // the symmetric right clean guard (469), and putting clean 484..486 with wrong 489..499 (<3 gap from
+        // probed 483->489) tests trailing bad-start refinement across 487..488 even when HOLE_SKIP_LOOKBACK bridges!
+        val badSet = (489..total - 1).toSet() + setOf(468, 470)
+        var guard = 0
+        val probed = LinkedHashSet<Int>()
+        while (!session.isDone && guard++ < 25) {
+            val batch = session.nextBatch() ?: break
+            probed.addAll(batch.targetIndexes)
+            val batchMarks = batch.targetIndexes.map { idx ->
+                mark(idx, if (idx in badSet) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL)
+            }
+            session.acceptBatch(batch.targetIndexes, batchMarks)
+        }
+        assertTrue("expected symmetric 2-chapter right guard to probe ch470 after 468(W)+469(N) or ch469, probed=$probed", 470 in probed)
+        assertTrue("expected trailing gap before 489(W) to be probed (487 or 488), probed=$probed", 487 in probed || 488 in probed)
+    }
+
     private fun mark(
         index: Int,
         state: V8ChapterMarkState,

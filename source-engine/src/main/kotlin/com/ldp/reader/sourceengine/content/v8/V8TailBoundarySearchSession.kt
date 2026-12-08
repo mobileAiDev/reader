@@ -452,11 +452,10 @@ class V8TailBoundarySearchSession(
     private fun scheduleEarlierBlockExpansion(tailBracket: Bracket?): Boolean {
         updateEffectiveBudgetForPatchy()
         val tailLo = tailBracket?.verifiedLo ?: Int.MAX_VALUE
-        val sortedBad = marksByPos.entries
+        val earlierBad = marksByPos.entries
             .filter { (pos, mark) -> pos < tailLo && isBadPos(pos) && !isTransparentNonStoryPos(pos) }
             .map { (pos, _) -> pos }
             .sorted()
-        if (sortedBad.isEmpty()) return false
 
         val sortedStoryNormal = marksByPos.entries
             .filter { (_, mark) -> mark.state == V8ChapterMarkState.NORMAL }
@@ -464,9 +463,9 @@ class V8TailBoundarySearchSession(
             .sorted()
 
         val additions = LinkedHashSet<Int>()
-        // Group disjoint earlier bad marks (split by any intervening NORMAL mark or huge gap > 96)
+        // Group disjoint earlier bad marks below tailLo (split by any intervening NORMAL mark or huge gap > 160)
         val runs = ArrayList<MutableList<Int>>()
-        sortedBad.forEach { badPos ->
+        earlierBad.forEach { badPos ->
             val prevRun = runs.lastOrNull()
             val prevBad = prevRun?.lastOrNull()
             val interveningNormal = prevBad != null && sortedStoryNormal.any { it in (prevBad + 1) until badPos }
@@ -484,14 +483,22 @@ class V8TailBoundarySearchSession(
 
             // 1. Expand right edge of earlier block toward first NORMAL above rightBad
             val rightNormal = sortedStoryNormal.firstOrNull { it > rightBad }
-            if (rightNormal != null && rightNormal - rightBad > 1) {
+            if (rightNormal != null) {
                 val gap = rightNormal - rightBad
-                if (gap <= 6) {
-                    for (p in (rightBad + 1) until rightNormal) {
-                        if (p !in probedPositions && !isTransparentNonStoryPos(p)) additions.add(p)
+                if (gap > 1) {
+                    if (gap <= 6) {
+                        for (p in (rightBad + 1) until rightNormal) {
+                            if (p !in probedPositions && !isTransparentNonStoryPos(p)) additions.add(p)
+                        }
+                    } else {
+                        nearestUnprobedInOpenRange(rightBad, rightNormal)?.let(additions::add)
                     }
-                } else {
-                    nearestUnprobedInOpenRange(rightBad, rightNormal)?.let(additions::add)
+                } else if (rightNormal + 1 < chapters.size) {
+                    // Verify clean guard above rightNormal (symmetric 2-chapter right guard)
+                    val guardNext = rightNormal + 1
+                    if (guardNext !in probedPositions && !isTransparentNonStoryPos(guardNext)) {
+                        additions.add(guardNext)
+                    }
                 }
             }
 
@@ -522,7 +529,7 @@ class V8TailBoundarySearchSession(
                 patchyBackStep = (patchyBackStep * 2).coerceAtMost(chapters.size)
             }
 
-            // 3. Fill wide interior gaps (> 26 chapters) inside this bad block so extrapolation is dense
+            // 3. Fill wide interior gaps (> 26 chapters) inside this earlier bad block so extrapolation is dense
             if (rightBad - leftBad > PATCHY_INTERIOR_GAP_MAX) {
                 for (k in 0 until run.lastIndex) {
                     val a = run[k]
@@ -530,6 +537,25 @@ class V8TailBoundarySearchSession(
                     if (b - a > PATCHY_INTERIOR_GAP_MAX) {
                         nearestUnprobedInOpenRange(a, b)?.let(additions::add)
                     }
+                }
+            }
+        }
+
+        // Also refine unprobed narrow gap (2..6) at the start of the final trailing bad cluster if computeBracket
+        // skipped past an internal clean guard due to HOLE_SKIP_LOOKBACK_CHAPTERS.
+        val highestNormal = sortedStoryNormal.lastOrNull()
+        if (highestNormal != null) {
+            val firstTrailingBad = marksByPos.entries
+                .asSequence()
+                .filter { (pos, mark) -> pos > highestNormal && isBadOrSuspect(mark) && mark.state != V8ChapterMarkState.NON_STORY }
+                .map { (pos, _) -> pos }
+                .minOrNull()
+            if (firstTrailingBad != null &&
+                firstTrailingBad - highestNormal in 2..6 &&
+                probedPositions.size + (firstTrailingBad - highestNormal - 1) <= effectiveMaxProbedChapters
+            ) {
+                for (p in (highestNormal + 1) until firstTrailingBad) {
+                    if (p !in probedPositions && !isTransparentNonStoryPos(p)) additions.add(p)
                 }
             }
         }
