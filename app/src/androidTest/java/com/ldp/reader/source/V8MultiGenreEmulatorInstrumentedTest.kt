@@ -10,9 +10,11 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.google.gson.Gson
 import com.ldp.reader.model.bean.BookChapterBean
 import com.ldp.reader.model.bean.CollBookBean
+import com.ldp.reader.sourceengine.EngineResult
 import com.ldp.reader.sourceengine.content.v8.V8BigramProfile
 import com.ldp.reader.sourceengine.content.v8.V8BookCastProfile
 import com.ldp.reader.sourceengine.content.v8.V8ChapterInput
+import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkResult
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
 import com.ldp.reader.sourceengine.content.v8.V8ChapterQualityGate
 import com.ldp.reader.sourceengine.content.v8.V8CrossSourceCandidate
@@ -28,19 +30,34 @@ import com.ldp.reader.sourceengine.legado.HttpRequest
 import com.ldp.reader.sourceengine.legado.HttpResponse
 import com.ldp.reader.sourceengine.legado.LegadoRuleSet
 import com.ldp.reader.sourceengine.legado.LegadoSourceEngine
+import com.ldp.reader.sourceengine.legado.LegadoSourceImporter
 import com.ldp.reader.sourceengine.model.BookSource
+import com.ldp.reader.sourceengine.model.BookSourceType
 import com.ldp.reader.sourceengine.model.SourceBook
+import com.ldp.reader.sourceengine.model.SourceBookDetail
 import com.ldp.reader.sourceengine.model.SourceChapter
 import java.io.File
+import java.net.Proxy
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1201,4 +1218,795 @@ class V8MultiGenreEmulatorInstrumentedTest {
         val altChapters: List<AltCorpusChapter> = emptyList()
     )
     private data class WideSpanCorpusData(val books: List<WideSpanBook> = emptyList())
+
+    private data class LiveBookCandidate(
+        val bookName: String = "",
+        val author: String = "",
+        val genre: String = "",
+        val origin: String = ""
+    )
+
+    private data class LiveBookAuditRow(
+        val bookName: String = "",
+        val genre: String = "",
+        val author: String = "",
+        val sourceName: String = "",
+        val sourceHost: String = "",
+        val status: String = "",
+        val reason: String = "",
+        val catalogSize: Int = 0,
+        val probedCount: Int = 0,
+        val normal: Int = 0,
+        val wrong: Int = 0,
+        val inconclusive: Int = 0,
+        val nonStory: Int = 0,
+        val badExtraction: Int = 0,
+        val probedWrongCount: Int = 0,
+        val extrapolatedWrongCount: Int = 0,
+        val registryMatched: Int = 0,
+        val terminalWrong: Int = 0,
+        val crossSourceRescued: Int = 0,
+        val duplicateChapterFetches: Int = 0,
+        val duplicateUrls: List<String> = emptyList(),
+        val sharedProbeCacheHits: Long = 0L,
+        val sharedProbeCoalescedHits: Long = 0L,
+        val maxRunningPercent: Int = 0,
+        val terminalPercent: Int = 0,
+        val monotonicProgress: Boolean = true,
+        val refMedianLen: Int = 0,
+        val searchMs: Long = 0L,
+        val tocMs: Long = 0L,
+        val durationMs: Long = 0L,
+        val pssMb: Double = 0.0
+    )
+
+    private data class LiveBookSnippetRow(
+        val bookName: String = "",
+        val sourceName: String = "",
+        val sourceHost: String = "",
+        val catalogSize: Int = 0,
+        val chapterIndex: Int = 0,
+        val chapterTitle: String = "",
+        val state: String = "",
+        val sampleKind: String = "",
+        val rawLen: Int = 0,
+        val refMedianLen: Int = 0,
+        val lineCount: Int = 0,
+        val reasons: String = "",
+        val head250: String = "",
+        val tail500: String = ""
+    )
+
+    private class LiveCountingHttpFetcher(
+        private val delegate: HttpFetcher
+    ) : HttpFetcher {
+        val trackingEnabled = AtomicBoolean(false)
+        @Volatile
+        var trackedUrls: Set<String> = emptySet()
+        val fetchCounts = ConcurrentHashMap<String, AtomicInteger>()
+        val cachedResponses = ConcurrentHashMap<String, HttpResponse>()
+
+        fun beginBook(chapterUrls: Set<String>) {
+            fetchCounts.clear()
+            cachedResponses.clear()
+            trackedUrls = chapterUrls
+            trackingEnabled.set(true)
+        }
+
+        fun endBook() {
+            trackingEnabled.set(false)
+            trackedUrls = emptySet()
+        }
+
+        fun clearBookCache() {
+            fetchCounts.clear()
+            cachedResponses.clear()
+        }
+
+        override fun fetch(request: HttpRequest): HttpResponse {
+            val response = delegate.fetch(request)
+            if (trackingEnabled.get()) {
+                cachedResponses[request.url] = response
+                cachedResponses[response.finalUrl] = response
+                if (request.url in trackedUrls) {
+                    fetchCounts.computeIfAbsent(request.url) { AtomicInteger(0) }.incrementAndGet()
+                }
+            }
+            return response
+        }
+    }
+
+    @Test
+    fun verifies100RealLiveBooksOnArm64WhenRequested() = runBlocking {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(
+            "Pass -e v8Live100Books true to run live 100-book ARM64 audit",
+            args.getString("v8Live100Books") == "true"
+        )
+        val targetBooks = (args.getString("v8LiveTargetBooks")?.toIntOrNull() ?: 100).coerceAtLeast(1)
+        val candidatesFile = File(args.getString("v8LiveCandidatesPath") ?: "/data/local/tmp/books_100_live.json")
+        assumeTrue("Missing ${candidatesFile.absolutePath}", candidatesFile.isFile)
+        val candidates: List<LiveBookCandidate> = gson
+            .fromJson(candidatesFile.readText(Charsets.UTF_8), Array<LiveBookCandidate>::class.java)
+            ?.toList()
+            ?.filter { it.bookName.isNotBlank() }
+            ?: emptyList()
+        assertTrue("No candidates in ${candidatesFile.absolutePath}", candidates.isNotEmpty())
+
+        val appContext = InstrumentationRegistry.getInstrumentation().targetContext
+        val outDir = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "v6_live100").apply { mkdirs() }
+        val resultsFile = File(outDir, "live_100_results.jsonl")
+        val snippetsFile = File(outDir, "live_100_snippets.jsonl")
+
+        val doneOkTitles = HashSet<String>()
+        val attemptedSkipTitles = HashSet<String>()
+        if (resultsFile.isFile) {
+            resultsFile.readLines(Charsets.UTF_8).forEach { line ->
+                if (line.isBlank()) return@forEach
+                runCatching {
+                    val row = gson.fromJson(line, LiveBookAuditRow::class.java)
+                    if (row.status == "OK") {
+                        doneOkTitles.add(row.bookName)
+                    } else if (row.bookName.isNotBlank()) {
+                        attemptedSkipTitles.add(row.bookName)
+                    }
+                }
+            }
+        }
+        var okCount = doneOkTitles.size
+        report("LIVE100_START outDir=${outDir.absolutePath} candidates=${candidates.size} resumeOk=$okCount target=$targetBooks")
+
+        val sourcesJson = appContext.assets.open("source-engine/book-sources.json")
+            .bufferedReader(Charsets.UTF_8)
+            .use { it.readText() }
+        val imported = when (val res = LegadoSourceImporter().importJson(sourcesJson)) {
+            is EngineResult.Success -> res.value.sources
+            is EngineResult.Failure -> error("Failed importing book-sources.json: ${res.failure}")
+        }
+        val allSources = imported
+            .filter { it.enabled && it.sourceType == BookSourceType.TEXT && SourceEngineCompatibility.isCompatible(it) }
+            .filter { !it.searchUrl.isNullOrBlank() }
+
+        val okDispatcher = okhttp3.Dispatcher().apply {
+            maxRequests = 48
+            maxRequestsPerHost = 16
+        }
+        val okClient = OkHttpClient.Builder()
+            .dispatcher(okDispatcher)
+            .proxy(Proxy.NO_PROXY)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+        val rawFetcher = OkHttpSourceEngineFetcher(5_000, 7_000, okClient::newCall)
+        val searchEngine = LegadoSourceEngine(rawFetcher)
+
+        val hostOkCount = ConcurrentHashMap<String, Int>()
+        val sourceSuccessCount = ConcurrentHashMap<String, Int>()
+        val sourceFailStreak = ConcurrentHashMap<String, Int>()
+
+        fun sourceHost(src: BookSource): String {
+            return V8CrossSourceVerifier.normalizeHost(src.sourceUrl).ifBlank { src.sourceUrl }
+        }
+
+        fun rankedSources(): List<BookSource> {
+            return allSources.sortedWith(
+                compareBy<BookSource> { (sourceFailStreak[it.sourceUrl] ?: 0) >= 3 }
+                    .thenBy { sourceFailStreak[it.sourceUrl] ?: 0 }
+                    .thenBy { (hostOkCount[sourceHost(it)] ?: 0) >= 12 }
+                    .thenBy { (hostOkCount[sourceHost(it)] ?: 0) / 4 }
+                    .thenByDescending { sourceSuccessCount[it.sourceUrl] ?: 0 }
+            )
+        }
+
+        fun selectWave1Sources(ranked: List<BookSource>): List<BookSource> {
+            val picked = ArrayList<BookSource>(8)
+            val seenHosts = HashSet<String>()
+            val proven = ranked.filter { (sourceSuccessCount[it.sourceUrl] ?: 0) > 0 && (sourceFailStreak[it.sourceUrl] ?: 0) < 3 }
+            for (src in proven) {
+                if (picked.size >= 3) break
+                val h = sourceHost(src)
+                if (seenHosts.add(h)) picked.add(src)
+            }
+            for (src in ranked) {
+                if (picked.size >= 8) break
+                if (src in picked) continue
+                val h = sourceHost(src)
+                if (seenHosts.add(h)) picked.add(src)
+            }
+            for (src in ranked) {
+                if (picked.size >= 8) break
+                if (src !in picked) picked.add(src)
+            }
+            return picked
+        }
+
+        if (resultsFile.isFile) {
+            resultsFile.readLines(Charsets.UTF_8).forEach { line ->
+                if (line.isBlank()) return@forEach
+                runCatching {
+                    val row = gson.fromJson(line, LiveBookAuditRow::class.java)
+                    if (row.status == "OK" && row.sourceHost.isNotBlank()) {
+                        hostOkCount[row.sourceHost] = (hostOkCount[row.sourceHost] ?: 0) + 1
+                    }
+                }
+            }
+        }
+
+        fun normalizeTitleKey(raw: String): String {
+            return raw.replace(Regex("""[\s《》【】\[\]()（）:：\-_·]"""), "").lowercase(Locale.ROOT)
+        }
+
+        fun appendResult(row: LiveBookAuditRow) {
+            resultsFile.appendText(gson.toJson(row) + "\n", Charsets.UTF_8)
+        }
+
+        fun appendSnippet(row: LiveBookSnippetRow) {
+            snippetsFile.appendText(gson.toJson(row) + "\n", Charsets.UTF_8)
+        }
+
+        fun extractSnippetContent(
+            offlineEngine: LegadoSourceEngine,
+            cachedResponses: Map<String, HttpResponse>,
+            chapter: SourceChapter,
+            allowNetworkIfMissing: Boolean
+        ): Pair<String, Int> {
+            val cachedRes = if (cachedResponses.containsKey(chapter.chapterUrl)) {
+                offlineEngine.getCleanContent(chapter)
+            } else if (allowNetworkIfMissing) {
+                searchEngine.getCleanContent(chapter)
+            } else {
+                null
+            }
+            val cleaned = when (cachedRes) {
+                is EngineResult.Success -> cachedRes.value.cleanedContent
+                else -> ""
+            }
+            val lineCount = if (cleaned.isBlank()) 0 else cleaned.lines().count { it.isNotBlank() }
+            return cleaned to lineCount
+        }
+
+        // Warm ONNX once before scanning books
+        SourceEngineV8BgeModelProvider.useValidator { }
+
+        for (candidate in candidates) {
+            if (okCount >= targetBooks) break
+            if (candidate.bookName in doneOkTitles || candidate.bookName in attemptedSkipTitles) continue
+
+            val title = candidate.bookName.trim()
+            val normTitle = normalizeTitleKey(title)
+            val searchStartMs = System.currentTimeMillis()
+            val ranked = rankedSources()
+            val wave1Sources = selectWave1Sources(ranked)
+
+            suspend fun searchBatch(sources: List<BookSource>, perSourceTimeoutMs: Long): List<SourceBook> {
+                if (sources.isEmpty()) return emptyList()
+                return coroutineScope {
+                    val sem = Semaphore(8)
+                    sources.map { src ->
+                        async(Dispatchers.IO) {
+                            sem.withPermit {
+                                val res = withTimeoutOrNull(perSourceTimeoutMs) {
+                                    searchEngine.search(listOf(src), title, maxSources = 1, maxResultsPerSource = 8)
+                                }
+                                when (res) {
+                                    is EngineResult.Success -> {
+                                        val hits = res.value.books
+                                        if (hits.isNotEmpty()) {
+                                            sourceFailStreak[src.sourceUrl] = 0
+                                        } else {
+                                            sourceFailStreak[src.sourceUrl] = (sourceFailStreak[src.sourceUrl] ?: 0) + 1
+                                        }
+                                        hits
+                                    }
+                                    else -> {
+                                        sourceFailStreak[src.sourceUrl] = (sourceFailStreak[src.sourceUrl] ?: 0) + 1
+                                        emptyList()
+                                    }
+                                }
+                            }
+                        }
+                    }.awaitAll().flatten()
+                }
+            }
+
+            val wave1Hits = searchBatch(wave1Sources, 4_500L)
+            val wave1Exact = wave1Hits.filter { normalizeTitleKey(it.name) == normTitle }
+            val wave2Hits = if (wave1Exact.isNotEmpty()) {
+                emptyList()
+            } else {
+                val wave1Set = wave1Sources.toHashSet()
+                val wave2Sources = ranked.filter { it !in wave1Set }.take(14)
+                searchBatch(wave2Sources, 5_500L)
+            }
+            val matchedHits = wave1Hits + wave2Hits
+            val searchMs = System.currentTimeMillis() - searchStartMs
+
+            val exactMatches = matchedHits.filter { normalizeTitleKey(it.name) == normTitle }
+            val fuzzyMatches = if (exactMatches.isNotEmpty()) {
+                exactMatches
+            } else {
+                matchedHits.filter { hit ->
+                    val hk = normalizeTitleKey(hit.name)
+                    hk.length >= 2 && (hk == normTitle || (normTitle.length >= 4 && hk.contains(normTitle)))
+                }
+            }
+            val orderedCandidates = fuzzyMatches
+                .sortedWith(
+                    compareBy<SourceBook> { (hostOkCount[sourceHost(it.source)] ?: 0) >= 12 }
+                        .thenByDescending { normalizeTitleKey(it.name) == normTitle }
+                        .thenBy { (hostOkCount[sourceHost(it.source)] ?: 0) / 4 }
+                        .thenBy { sourceFailStreak[it.source.sourceUrl] ?: 0 }
+                        .thenByDescending { sourceSuccessCount[it.source.sourceUrl] ?: 0 }
+                )
+                .distinctBy { sourceHost(it.source) }
+                .take(4)
+
+            if (orderedCandidates.isEmpty()) {
+                appendResult(LiveBookAuditRow(bookName = title, genre = candidate.genre, status = "SKIPPED", reason = "no_search_match", searchMs = searchMs))
+                report("LIVE100_SKIP title=$title reason=no_search_match searchMs=$searchMs")
+                continue
+            }
+
+            var completedForBook = false
+            var lastFailureReason = "candidate_failed"
+
+            for (sourceBook in orderedCandidates) {
+                val tocStartMs = System.currentTimeMillis()
+                val detailAndChapters = withTimeoutOrNull(22_000L) {
+                    val dRes = searchEngine.getBookDetail(sourceBook)
+                    val detail = (dRes as? EngineResult.Success)?.value ?: return@withTimeoutOrNull null
+                    val cRes = searchEngine.getChapterList(detail)
+                    val chs = (cRes as? EngineResult.Success)?.value ?: return@withTimeoutOrNull null
+                    detail to chs
+                }
+                val tocMs = System.currentTimeMillis() - tocStartMs
+                if (detailAndChapters == null || detailAndChapters.second.size < 20) {
+                    lastFailureReason = if (detailAndChapters == null) "detail_or_toc_failed" else "catalog_too_small_${detailAndChapters.second.size}"
+                    continue
+                }
+
+                val (detail, sourceChapters) = detailAndChapters
+                val src = sourceBook.source
+                val host = sourceHost(src)
+                val cacheRoot = File(appContext.cacheDir, "v8-live100-${UUID.randomUUID()}")
+                val marksDir = File(cacheRoot, "marks")
+                val markCache = SourceEngineV8MarkCache { marksDir }
+                SourceEngineCatalogMarkRegistry.clearForTest()
+
+                val routeId = SourceEngineBookRoute.bookId(sourceBook)
+                val collBook = CollBookBean().apply {
+                    set_id("source_engine_live100_${title.hashCode()}_${System.currentTimeMillis()}")
+                    this.title = title
+                    this.author = detail.author.ifBlank { candidate.author }
+                }
+
+                val attemptFetcher = LiveCountingHttpFetcher(rawFetcher)
+                val attemptEngine = LegadoSourceEngine(attemptFetcher)
+                val capturedValidatorMarks = ConcurrentHashMap<Int, V8ChapterMarkResult>()
+                val provider = SourceEngineReaderContentProvider(
+                    engine = attemptEngine,
+                    searchEngine = attemptEngine,
+                    detailProbeEngine = attemptEngine,
+                    sourceProvider = { listOf(src) },
+                    sourceFinder = { src },
+                    bookCacheFolderPath = { folder -> File(cacheRoot, folder.orEmpty().ifBlank { "default" }).absolutePath },
+                    wrongChapterAnalysisEnabled = { true },
+                    v8MarkCacheFactory = { markCache },
+                    v8Validator = { req ->
+                        SourceEngineV8BgeModelProvider.useValidator { validator -> validator.validate(req) }
+                            .also { res ->
+                                res.marks.forEach { m -> capturedValidatorMarks[m.chapterIndex] = m }
+                            }
+                    },
+                    v8CrossSourceAltBookProvider = { _, _, primarySrc ->
+                        val nonMirrorExisting = exactMatches.filter { hit ->
+                            !V8CrossSourceVerifier.areLikelyMirrorSources(
+                                primaryHost = primarySrc.sourceUrl,
+                                altHost = hit.source.sourceUrl,
+                                primarySourceName = primarySrc.sourceName,
+                                altSourceName = hit.source.sourceName
+                            )
+                        }
+                        val pool = if (nonMirrorExisting.isNotEmpty()) {
+                            nonMirrorExisting
+                        } else {
+                            val checkedHosts = matchedHits.mapTo(HashSet()) { sourceHost(it.source) }
+                            val extraSources = ranked
+                                .asSequence()
+                                .filter { cand ->
+                                    !V8CrossSourceVerifier.areLikelyMirrorSources(
+                                        primaryHost = primarySrc.sourceUrl,
+                                        altHost = cand.sourceUrl,
+                                        primarySourceName = primarySrc.sourceName,
+                                        altSourceName = cand.sourceName
+                                    )
+                                }
+                                .filter { cand -> sourceHost(cand) !in checkedHosts }
+                                .distinctBy { sourceHost(it) }
+                                .take(14)
+                                .toList()
+                            searchBatch(extraSources, 4_500L).filter { hit ->
+                                normalizeTitleKey(hit.name) == normTitle &&
+                                    !V8CrossSourceVerifier.areLikelyMirrorSources(
+                                        primaryHost = primarySrc.sourceUrl,
+                                        altHost = hit.source.sourceUrl,
+                                        primarySourceName = primarySrc.sourceName,
+                                        altSourceName = hit.source.sourceName
+                                    )
+                            }
+                        }
+                        val seenHosts = HashSet<String>()
+                        val seenStems = HashSet<String>()
+                        val seenBrands = HashSet<String>()
+                        pool.sortedWith(
+                            compareBy<SourceBook> { sourceFailStreak[it.source.sourceUrl] ?: 0 }
+                                .thenByDescending { sourceSuccessCount[it.source.sourceUrl] ?: 0 }
+                        ).filter { hit ->
+                            val h = sourceHost(hit.source)
+                            val st = V8CrossSourceVerifier.hostCoreStem(hit.source.sourceUrl)
+                            val br = V8CrossSourceVerifier.sourceBrandStem(hit.source.sourceName)
+                            h.isNotBlank() &&
+                                seenHosts.add(h) &&
+                                (st.length < 4 || seenStems.add(st)) &&
+                                (br.length < 2 || seenBrands.add(br))
+                        }.take(4)
+                    }
+                )
+
+                try {
+                    val trackedUrlSet = sourceChapters.map { it.chapterUrl }.toHashSet()
+                    attemptFetcher.beginBook(trackedUrlSet)
+                    val scanStartMs = System.currentTimeMillis()
+                    provider.prepareBookContentTierResult(
+                        routeId,
+                        collBook,
+                        persist = false,
+                        triggerV8 = true,
+                        requestPriority = SourceRequestPriority.BACKGROUND,
+                        mode = SourceContentTierMode.CATALOG_FULL_SCAN
+                    )
+
+                    var monotonicOk = true
+                    var prevPct = 0
+                    var maxRunningPct = 0
+                    val terminal = withTimeoutOrNull(150_000L) {
+                        while (true) {
+                            val progress = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+                            if (progress != null) {
+                                val pct = progress.progressPercent
+                                if (pct != null) {
+                                    if (pct < prevPct) monotonicOk = false
+                                    prevPct = maxOf(prevPct, pct)
+                                    if (progress.running) {
+                                        if (pct !in 0..99) monotonicOk = false
+                                        maxRunningPct = maxOf(maxRunningPct, pct)
+                                    }
+                                }
+                                if (!progress.running) return@withTimeoutOrNull progress
+                            }
+                            delay(60L)
+                        }
+                        @Suppress("UNREACHABLE_CODE")
+                        null
+                    }
+                    attemptFetcher.endBook()
+                    val scanMs = System.currentTimeMillis() - scanStartMs
+
+                    if (terminal == null || terminal.phase != SourceEngineV8ScanPhase.COMPLETED) {
+                        lastFailureReason = if (terminal == null) "scan_timeout" else "scan_${terminal.phase.name}"
+                        continue
+                    }
+
+                    val probedCount = attemptFetcher.fetchCounts.size
+                    val dupUrls = attemptFetcher.fetchCounts.filterValues { it.get() > 1 }.keys.toList()
+                    val dupCount = attemptFetcher.fetchCounts.values.sumOf { (it.get() - 1).coerceAtLeast(0) }
+                    if (probedCount == 0) {
+                        lastFailureReason = "zero_probed"
+                        continue
+                    }
+
+                    val displayChapters = withTimeoutOrNull(15_000L) {
+                        provider.getBookFolder(
+                            routeId,
+                            collBook,
+                            triggerV8ForReading = false,
+                            priority = SourceRequestPriority.BACKGROUND
+                        )
+                    } ?: sourceChapters.map { ch ->
+                        BookChapterBean().apply {
+                            link = SourceEngineBookRoute.chapterId(ch)
+                            this.title = ch.name
+                        }
+                    }
+                    val regStats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+
+                    val cacheMarkMap = LinkedHashMap<Int, V8ChapterMarkResult>()
+                    markCache.summaries().forEach { summary ->
+                        markCache.load(summary.identity)?.marks?.forEach { mark ->
+                            cacheMarkMap[mark.chapterIndex] = mark
+                        }
+                    }
+                    val registryMarksByIndex = LinkedHashMap<Int, Pair<String, String>>()
+                    displayChapters.forEach { bean ->
+                        val link = bean.link ?: return@forEach
+                        val st = bean.sourceIntegrityState ?: return@forEach
+                        if (!SourceEngineBookRoute.isChapterId(link)) return@forEach
+                        val idx = runCatching { SourceEngineBookRoute.decodeChapterId(link).index }.getOrNull() ?: return@forEach
+                        registryMarksByIndex[idx] = st to bean.sourceIntegrityReason.orEmpty()
+                    }
+
+                    val finalStateByIndex = LinkedHashMap<Int, String>()
+                    val finalReasonsByIndex = LinkedHashMap<Int, String>()
+                    if (cacheMarkMap.isNotEmpty()) {
+                        cacheMarkMap.forEach { (idx, mark) ->
+                            finalStateByIndex[idx] = mark.state.name
+                            finalReasonsByIndex[idx] = mark.reasons.joinToString(",")
+                        }
+                        capturedValidatorMarks.forEach { (idx, mark) ->
+                            if (!finalStateByIndex.containsKey(idx) && mark.state == V8ChapterMarkState.INCONCLUSIVE) {
+                                finalStateByIndex[idx] = mark.state.name
+                                finalReasonsByIndex[idx] = mark.reasons.joinToString(",")
+                            }
+                        }
+                    } else if (registryMarksByIndex.isNotEmpty()) {
+                        registryMarksByIndex.forEach { (idx, pair) ->
+                            finalStateByIndex[idx] = pair.first
+                            finalReasonsByIndex[idx] = pair.second
+                        }
+                    } else {
+                        capturedValidatorMarks.forEach { (idx, mark) ->
+                            finalStateByIndex[idx] = mark.state.name
+                            finalReasonsByIndex[idx] = mark.reasons.joinToString(",")
+                        }
+                    }
+
+                    val chapterByIndex = sourceChapters.associateBy { it.index }
+                    var normalCnt = 0
+                    var wrongCnt = 0
+                    var incCnt = 0
+                    var nonStoryCnt = 0
+                    var badExtCnt = 0
+                    var probedWrongCnt = 0
+                    var extrapWrongCnt = 0
+                    finalStateByIndex.forEach { (idx, st) ->
+                        when (st) {
+                            V8ChapterMarkState.WRONG.name -> {
+                                wrongCnt++
+                                val url = chapterByIndex[idx]?.chapterUrl
+                                if (url != null && attemptFetcher.cachedResponses.containsKey(url)) {
+                                    probedWrongCnt++
+                                } else {
+                                    extrapWrongCnt++
+                                }
+                            }
+                            V8ChapterMarkState.INCONCLUSIVE.name -> incCnt++
+                            V8ChapterMarkState.NON_STORY.name -> nonStoryCnt++
+                            V8ChapterMarkState.BAD_EXTRACTION.name -> badExtCnt++
+                            V8ChapterMarkState.NORMAL.name -> normalCnt++
+                        }
+                    }
+                    if (badExtCnt > 0 && badExtCnt * 2 >= probedCount && normalCnt == 0) {
+                        lastFailureReason = "site_extraction_blocked"
+                        continue
+                    }
+
+                    val cachedSnapshot = HashMap(attemptFetcher.cachedResponses)
+                    val offlineEngine = LegadoSourceEngine(
+                        object : HttpFetcher {
+                            override fun fetch(request: HttpRequest): HttpResponse {
+                                return cachedSnapshot[request.url] ?: error("Missing cached response for ${request.url}")
+                            }
+                        }
+                    )
+                    val probedNormalLens = ArrayList<Int>()
+                    chapterByIndex.forEach { (idx, ch) ->
+                        if (cachedSnapshot.containsKey(ch.chapterUrl) &&
+                            finalStateByIndex[idx] == V8ChapterMarkState.NORMAL.name
+                        ) {
+                            val (cleaned, _) = extractSnippetContent(offlineEngine, cachedSnapshot, ch, allowNetworkIfMissing = false)
+                            if (cleaned.length >= 200) probedNormalLens.add(cleaned.length)
+                        }
+                    }
+                    val refMedianLen = if (probedNormalLens.isEmpty()) 0 else {
+                        probedNormalLens.sorted()[probedNormalLens.size / 2]
+                    }
+
+                    val sampledIndexes = HashSet<Int>()
+                    fun recordIdx(idx: Int, kind: String, allowNetwork: Boolean = false) {
+                        if (!sampledIndexes.add(idx)) return
+                        val ch = chapterByIndex[idx] ?: return
+                        val (cleaned, lineCount) = extractSnippetContent(offlineEngine, cachedSnapshot, ch, allowNetwork)
+                        appendSnippet(
+                            LiveBookSnippetRow(
+                                bookName = title,
+                                sourceName = src.sourceName,
+                                sourceHost = host,
+                                catalogSize = sourceChapters.size,
+                                chapterIndex = idx,
+                                chapterTitle = ch.name,
+                                state = finalStateByIndex[idx] ?: "UNPROBED",
+                                sampleKind = kind,
+                                rawLen = cleaned.length,
+                                refMedianLen = refMedianLen,
+                                lineCount = lineCount,
+                                reasons = finalReasonsByIndex[idx].orEmpty(),
+                                head250 = cleaned.take(250),
+                                tail500 = cleaned.takeLast(500)
+                            )
+                        )
+                    }
+
+                    val probedWrongIdxs = finalStateByIndex.entries
+                        .filter { (idx, st) ->
+                            st == V8ChapterMarkState.WRONG.name &&
+                                chapterByIndex[idx]?.chapterUrl?.let { cachedSnapshot.containsKey(it) } == true
+                        }
+                        .map { it.key }
+                        .sorted()
+                    val chosenWrong = if (probedWrongIdxs.size <= 20) {
+                        probedWrongIdxs
+                    } else {
+                        val step = probedWrongIdxs.size / 20.0
+                        (0 until 20).map { k -> probedWrongIdxs[(k * step).toInt().coerceAtMost(probedWrongIdxs.lastIndex)] }.distinct()
+                    }
+                    chosenWrong.forEach { idx -> recordIdx(idx, "PROBED_WRONG") }
+
+                    val extrapWrongIdxs = finalStateByIndex.entries
+                        .filter { (idx, st) ->
+                            st == V8ChapterMarkState.WRONG.name &&
+                                chapterByIndex[idx]?.chapterUrl?.let { !cachedSnapshot.containsKey(it) } == true
+                        }
+                        .map { it.key }
+                        .sorted()
+                    if (extrapWrongIdxs.isNotEmpty()) {
+                        recordIdx(extrapWrongIdxs.first(), "EXTRAPOLATED_WRONG", allowNetwork = true)
+                        if (extrapWrongIdxs.size > 1) {
+                            recordIdx(extrapWrongIdxs.last(), "EXTRAPOLATED_WRONG", allowNetwork = true)
+                        }
+                    }
+
+                    finalStateByIndex.entries
+                        .filter { (idx, st) ->
+                            st == V8ChapterMarkState.INCONCLUSIVE.name &&
+                                chapterByIndex[idx]?.chapterUrl?.let { cachedSnapshot.containsKey(it) } == true
+                        }
+                        .map { it.key }
+                        .sorted()
+                        .take(10)
+                        .forEach { idx -> recordIdx(idx, "PROBED_INCONCLUSIVE") }
+
+                    if (refMedianLen >= 2_000) {
+                        val cliffLimit = (refMedianLen * 55) / 100
+                        chapterByIndex.keys.sorted().forEach { idx ->
+                            val ch = chapterByIndex[idx] ?: return@forEach
+                            if (finalStateByIndex[idx] == V8ChapterMarkState.NORMAL.name &&
+                                cachedSnapshot.containsKey(ch.chapterUrl)
+                            ) {
+                                val (cleaned, _) = extractSnippetContent(offlineEngine, cachedSnapshot, ch, allowNetworkIfMissing = false)
+                                if (cleaned.length in 200..cliffLimit) {
+                                    recordIdx(idx, "SHORT_CLIFF_NORMAL")
+                                }
+                            }
+                        }
+                    }
+
+                    val sortedKeys = chapterByIndex.keys.sorted()
+                    val tailMinIdx = sortedKeys.getOrNull((sortedKeys.size * 70) / 100) ?: 0
+                    val cleanTailNormal = sortedKeys.filter { idx ->
+                        idx >= tailMinIdx &&
+                            idx !in sampledIndexes &&
+                            finalStateByIndex[idx] == V8ChapterMarkState.NORMAL.name &&
+                            chapterByIndex[idx]?.chapterUrl?.let { cachedSnapshot.containsKey(it) } == true
+                    }
+                    val fallbackCleanNormal = if (cleanTailNormal.isNotEmpty()) {
+                        cleanTailNormal
+                    } else {
+                        sortedKeys.filter { idx ->
+                            idx !in sampledIndexes &&
+                                finalStateByIndex[idx] == V8ChapterMarkState.NORMAL.name &&
+                                chapterByIndex[idx]?.chapterUrl?.let { cachedSnapshot.containsKey(it) } == true
+                        }
+                    }
+                    if (fallbackCleanNormal.isNotEmpty()) {
+                        recordIdx(fallbackCleanNormal[fallbackCleanNormal.size / 2], "CLEAN_TAIL_SAMPLE")
+                    }
+
+                    val crossSourceRescuedIdxs = finalStateByIndex.entries
+                        .filter { (idx, st) ->
+                            st == V8ChapterMarkState.NORMAL.name &&
+                                finalReasonsByIndex[idx]?.let { r ->
+                                    r.contains("cross_source=CONFIRMED_GENUINE") ||
+                                        r.contains("cross_source=CLUSTER_COHERENT_GENUINE")
+                                } == true
+                        }
+                        .map { it.key }
+                        .sorted()
+                    val crossSourceRescuedCnt = crossSourceRescuedIdxs.size
+                    val chosenRescued = if (crossSourceRescuedIdxs.size <= 3) {
+                        crossSourceRescuedIdxs
+                    } else {
+                        listOf(
+                            crossSourceRescuedIdxs.first(),
+                            crossSourceRescuedIdxs[crossSourceRescuedIdxs.size / 2],
+                            crossSourceRescuedIdxs.last()
+                        ).distinct()
+                    }
+                    chosenRescued.forEach { idx -> recordIdx(idx, "CROSS_SOURCE_RESCUED", allowNetwork = true) }
+
+                    val pssMb = currentPssMb()
+                    sourceSuccessCount[src.sourceUrl] = (sourceSuccessCount[src.sourceUrl] ?: 0) + 1
+                    hostOkCount[host] = (hostOkCount[host] ?: 0) + 1
+                    okCount += 1
+                    doneOkTitles.add(title)
+                    completedForBook = true
+
+                    val row = LiveBookAuditRow(
+                        bookName = title,
+                        genre = candidate.genre,
+                        author = collBook.author.orEmpty(),
+                        sourceName = src.sourceName,
+                        sourceHost = host,
+                        status = "OK",
+                        reason = "completed",
+                        catalogSize = sourceChapters.size,
+                        probedCount = probedCount,
+                        normal = normalCnt,
+                        wrong = wrongCnt,
+                        inconclusive = incCnt,
+                        nonStory = nonStoryCnt,
+                        badExtraction = badExtCnt,
+                        probedWrongCount = probedWrongCnt,
+                        extrapolatedWrongCount = extrapWrongCnt,
+                        registryMatched = regStats.matched,
+                        terminalWrong = terminal.wrong,
+                        crossSourceRescued = crossSourceRescuedCnt,
+                        duplicateChapterFetches = dupCount,
+                        duplicateUrls = dupUrls,
+                        sharedProbeCacheHits = provider.sharedProbeCacheHits(),
+                        sharedProbeCoalescedHits = provider.sharedProbeCoalescedHits(),
+                        maxRunningPercent = maxRunningPct,
+                        terminalPercent = terminal.progressPercent ?: -1,
+                        monotonicProgress = monotonicOk && terminal.progressPercent == 100,
+                        refMedianLen = refMedianLen,
+                        searchMs = searchMs,
+                        tocMs = tocMs,
+                        durationMs = scanMs,
+                        pssMb = pssMb
+                    )
+                    appendResult(row)
+                    report(
+                        String.format(
+                            Locale.ROOT,
+                            "LIVE100 [%d/%d] title=%s src=%s host=%s N=%d probed=%d normal=%d wrong=%d(p=%d,e=%d,tw=%d) xsRescue=%d reg=%d dup=%d pct=%d->%d mono=%s scanMs=%d pss=%.1f",
+                            okCount, targetBooks, title, src.sourceName, host,
+                            sourceChapters.size, probedCount, normalCnt, wrongCnt, probedWrongCnt, extrapWrongCnt, terminal.wrong,
+                            crossSourceRescuedCnt, regStats.matched, dupCount, maxRunningPct, terminal.progressPercent ?: -1,
+                            (monotonicOk && terminal.progressPercent == 100).toString(), scanMs, pssMb
+                        )
+                    )
+                    break
+                } finally {
+                    provider.cancelV8ValidationForBook(routeId, collBook, "live100_cleanup")
+                    attemptFetcher.endBook()
+                    attemptFetcher.clearBookCache()
+                    SourceEngineCatalogMarkRegistry.clearForTest()
+                    if (!completedForBook) {
+                        delay(150L)
+                    }
+                    cacheRoot.deleteRecursively()
+                }
+            }
+
+            if (!completedForBook) {
+                appendResult(LiveBookAuditRow(bookName = title, genre = candidate.genre, status = "SKIPPED", reason = lastFailureReason, searchMs = searchMs))
+                report("LIVE100_SKIP title=$title reason=$lastFailureReason searchMs=$searchMs")
+            }
+        }
+
+        val finalPss = currentPssMb()
+        report("LIVE100_DONE okCount=$okCount target=$targetBooks finalPssMb=${String.format(Locale.ROOT, "%.1f", finalPss)}")
+        assertTrue("Expected >= $targetBooks reachable live books, got $okCount", okCount >= targetBooks)
+    }
 }

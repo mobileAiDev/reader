@@ -57,10 +57,20 @@ internal class SourceEngineV8ValidationTracker {
             progress.running && progress.processed >= previous.progress.processed -> progress.wrong
             else -> maxOf(previous.progress.wrong, progress.wrong)
         }
+        val mergedPercent = when {
+            progress.completed -> 100
+            progress.phase == SourceEngineV8ScanPhase.RUNNING -> {
+                val prevPct = previous.progress.progressPercent ?: 0
+                val nextPct = progress.progressPercent
+                if (nextPct != null) maxOf(prevPct, nextPct).coerceIn(0, 99) else previous.progress.progressPercent
+            }
+            else -> progress.progressPercent
+        }
         val monotonic = progress.copy(
             processed = maxOf(previous.progress.processed, progress.processed),
             target = maxOf(previous.progress.target, progress.target),
-            wrong = resolvedWrong
+            wrong = resolvedWrong,
+            progressPercent = mergedPercent
         )
         fullCatalogProgressByKey.remove(key)
         fullCatalogProgressByKey[key] = previous.copy(progress = monotonic)

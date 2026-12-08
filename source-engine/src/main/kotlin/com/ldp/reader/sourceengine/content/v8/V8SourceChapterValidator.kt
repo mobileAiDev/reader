@@ -10,6 +10,16 @@ class V8SourceChapterValidator(
     private val detector = V8PsbmtDetector(config, semanticModel)
     private val semanticCacheStatsProvider = semanticModel as? V8SemanticCacheStatsProvider
     private val qualityGate = V8ChapterQualityGate()
+    private val referenceProfileCache = object : LinkedHashMap<String, CachedReferenceProfiles>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedReferenceProfiles>?): Boolean {
+            return size > REFERENCE_PROFILE_CACHE_MAX_ENTRIES
+        }
+    }
+    private val qualityCache = object : LinkedHashMap<String, V8ChapterQualityResult>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V8ChapterQualityResult>?): Boolean {
+            return size > QUALITY_CACHE_MAX_ENTRIES
+        }
+    }
 
     fun validate(request: V8SourceRunRequest): V8SourceRunResult {
         val startedAtMs = System.currentTimeMillis()
@@ -27,70 +37,22 @@ class V8SourceChapterValidator(
         val sorted = request.chapters.sortedBy { chapter -> chapter.index }
         val semanticStatsBefore = semanticCacheStatsProvider?.cacheStats()
         val qualityStartedAtMs = System.currentTimeMillis()
-        val qualityByIndex = sorted.associate { chapter -> chapter.index to qualityGate.inspect(chapter) }
+        val qualityByIndex = sorted.associate { chapter -> chapter.index to inspectQualityCached(chapter) }
         val qualityMs = System.currentTimeMillis() - qualityStartedAtMs
         val markableIndexes = request.markableChapterIndexes ?: sorted.map { chapter -> chapter.index }.toSet()
         val rawReferences = sorted.filter { chapter ->
             chapter.index in request.contextChapterIndexes &&
                 qualityByIndex.getValue(chapter.index).usableForStory
         }
-        val consistentReferences = if (rawReferences.size >= 4) {
-            V8BookCastProfile.filterConsistentReferences(
-                chapters = rawReferences,
-                minKeep = maxOf(config.minReferenceChapters, rawReferences.size - 2),
-                bookTitle = request.title
-            )
-        } else {
-            rawReferences
-        }
-        val referenceChapters = if (consistentReferences.size > config.minReferenceChapters) {
-            val cleanedSlices = consistentReferences.map { chapter ->
-                detector.cleanBody(chapter.content, chapter.title).take(2_500)
-            }
-            val dedupedSlices = V8SalientNgramProfile.deduplicateNearDuplicateTexts(
-                texts = cleanedSlices,
-                minKeep = config.minReferenceChapters,
-                similarityThreshold = 0.90,
-                maxChars = 2_500
-            )
-            if (dedupedSlices.size == cleanedSlices.size) {
-                consistentReferences
-            } else {
-                var ptr = 0
-                consistentReferences.filterIndexed { index, _ ->
-                    if (ptr < dedupedSlices.size && cleanedSlices[index] == dedupedSlices[ptr]) {
-                        ptr += 1
-                        true
-                    } else {
-                        false
-                    }
-                }
-            }
-        } else {
-            consistentReferences
-        }
-        val cleanedRefTexts = referenceChapters.map { chapter ->
-            detector.cleanBody(chapter.content, chapter.title).take(config.maxReferenceCharsPerChapter)
-        }.filter { text -> text.length >= config.minReferenceChapterChars }
-            .ifEmpty { referenceChapters.map { it.content } }
-        val baseCast = if (referenceChapters.size >= 2) {
-            V8BookCastProfile.build(
-                referenceTexts = referenceChapters.map { chapter -> chapter.content },
-                bookTitle = request.title,
-                referenceTitles = referenceChapters.map { chapter -> chapter.title }
-            ).takeIf { profile -> profile.reliable }
-        } else {
-            null
-        }
-        val baseBigram = if (cleanedRefTexts.size >= 2) V8BigramProfile.build(cleanedRefTexts) else null
-        val baseSalient = if (cleanedRefTexts.size >= 2) V8SalientNgramProfile.build(cleanedRefTexts) else null
-        val baseWorld = if (cleanedRefTexts.size >= 2) {
-            val knownCastNames = baseCast?.members?.mapTo(HashSet(baseCast.members.size * 2)) { it.name }.orEmpty()
-            V8WorldFingerprint.build(cleanedRefTexts, knownCastNames)
-        } else {
-            null
-        }
-        val baseNarration = if (cleanedRefTexts.isNotEmpty()) V8NarrationStyle.combine(cleanedRefTexts) else null
+        val refProfiles = getOrBuildReferenceProfiles(request.title, rawReferences)
+        val referenceChapters = refProfiles.referenceChapters
+        val baselineLength = refProfiles.baselineLength
+        val cleanedRefTexts = refProfiles.cleanedRefTexts
+        val baseCast = refProfiles.baseCast
+        val baseBigram = refProfiles.baseBigram
+        val baseSalient = refProfiles.baseSalient
+        val baseWorld = refProfiles.baseWorld
+        val baseNarration = refProfiles.baseNarration
         if (baseCast != null) {
             request.diagnosticSink.record(
                 v8DiagnosticLine(
@@ -107,8 +69,135 @@ class V8SourceChapterValidator(
         val duplicateMatchesByIndex = detectExactDuplicates(sorted, qualityByIndex, markableIndexes)
         val sortedByIndex = sorted.associateBy { chapter -> chapter.index }
         val marks = ArrayList<V8ChapterMarkResult>()
+        val needsFutureContextIndexes = HashSet<Int>()
+        val precomputedResultsByIndex = HashMap<Int, V8PsbmtResult>()
+        val preparedStatesByIndex = HashMap<Int, PreparedChapterEval>()
+        val fastPathSkipCounts = LinkedHashMap<String, Int>()
+        var fastPathCount = 0
         var detectorMs = 0L
         var detectorCacheHits = 0
+
+        fun buildDetectorInput(chapter: V8ChapterInput): V8PsbmtInput {
+            val chosenReferences = selectEvenlySpacedReferences(
+                referencesForChapter(chapter, referenceChapters),
+                config.maxReferenceChapters
+            )
+            val next = sorted
+                .asSequence()
+                .filter { candidate -> candidate.index > chapter.index }
+                .take(config.maxFutureChapters)
+                .toList()
+            return V8PsbmtInput(
+                previousChapters = chosenReferences.map { previous ->
+                    V8ChapterContext(previous.index, previous.title, previous.content)
+                },
+                current = V8ChapterContext(chapter.index, chapter.title, chapter.content),
+                nextChapters = next.map { future ->
+                    V8ChapterContext(future.index, future.title, future.content)
+                },
+                castProfileOverride = baseCast,
+                bigramProfileOverride = baseBigram,
+                salientProfileOverride = baseSalient,
+                worldFingerprintOverride = baseWorld,
+                narrationStyleOverride = baseNarration,
+                allReferenceTexts = cleanedRefTexts,
+                peerMedianLength = baselineLength
+            )
+        }
+
+        if (semanticModel is V8BgeSemanticModel) {
+            val prefetchStartedAtMs = System.currentTimeMillis()
+            val prefetchWindows = LinkedHashSet<String>()
+            val cleanedRefSliceCache = HashMap<Int, String>()
+            val cleanedFutureCache = HashMap<Int, String>()
+            sorted.forEach { chapter ->
+                if (chapter.index !in markableIndexes) return@forEach
+                if (!qualityByIndex.getValue(chapter.index).usableForStory) return@forEach
+                if (duplicateMatchesByIndex.containsKey(chapter.index)) return@forEach
+                val detectorInput = buildDetectorInput(chapter)
+                val prepared = detector.prepareOrFastPath(detectorInput)
+                when (val outcome = prepared.outcome) {
+                    is V8PreBgeOutcome.Cached -> {
+                        precomputedResultsByIndex[chapter.index] = outcome.result
+                        return@forEach
+                    }
+                    is V8PreBgeOutcome.FastPath -> {
+                        precomputedResultsByIndex[chapter.index] = outcome.result
+                        return@forEach
+                    }
+                    is V8PreBgeOutcome.Terminal -> {
+                        precomputedResultsByIndex[chapter.index] = outcome.result
+                        return@forEach
+                    }
+                    is V8PreBgeOutcome.Ready -> {
+                        prepared.fastPathSkipReason?.let { skipReason ->
+                            fastPathSkipCounts[skipReason] = (fastPathSkipCounts[skipReason] ?: 0) + 1
+                        }
+                        preparedStatesByIndex[chapter.index] = PreparedChapterEval(
+                            input = detectorInput,
+                            state = outcome.state,
+                            cacheKey = prepared.cacheKey
+                        )
+                    }
+                }
+                val state = preparedStatesByIndex.getValue(chapter.index).state
+                val chosenReferences = selectEvenlySpacedReferences(
+                    referencesForChapter(chapter, referenceChapters),
+                    config.maxReferenceChapters
+                )
+                chosenReferences.forEach { refChapter ->
+                    val cleanedRef = cleanedRefSliceCache.getOrPut(refChapter.index) {
+                        detector.cleanBody(refChapter.content, refChapter.title)
+                            .take(config.maxReferenceCharsPerChapter)
+                    }
+                    if (cleanedRef.length >= config.minReferenceChapterChars) {
+                        prefetchWindows.addAll(
+                            v8SlidingWindows(
+                                cleanedRef.take(5_000),
+                                config.windowSize,
+                                config.windowStride,
+                                config.minWindowChars
+                            )
+                        )
+                    }
+                }
+                val cleanBody = state.current.body
+                if (cleanBody.length >= config.minCurrentChars) {
+                    prefetchWindows.addAll(detector.semanticWindowTexts(cleanBody))
+                }
+                if (state.midSpliceCandidate != null) {
+                    val nextChapters = sorted
+                        .asSequence()
+                        .filter { candidate -> candidate.index > chapter.index }
+                        .take(config.maxFutureChapters)
+                    var futureChars = 0
+                    for (future in nextChapters) {
+                        val cleanFuture = cleanedFutureCache.getOrPut(future.index) {
+                            detector.cleanBody(future.content, future.title)
+                        }
+                        if (cleanFuture.length >= config.minFutureChapterChars) {
+                            val remaining = (config.maxFutureCharsForTrust - futureChars).coerceAtLeast(0)
+                            if (remaining > 0) {
+                                val clipped = cleanFuture.take(remaining)
+                                futureChars += clipped.length
+                                prefetchWindows.addAll(
+                                    v8SlidingWindows(
+                                        clipped,
+                                        config.windowSize,
+                                        config.windowStride,
+                                        config.minWindowChars
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (prefetchWindows.isNotEmpty()) {
+                semanticModel.prefetch(prefetchWindows)
+            }
+            detectorMs += System.currentTimeMillis() - prefetchStartedAtMs
+        }
 
         sorted.forEach { chapter ->
             val quality = qualityByIndex.getValue(chapter.index)
@@ -121,36 +210,24 @@ class V8SourceChapterValidator(
                 !quality.usableForStory -> qualityMark(chapter, quality)
                 duplicateMatch != null -> duplicateMark(chapter, quality, duplicateMatch)
                 else -> {
-                    val chosenReferences = selectEvenlySpacedReferences(
-                        referencesForChapter(chapter, referenceChapters),
-                        config.maxReferenceChapters
-                    )
-                    val next = sorted
-                        .asSequence()
-                        .filter { candidate -> candidate.index > chapter.index }
-                        .take(config.maxFutureChapters)
-                        .toList()
                     val detectorStartedAtMs = System.currentTimeMillis()
-                    val result = detector.detect(
-                        V8PsbmtInput(
-                            previousChapters = chosenReferences.map { previous ->
-                                V8ChapterContext(previous.index, previous.title, previous.content)
-                            },
-                            current = V8ChapterContext(chapter.index, chapter.title, chapter.content),
-                            nextChapters = next.map { future ->
-                                V8ChapterContext(future.index, future.title, future.content)
-                            },
-                            castProfileOverride = baseCast,
-                            bigramProfileOverride = baseBigram,
-                            salientProfileOverride = baseSalient,
-                            worldFingerprintOverride = baseWorld,
-                            narrationStyleOverride = baseNarration,
-                            allReferenceTexts = cleanedRefTexts
-                        )
-                    )
+                    val precomputed = precomputedResultsByIndex[chapter.index]
+                    val prepared = preparedStatesByIndex[chapter.index]
+                    val result = when {
+                        precomputed != null -> precomputed
+                        prepared != null -> detector.detectPrepared(prepared.input, prepared.state, prepared.cacheKey)
+                        else -> detector.detect(buildDetectorInput(chapter))
+                    }
                     detectorMs += System.currentTimeMillis() - detectorStartedAtMs
                     if (result.cacheHit) detectorCacheHits += 1
-                    val castTags = castMarkTags(baseCast, chapter.content)
+                    if (result.needsFutureContext) needsFutureContextIndexes += chapter.index
+                    val isFastPathClean = result.evidence["fastPathClean"] == true
+                    if (isFastPathClean) fastPathCount += 1
+                    val castTags = if (isFastPathClean) {
+                        listOf(V8TailBoundarySelector.OWN_CAST_CLEAN_REASON)
+                    } else {
+                        castMarkTags(baseCast, chapter.content)
+                    }
                     resultMark(chapter, quality, result, castTags)
                 }
             }
@@ -168,6 +245,7 @@ class V8SourceChapterValidator(
                 duplicateMatchesByIndex = duplicateMatchesByIndex,
                 referenceChapters = referenceChapters,
                 cleanedRefTexts = cleanedRefTexts,
+                baselineLength = baselineLength,
                 baseCast = baseCast,
                 baseBigram = baseBigram,
                 baseSalient = baseSalient,
@@ -187,7 +265,12 @@ class V8SourceChapterValidator(
             qualityByIndex = qualityByIndex,
             referenceChapters = referenceChapters,
             cleanedRefTexts = cleanedRefTexts,
-            activeCast = activeCast
+            baselineLength = baselineLength,
+            activeCast = activeCast,
+            baseCast = baseCast,
+            baseBigram = baseBigram,
+            baseSalient = baseSalient,
+            baseWorld = baseWorld
         )
 
         val stabilizeStartedAtMs = System.currentTimeMillis()
@@ -217,15 +300,23 @@ class V8SourceChapterValidator(
             author = request.author,
             sourceKey = request.sourceKey,
             marks = stableMarks,
-            planningMarks = marks
+            planningMarks = marks,
+            needsFutureContextIndexes = needsFutureContextIndexes
         )
         val totalMs = System.currentTimeMillis() - startedAtMs
+        val fpSkipSummary = fastPathSkipCounts.entries
+            .sortedByDescending { it.value }
+            .take(5)
+            .joinToString(",") { (skipReason, skipCount) -> "$skipReason:$skipCount" }
+            .ifEmpty { "none" }
         request.diagnosticSink.record(
             v8DiagnosticLine(
                 "v8.perf",
                 "source" to request.sourceKey,
                 "qualityMs" to qualityMs,
                 "detectorMs" to detectorMs,
+                "fastPath" to fastPathCount,
+                "fpSkip" to fpSkipSummary,
                 "cacheHits" to detectorCacheHits,
                 "stabilizeMs" to stabilizeMs,
                 "memHits" to semanticStats?.memoryHits,
@@ -268,6 +359,163 @@ class V8SourceChapterValidator(
         )
         return result
     }
+
+    private fun inspectQualityCached(chapter: V8ChapterInput): V8ChapterQualityResult {
+        val key = qualityCacheKey(chapter)
+        synchronized(qualityCache) {
+            qualityCache[key]?.let { cached -> return cached }
+        }
+        val inspected = qualityGate.inspect(chapter)
+        synchronized(qualityCache) {
+            qualityCache[key] = inspected
+        }
+        return inspected
+    }
+
+    private fun qualityCacheKey(chapter: V8ChapterInput): String {
+        val digest = MessageDigest.getInstance("MD5")
+        fun update(value: String) {
+            digest.update(value.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        update(chapter.index.toString())
+        update(chapter.title)
+        chapter.contentQualitySignal?.let { signal ->
+            update(signal.qualityScore.toString())
+            update(signal.coherenceScore.toString())
+            update(signal.cleanedLength.toString())
+            update(signal.warnings.joinToString("\u0001"))
+        } ?: update("")
+        update(chapter.content.length.toString())
+        update(chapter.content)
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    private fun getOrBuildReferenceProfiles(
+        title: String,
+        rawReferences: List<V8ChapterInput>
+    ): CachedReferenceProfiles {
+        val cacheKey = referenceProfilesCacheKey(title, rawReferences)
+        synchronized(referenceProfileCache) {
+            referenceProfileCache[cacheKey]?.let { cached -> return cached }
+        }
+        val consistentReferences = if (rawReferences.size >= 4) {
+            V8BookCastProfile.filterConsistentReferences(
+                chapters = rawReferences,
+                minKeep = maxOf(config.minReferenceChapters, rawReferences.size - 2),
+                bookTitle = title
+            )
+        } else {
+            rawReferences
+        }
+        val cleanedConsistentTexts = consistentReferences.map { chapter ->
+            detector.cleanBody(chapter.content, chapter.title)
+        }
+        val referenceChapters: List<V8ChapterInput>
+        val cleanedRefFullTexts: List<String>
+        if (consistentReferences.size > config.minReferenceChapters) {
+            val cleanedSlices = cleanedConsistentTexts.map { it.take(2_500) }
+            val dedupedSlices = V8SalientNgramProfile.deduplicateNearDuplicateTexts(
+                texts = cleanedSlices,
+                minKeep = config.minReferenceChapters,
+                similarityThreshold = 0.90,
+                maxChars = 2_500
+            )
+            if (dedupedSlices.size == cleanedSlices.size) {
+                referenceChapters = consistentReferences
+                cleanedRefFullTexts = cleanedConsistentTexts
+            } else {
+                var ptr = 0
+                val keptIndices = ArrayList<Int>(dedupedSlices.size)
+                for (index in cleanedSlices.indices) {
+                    if (ptr < dedupedSlices.size && cleanedSlices[index] == dedupedSlices[ptr]) {
+                        ptr += 1
+                        keptIndices.add(index)
+                    }
+                }
+                referenceChapters = keptIndices.map { consistentReferences[it] }
+                cleanedRefFullTexts = keptIndices.map { cleanedConsistentTexts[it] }
+            }
+        } else {
+            referenceChapters = consistentReferences
+            cleanedRefFullTexts = cleanedConsistentTexts
+        }
+        val usableRefLengths = cleanedRefFullTexts
+            .map { it.length }
+            .filter { it >= config.minReferenceChapterChars }
+            .sorted()
+        val baselineLength = if (usableRefLengths.size >= 4) usableRefLengths[usableRefLengths.size / 2] else null
+        val cleanedRefTexts = cleanedRefFullTexts
+            .map { it.take(config.maxReferenceCharsPerChapter) }
+            .filter { text -> text.length >= config.minReferenceChapterChars }
+            .ifEmpty { referenceChapters.map { it.content } }
+        val baseCast = if (referenceChapters.size >= 2) {
+            V8BookCastProfile.build(
+                referenceTexts = referenceChapters.map { chapter -> chapter.content },
+                bookTitle = title,
+                referenceTitles = referenceChapters.map { chapter -> chapter.title }
+            ).takeIf { profile -> profile.reliable }
+        } else {
+            null
+        }
+        val baseBigram = if (cleanedRefTexts.size >= 2) V8BigramProfile.build(cleanedRefTexts) else null
+        val baseSalient = if (cleanedRefTexts.size >= 2) V8SalientNgramProfile.build(cleanedRefTexts) else null
+        val baseWorld = if (cleanedRefTexts.size >= 2) {
+            val knownCastNames = baseCast?.members?.mapTo(HashSet(baseCast.members.size * 2)) { it.name }.orEmpty()
+            V8WorldFingerprint.build(cleanedRefTexts, knownCastNames)
+        } else {
+            null
+        }
+        val baseNarration = if (cleanedRefTexts.isNotEmpty()) V8NarrationStyle.combine(cleanedRefTexts) else null
+        val built = CachedReferenceProfiles(
+            referenceChapters = referenceChapters,
+            baselineLength = baselineLength,
+            cleanedRefTexts = cleanedRefTexts,
+            baseCast = baseCast,
+            baseBigram = baseBigram,
+            baseSalient = baseSalient,
+            baseWorld = baseWorld,
+            baseNarration = baseNarration
+        )
+        synchronized(referenceProfileCache) {
+            referenceProfileCache[cacheKey] = built
+        }
+        return built
+    }
+
+    private fun referenceProfilesCacheKey(
+        title: String,
+        rawReferences: List<V8ChapterInput>
+    ): String {
+        val digest = MessageDigest.getInstance("MD5")
+        fun update(value: String) {
+            digest.update(value.toByteArray(Charsets.UTF_8))
+            digest.update(0)
+        }
+        update(title)
+        update(config.minReferenceChapters.toString())
+        update(config.minReferenceChapterChars.toString())
+        update(config.maxReferenceCharsPerChapter.toString())
+        update(rawReferences.size.toString())
+        rawReferences.forEach { chapter ->
+            update(chapter.index.toString())
+            update(chapter.title)
+            update(chapter.content.length.toString())
+            update(chapter.content)
+        }
+        return digest.digest().joinToString("") { byte -> "%02x".format(byte) }
+    }
+
+    private data class CachedReferenceProfiles(
+        val referenceChapters: List<V8ChapterInput>,
+        val baselineLength: Int?,
+        val cleanedRefTexts: List<String>,
+        val baseCast: V8BookCastProfile?,
+        val baseBigram: V8BigramProfile?,
+        val baseSalient: V8SalientNgramProfile?,
+        val baseWorld: V8WorldFingerprint?,
+        val baseNarration: V8NarrationStyle?
+    )
 
     private fun selectEvenlySpacedReferences(
         references: List<V8ChapterInput>,
@@ -366,6 +614,7 @@ class V8SourceChapterValidator(
         duplicateMatchesByIndex: Map<Int, DuplicateMatch>,
         referenceChapters: List<V8ChapterInput>,
         cleanedRefTexts: List<String>,
+        baselineLength: Int?,
         baseCast: V8BookCastProfile,
         baseBigram: V8BigramProfile?,
         baseSalient: V8SalientNgramProfile?,
@@ -374,13 +623,31 @@ class V8SourceChapterValidator(
         detectorMsAccumulator: (Long) -> Unit,
         cacheHitAccumulator: () -> Unit
     ): V8BookCastProfile? {
+        if (marks.none { it.state == V8ChapterMarkState.WRONG || it.state == V8ChapterMarkState.INCONCLUSIVE }) {
+            return null
+        }
         fun rerunRescue(
-            bridged: V8BookCastProfile.BridgedCastResult
+            bridged: V8BookCastProfile.BridgedCastResult,
+            previousMemberNames: Set<String>
         ): Boolean {
+            val addedNames = bridged.profile.members
+                .asSequence()
+                .map { it.name }
+                .filterTo(HashSet()) { it !in previousMemberNames }
+            if (addedNames.isEmpty()) return false
             var changed = false
             for (i in marks.indices) {
                 val mark = marks[i]
                 if (mark.state != V8ChapterMarkState.WRONG && mark.state != V8ChapterMarkState.INCONCLUSIVE) continue
+                if (mark.state == V8ChapterMarkState.INCONCLUSIVE) {
+                    val hasOwnCastZero = mark.reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_ZERO_REASON }
+                    val hasOwnCastClean = mark.reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }
+                    val foreignLead = mark.reasons.firstNotNullOfOrNull { line ->
+                        line.substringAfter("v8 foreignLead=", "").takeIf { it.isNotEmpty() }
+                    }
+                    if (!hasOwnCastZero && !foreignLead.isNullOrBlank() && foreignLead !in addedNames) continue
+                    if (hasOwnCastClean && (foreignLead.isNullOrBlank() || foreignLead !in addedNames)) continue
+                }
                 if (duplicateMatchesByIndex.containsKey(mark.chapterIndex)) continue
                 val chapter = sortedByIndex[mark.chapterIndex] ?: continue
                 val quality = qualityByIndex[chapter.index] ?: continue
@@ -411,7 +678,8 @@ class V8SourceChapterValidator(
                         salientProfileOverride = baseSalient,
                         worldFingerprintOverride = baseWorld,
                         narrationStyleOverride = baseNarration,
-                        allReferenceTexts = cleanedRefTexts
+                        allReferenceTexts = cleanedRefTexts,
+                        peerMedianLength = baselineLength
                     )
                 )
                 detectorMsAccumulator(System.currentTimeMillis() - startedAt)
@@ -438,8 +706,12 @@ class V8SourceChapterValidator(
         val hop1 = baseCast.discoverBridgedNames(hop1CleanPairs, allowAssociatedAnchors = false)
         if (hop1.profile.members.size <= baseCast.members.size) return null
 
-        val hop1Changed = rerunRescue(hop1)
+        val baseNames = baseCast.members.mapTo(HashSet(baseCast.members.size * 2)) { it.name }
+        val hop1Changed = rerunRescue(hop1, baseNames)
         var latestProfile = hop1.profile
+        if (marks.none { it.state == V8ChapterMarkState.WRONG || it.state == V8ChapterMarkState.INCONCLUSIVE }) {
+            return latestProfile
+        }
 
         // Hop 2 (bounded 2-hop): allow clean NORMAL chapters verified by Hop-1 aliases to bridge one more hop
         val hop2CleanPairs = marks.mapNotNull { mark ->
@@ -454,7 +726,8 @@ class V8SourceChapterValidator(
         val hop2 = hop1.profile.discoverBridgedNames(hop2CleanPairs, allowAssociatedAnchors = true)
         var hop2Changed = false
         if (hop2.profile.members.size > hop1.profile.members.size) {
-            hop2Changed = rerunRescue(hop2)
+            val hop1Names = hop1.profile.members.mapTo(HashSet(hop1.profile.members.size * 2)) { it.name }
+            hop2Changed = rerunRescue(hop2, hop1Names)
             if (hop2Changed) latestProfile = hop2.profile
         }
         return if (hop1Changed || hop2Changed) latestProfile else null
@@ -466,7 +739,12 @@ class V8SourceChapterValidator(
         qualityByIndex: Map<Int, V8ChapterQualityResult>,
         referenceChapters: List<V8ChapterInput>,
         cleanedRefTexts: List<String>,
-        activeCast: V8BookCastProfile?
+        baselineLength: Int?,
+        activeCast: V8BookCastProfile?,
+        baseCast: V8BookCastProfile?,
+        baseBigram: V8BigramProfile?,
+        baseSalient: V8SalientNgramProfile?,
+        baseWorld: V8WorldFingerprint?
     ) {
         val badStoryMarks = marks
             .asSequence()
@@ -504,28 +782,32 @@ class V8SourceChapterValidator(
             referenceTitles = clusterMarks.map { mark -> mark.chapterTitle }
         )
         val badTailCast = if (activeCast != null) rawBadTailCast.subtractKnown(activeCast) else rawBadTailCast
-        val refBigram = V8BigramProfile.build(cleanedRefTexts)
+        val refBigram = baseBigram ?: V8BigramProfile.build(cleanedRefTexts)
         val badTailBigram = V8BigramProfile.build(clusterSuffixTexts)
-        val refSalient = V8SalientNgramProfile.build(cleanedRefTexts)
+        val refSalient = baseSalient ?: V8SalientNgramProfile.build(cleanedRefTexts)
         val badTailSalient = V8SalientNgramProfile.build(clusterSuffixTexts)
         val activeCastNames = activeCast?.members?.mapTo(HashSet(activeCast.members.size * 2)) { it.name }.orEmpty()
-        val refWorld = V8WorldFingerprint.build(cleanedRefTexts, activeCastNames)
+        val refWorld = if (baseWorld != null && activeCast === baseCast) {
+            baseWorld
+        } else {
+            V8WorldFingerprint.build(cleanedRefTexts, activeCastNames)
+        }
         val badTailWorld = V8WorldFingerprint.build(clusterSuffixTexts, activeCastNames)
 
         val bgeModel = semanticModel as? V8BgeSemanticModel
         val refVectors = if (bgeModel != null) {
-            selectEvenlySpacedReferences(referenceChapters, config.maxReferenceChapters).flatMap { chapter ->
+            val refWindows = selectEvenlySpacedReferences(referenceChapters, config.maxReferenceChapters).flatMap { chapter ->
                 v8SlidingWindows(chapter.content.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
-                    .map { window -> bgeModel.embed(window) }
             }
+            bgeModel.embedAll(refWindows)
         } else {
             emptyList()
         }
         val badTailVectors = if (bgeModel != null) {
-            clusterSuffixTexts.takeLast(4).flatMap { content ->
+            val badWindows = clusterSuffixTexts.takeLast(4).flatMap { content ->
                 v8SlidingWindows(content.take(2_800), config.windowSize, config.windowStride, config.minWindowChars)
-                    .map { window -> bgeModel.embed(window) }
             }
+            bgeModel.embedAll(badWindows)
         } else {
             emptyList()
         }
@@ -581,13 +863,25 @@ class V8SourceChapterValidator(
                     config.minWindowChars
                 )
                 if (chapterWindows.isNotEmpty()) {
-                    val chapterVectors = chapterWindows.map { window -> bgeModel.embed(window) }
+                    val chapterVectors = bgeModel.embedAll(chapterWindows)
                     val refScore = v8Median(chapterVectors.map { vec -> v8TopCosineMeanSimple(vec, refVectors, 4) })
                     val badScore = v8Median(chapterVectors.map { vec -> v8TopCosineMeanSimple(vec, badTailVectors, 4) })
                     if (badScore - refScore >= DUAL_SEMANTIC_MARGIN) {
                         additions.add(V8TailBoundarySelector.DUAL_SEMANTIC_BAD_TAIL_REASON)
                     }
                 }
+            }
+            val clusterHasSoup = clusterMarks.any { m ->
+                m.reasons.any { it.trim() == V8TailBoundarySelector.FRAGMENT_SOUP_REASON }
+            }
+            val holeCleanedLen = detector.cleanBody(chapter.content, chapter.title).length
+            val hasSoupSuspect = mark.reasons.any { it.contains("v8 fragmentSoupSuspect=true") }
+            val sharpNonPaginatedCliff = baselineLength != null &&
+                baselineLength >= CLIFF_BASELINE_MIN_CHARS &&
+                !V8FragmentCoherenceAnalyzer.isPaginatedOrPartTitle(chapter.title) &&
+                holeCleanedLen in 500..(baselineLength * 58 / 100)
+            if (clusterHasSoup && (hasSoupSuspect || sharpNonPaginatedCliff)) {
+                additions.add(V8TailBoundarySelector.DUAL_CLIFF_SOUP_BAD_TAIL_REASON)
             }
             if (additions.isNotEmpty()) {
                 marks[i] = mark.copy(reasons = (mark.reasons + additions).take(12))
@@ -646,6 +940,12 @@ class V8SourceChapterValidator(
             )
         )
     }
+
+    private data class PreparedChapterEval(
+        val input: V8PsbmtInput,
+        val state: V8PreBgeState,
+        val cacheKey: String?
+    )
 
     private data class DuplicateMatch(
         val earlierChapterIndex: Int,
@@ -716,7 +1016,11 @@ class V8SourceChapterValidator(
             add("v8 status=${result.status} type=${result.type} offset=${result.offset}")
             add("v8 confidence=${"%.4f".format(result.confidence)} ms=${result.ms}")
             if (result.cacheHit) add("v8 detectorCacheHit=true")
+            if (result.evidence["fastPathClean"] == true) add("v8 fastPathClean=true")
+            if (result.evidence["ownCastClean"] == true) add("v8 ownCastClean=true")
             if (result.evidence["dualStrongWrong"] == true) add("v8 dualStrongWrong=true")
+            if (result.evidence["fragmentSoup"] == true) add(V8TailBoundarySelector.FRAGMENT_SOUP_REASON)
+            if (result.evidence["fragmentSoupSuspect"] == true) add("v8 fragmentSoupSuspect=true")
             extraReasons.forEach { tag -> add(tag) }
             result.evidence["wholeCastOwnScore"]?.let { value ->
                 if (value is Number) add("v8 castOwn=${"%.2f".format(value.toDouble())}")
@@ -743,6 +1047,9 @@ class V8SourceChapterValidator(
         private const val DUAL_WORLD_FOREIGN_MIN = 3.0
         private const val DUAL_WORLD_OWN_MIN = 2.5
         private const val DUAL_SEMANTIC_MARGIN = 0.012
+        private const val CLIFF_BASELINE_MIN_CHARS = 2_400
+        private const val REFERENCE_PROFILE_CACHE_MAX_ENTRIES = 4
+        private const val QUALITY_CACHE_MAX_ENTRIES = 512
         private val OFFSET_REGEX = Regex("""\boffset=(\d+)\b""")
     }
 }
@@ -762,7 +1069,8 @@ data class V8SourceRunResult(
     val author: String,
     val sourceKey: String,
     val marks: List<V8ChapterMarkResult>,
-    val planningMarks: List<V8ChapterMarkResult>
+    val planningMarks: List<V8ChapterMarkResult>,
+    val needsFutureContextIndexes: Set<Int> = emptySet()
 ) {
     val latestObservedOrdinal: Int
         get() = marks.maxOfOrNull { mark -> mark.chapterIndex + 1 } ?: 0

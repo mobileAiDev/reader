@@ -10,7 +10,8 @@ internal data class ReaderWrongChapterUiState(
     val statusTextRes: Int,
     val statusProcessed: Int? = null,
     val statusTarget: Int? = null,
-    val statusWrong: Int? = null
+    val statusWrong: Int? = null,
+    val statusPercent: Int? = null
 )
 
 internal object ReaderWrongChapterUiPolicy {
@@ -21,7 +22,8 @@ internal object ReaderWrongChapterUiPolicy {
         processed: Int = 0,
         target: Int = 0,
         wrong: Int = 0,
-        phase: SourceEngineV8ScanPhase? = null
+        phase: SourceEngineV8ScanPhase? = null,
+        progressPercent: Int? = null
     ): ReaderWrongChapterUiState {
         val available = featureEnabled && sourceBackedNovel
         val effectivePhase = phase ?: SourceEngineV8ScanPhase.RUNNING.takeIf { analysisRunning }
@@ -52,6 +54,11 @@ internal object ReaderWrongChapterUiPolicy {
             },
             statusProcessed = processed.takeIf { hasMeasuredProgress },
             statusTarget = target.takeIf { hasMeasuredProgress },
+            statusPercent = if (hasMeasuredProgress) {
+                (progressPercent ?: ((processed * 100) / target)).coerceIn(0, 99)
+            } else {
+                null
+            },
             statusWrong = wrong.takeIf {
                 effectivePhase == SourceEngineV8ScanPhase.COMPLETED && wrong > 0
             }

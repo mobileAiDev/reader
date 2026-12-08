@@ -22,7 +22,9 @@ import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
 import com.ldp.reader.sourceengine.content.v8.V8ChapterInput
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkResult
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
+import com.ldp.reader.sourceengine.content.v8.V8CleanAction
 import com.ldp.reader.sourceengine.content.v8.V8ContentQualitySignal
+import com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
 import com.ldp.reader.sourceengine.search.RankedSearchBook
@@ -9250,9 +9252,18 @@ class SourceEngineReaderContentProviderTest {
         val altUrl = "https://cs-timeout-b.example"
         val primarySource = changduSource("超时主源A", primaryUrl)
         val altSource = changduSource("超时备源B", altUrl)
+        val foreignAnchorProse = (
+            "顾沉舟推开华尔街盛世集团顶层办公室的玻璃门，财务总监陆景琛正盯着纳斯达克大屏上的实时波动。" +
+                "这轮针对海外半导体公司的跨境恶意并购协议已经送达董事会，首席执行官必须在服务器防火墙关闭前完成股权交割，" +
+                "加密货币冷钱包里的两亿美元保证金正通过私人飞机航线调拨至离岸清算银行。"
+            ).repeat(4)
         val fixtures = customCatalogFixture(primaryUrl, title, author, chapterTitles) { idx, _ ->
-            val p2 = "第${idx}节，陈迹与老耳朵站在船舷旁说起镜城港，凭姨在艉楼里斟茶，宁姚和陈平安御剑掠过海雾。"
-            "<html><body><div id=\"content\">第${idx}章，$storyBody\n$p2</div></body></html>"
+            if (idx == 23) {
+                "<html><body><div id=\"content\">第${idx}章，$foreignAnchorProse</div></body></html>"
+            } else {
+                val p2 = "第${idx}节，陈迹与老耳朵站在船舷旁说起镜城港，凭姨在艉楼里斟茶，宁姚和陈平安御剑掠过海雾。"
+                "<html><body><div id=\"content\">第${idx}章，$storyBody\n$p2</div></body></html>"
+            }
         } + customCatalogFixture(altUrl, title, author, chapterTitles) { idx, _ ->
             val p2 = "第${idx}节，陈迹与老耳朵站在船舷旁说起镜城港，凭姨在艉楼里斟茶，宁姚和陈平安御剑掠过海雾。"
             "<html><body><div id=\"content\">第${idx}章，$storyBody\n$p2</div></body></html>"
@@ -9347,6 +9358,7 @@ class SourceEngineReaderContentProviderTest {
                 }
             }
             // Must finish despite 6s alt delay (>4s timeout) and persist original mark cleanly
+            assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[22].sourceIntegrityState)
             assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[23].sourceIntegrityState)
         } finally {
             provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
@@ -10235,6 +10247,128 @@ class SourceEngineReaderContentProviderTest {
             } finally {
                 activeCatalogFetches.decrementAndGet()
             }
+        }
+    }
+
+    @Test
+    fun concurrentLightAndFullCatalogValidationCoalesceAnchorFetchesAndReportSchema41() = runBlocking {
+        assertEquals(41, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+        val baseUrl = "https://coalesce-v8.example"
+        val title = "并发去重测试书"
+        val author = "测试作者"
+        val storyTitles = (1..96).map { idx -> "第${idx}章 正文" }
+        val source = changduSource("并发去重源", baseUrl)
+        val urlFetchCounts = Collections.synchronizedMap(LinkedHashMap<String, Int>())
+        val baseResponses = customCatalogFixture(baseUrl, title, author, storyTitles)
+        val delayedFetcher = object : HttpFetcher {
+            private val delegate = MapFetcher(baseResponses) { url ->
+                synchronized(urlFetchCounts) {
+                    urlFetchCounts[url] = (urlFetchCounts[url] ?: 0) + 1
+                }
+            }
+
+            override fun fetch(request: HttpRequest): HttpResponse {
+                if (request.url.endsWith(".html") && request.url != "$baseUrl/book/1") {
+                    Thread.sleep(35L)
+                }
+                return delegate.fetch(request)
+            }
+        }
+        val engine = LegadoSourceEngine(delayedFetcher)
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-coalesce").toFile()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+            v8Validator = { request: V8SourceRunRequest ->
+                val targets = request.markableChapterIndexes.orEmpty()
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = V8ChapterMarkState.NORMAL,
+                        confidence = 0.95,
+                        qualityType = null,
+                        suggestionState = V8NovelStateOutputType.NORMAL,
+                        action = V8CleanAction.KEEP,
+                        reasons = listOf("coalesce-test")
+                    )
+                }
+                V8SourceRunResult(
+                    title = request.title,
+                    author = request.author,
+                    sourceKey = request.sourceKey,
+                    marks = marks,
+                    planningMarks = marks
+                )
+            }
+        )
+        val sourceBook = sourceBook(source, title, author, storyTitles.last())
+        val routeId = SourceEngineBookRoute.bookId(sourceBook)
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_coalesce-provider")
+            this.title = title
+            this.author = author
+        }
+        try {
+            val lightJob = async(Dispatchers.IO) {
+                provider.prepareBookContentTierResult(
+                    routeId,
+                    collBook,
+                    persist = false,
+                    triggerV8 = true,
+                    requestPriority = SourceRequestPriority.BACKGROUND,
+                    mode = SourceContentTierMode.READING_LIGHT
+                )
+            }
+            val fullJob = async(Dispatchers.IO) {
+                provider.prepareBookContentTierResult(
+                    routeId,
+                    collBook,
+                    persist = false,
+                    triggerV8 = true,
+                    requestPriority = SourceRequestPriority.BACKGROUND,
+                    mode = SourceContentTierMode.CATALOG_FULL_SCAN
+                )
+            }
+            lightJob.await()
+            fullJob.await()
+
+            val terminal = withTimeout(20_000L) {
+                while (true) {
+                    val p = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+                    if (p != null && !p.running) return@withTimeout p
+                    delay(10L)
+                }
+                error("unreachable")
+            }
+            assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
+            assertEquals(100, terminal.progressPercent)
+
+            val chapterFetches = synchronized(urlFetchCounts) {
+                urlFetchCounts.filterKeys { it.endsWith(".html") && it.contains("/book/1/") }
+            }
+            assertTrue("expected non-empty chapter fetches", chapterFetches.isNotEmpty())
+            val maxPerChapterFetch = chapterFetches.values.maxOrNull() ?: 0
+            assertEquals(
+                "each chapter URL must be fetched at most once across concurrent scans " +
+                    "(cacheHits=${provider.sharedProbeCacheHits()}, coalesced=${provider.sharedProbeCoalescedHits()}, " +
+                    "duplicates=${chapterFetches.filterValues { it > 1 }})",
+                1,
+                maxPerChapterFetch
+            )
+            assertTrue(
+                "expected shared cache or coalescing hits > 0",
+                provider.sharedProbeCacheHits() + provider.sharedProbeCoalescedHits() > 0L
+            )
+        } finally {
+            cacheRoot.deleteRecursively()
         }
     }
 }

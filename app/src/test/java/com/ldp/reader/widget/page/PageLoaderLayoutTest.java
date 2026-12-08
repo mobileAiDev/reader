@@ -94,7 +94,7 @@ public class PageLoaderLayoutTest {
         assertTrue(layout.contains("@string/reader_wrong_chapter_analysis_running"));
         assertTrue(layout.contains("@string/reader_show_suspected_wrong_chapters"));
         assertTrue(strings.contains("正在检查异常章节…"));
-        assertTrue(strings.contains("正在检查异常章节（%1$d/%2$d）"));
+        assertTrue(strings.contains("正在检查异常章节（%1$d%%）"));
         assertTrue(strings.contains("检查完成，未发现疑似异常章节"));
         assertTrue(strings.contains("检查完成，发现%1$d章疑似异常章节"));
         assertTrue(strings.contains("已使用最近检查结果"));

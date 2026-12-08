@@ -231,4 +231,29 @@ class V8BookCastProfileTest {
             assertTrue(result.spatialCastTakeover || result.bigramTripleGate)
         }
     }
+
+    @Test
+    fun generalStructuralFiltersRejectVerbFragmentsRealmsAndKeepRealNames() {
+        val chapters = listOf(
+            "韩立说道：「药园灵草须小心收好。」韩立收起玉瓶时，立暗暗问道：「可曾惊动守卫？」立连忙低声道：「并未惊动任何人。」此时林青玄笑道：「青玄接过玉匣便是。」至华真人皱眉问道，齐斟酌点头说道，金丹真人笑道，元婴老祖摇头道，那元婴说道。白刷刷笑道。",
+            "韩立转身望着山谷，韩立微微一笑道，立转头问道：「阵眼在何处？」立暗暗沉声道：「就在北侧。」林青玄开口道：「青玄接此密卷，必不负重托。」至华真人沉声道，齐斟酌笑道，金丹真人点头道，元婴老祖微笑道，元婴问道，白刷刷低声道。",
+            "韩立收起法器离开大殿，韩立拱手道，林青玄随后赶到笑道，至华真人缓缓道：「诸位小心行事。」齐斟酌接过令符皱眉道，金丹真人沉声道，元婴老祖叹道，林青玄转身看着石壁上的古阵纹络，韩立与林青玄并肩而行，众人一同退出青石大殿。",
+            "韩立笑道：「茶楼久候多时。」韩立点头问道，林青玄微微一笑道，林青玄起身拱手道，至华真人笑道：「此行顺利。」齐斟酌拱手微笑道：「幸不辱命。」至华真人与齐斟酌并肩踏入雅间落座饮茶，韩立与林青玄仔细核对宗门手札记载。"
+        ).map { it.repeat(3) }
+
+        val profile = V8BookCastProfile.build(chapters)
+        assertTrue(profile.reliable)
+        val extracted = profile.members.mapTo(HashSet()) { it.name }
+        assertTrue("expected real protagonist 韩立 in $extracted", "韩立" in extracted)
+        assertTrue("expected real supporting 至华真人 in $extracted", "至华真人" in extracted)
+        assertTrue("expected real name 齐斟酌 in $extracted", "齐斟酌" in extracted)
+        assertTrue("expected shifted fragment 青玄接 suppressed in $extracted", "青玄接" !in extracted)
+        assertTrue("expected adverb fragment 立暗暗 suppressed in $extracted", "立暗暗" !in extracted)
+        assertTrue("expected adverb fragment 立连忙 suppressed in $extracted", "立连忙" !in extracted)
+        assertTrue("expected verb fragment 立转头 suppressed in $extracted", "立转头" !in extracted)
+        assertTrue("expected ABB adverb 白刷刷 suppressed in $extracted", "白刷刷" !in extracted)
+        assertTrue("expected realm title 金丹真人 suppressed in $extracted", "金丹真人" !in extracted)
+        assertTrue("expected realm title 元婴老祖 suppressed in $extracted", "元婴老祖" !in extracted)
+        assertTrue("expected standalone realm 元婴 suppressed in $extracted", "元婴" !in extracted)
+    }
 }

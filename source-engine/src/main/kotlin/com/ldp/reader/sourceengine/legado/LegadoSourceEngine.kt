@@ -13,6 +13,7 @@ import com.ldp.reader.sourceengine.model.SourceBookDetail
 import com.ldp.reader.sourceengine.model.SourceChapter
 import com.ldp.reader.sourceengine.model.SourceSearchAttempt
 import com.ldp.reader.sourceengine.model.SourceSearchReport
+import java.net.URI
 import java.util.concurrent.CancellationException
 
 internal fun interface LegadoSourceEngineWorkProbe {
@@ -218,6 +219,9 @@ class LegadoSourceEngine(
                         }
                 }
             }
+            for (i in 0 until chapters.lastIndex) {
+                chapters[i] = chapters[i].copy(nextChapterUrl = chapters[i + 1].chapterUrl)
+            }
             chapters
         }.fold(
             onSuccess = { EngineResult.Success(it) },
@@ -297,9 +301,17 @@ class LegadoSourceEngine(
     private fun loadRawContentPages(chapter: SourceChapter): List<String> {
         val pages = ArrayList<String>()
         var nextUrl = chapter.chapterUrl
+        val normalizedChapterUrl = normalizePaginationUrl(chapter.chapterUrl)
+        val normalizedNextChapterUrl = normalizePaginationUrl(chapter.nextChapterUrl)
+        val normalizedBookUrl = normalizePaginationUrl(chapter.book.bookUrl)
+        val chapterParentDir = parentDirectoryUrl(chapter.chapterUrl)
         val visited = LinkedHashSet<String>()
-        while (nextUrl.isNotBlank() && visited.size < MAX_CONTENT_PAGES && visited.add(nextUrl)) {
+        while (nextUrl.isNotBlank() && visited.size < MAX_CONTENT_PAGES && visited.add(normalizePaginationUrl(nextUrl))) {
             val response = fetcher.fetch(HttpRequest(nextUrl, headers = chapter.source.headers))
+            val normalizedFinalUrl = normalizePaginationUrl(response.finalUrl)
+            if (normalizedFinalUrl.isNotBlank()) {
+                visited.add(normalizedFinalUrl)
+            }
             val context = evaluator.parseBody(response.body, response.finalUrl)
             context.variables.putAll(chapter.runtimeVariables)
             context.variables.putIfAbsent("url", chapter.book.bookUrl)
@@ -311,15 +323,81 @@ class LegadoSourceEngine(
                 pages.add(pageContent)
             }
             val nextRule = chapter.source.ruleContent.rules["nextContentUrl"]
-            nextUrl = evaluator.string(nextRule, rootNode)
+            val candidateUrl = evaluator.string(nextRule, rootNode)
                 .lineSequence()
                 .map { it.trim() }
                 .firstOrNull { it.isNotBlank() }
                 ?.takeIf { it.isNotBlank() }
                 ?.let { evaluator.resolveUrl(response.finalUrl, it) }
                 .orEmpty()
+            nextUrl = if (
+                shouldStopContentPagination(
+                    chapterUrl = chapter.chapterUrl,
+                    normalizedChapterUrl = normalizedChapterUrl,
+                    normalizedNextChapterUrl = normalizedNextChapterUrl,
+                    normalizedBookUrl = normalizedBookUrl,
+                    chapterParentDir = chapterParentDir,
+                    candidateUrl = candidateUrl
+                )
+            ) {
+                ""
+            } else {
+                candidateUrl
+            }
         }
         return pages
+    }
+
+    private fun normalizePaginationUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val withoutFragment = trimmed.substringBefore('#').trim()
+        return if (withoutFragment.length > 1) withoutFragment.trimEnd('/') else withoutFragment
+    }
+
+    private fun parentDirectoryUrl(rawUrl: String): String {
+        val withoutQueryOrFrag = rawUrl.trim().substringBefore('#').substringBefore('?')
+        val schemeEnd = withoutQueryOrFrag.indexOf("://")
+        val minSlashPos = if (schemeEnd >= 0) withoutQueryOrFrag.indexOf('/', schemeEnd + 3) else -1
+        val lastSlash = withoutQueryOrFrag.lastIndexOf('/')
+        if (lastSlash <= 0 || lastSlash <= minSlashPos) return ""
+        return normalizePaginationUrl(withoutQueryOrFrag.substring(0, lastSlash + 1))
+    }
+
+    private fun isDifferentNumericChapterSibling(chapterUrl: String, candidateUrl: String): Boolean {
+        val leftUri = runCatching { URI.create(chapterUrl.trim()) }.getOrNull() ?: return false
+        val rightUri = runCatching { URI.create(candidateUrl.trim()) }.getOrNull() ?: return false
+        val leftHost = leftUri.host?.lowercase()?.removePrefix("www.") ?: return false
+        val rightHost = rightUri.host?.lowercase()?.removePrefix("www.") ?: return false
+        if (leftHost != rightHost) return false
+        val leftPath = leftUri.path.orEmpty()
+        val rightPath = rightUri.path.orEmpty()
+        val leftSlash = leftPath.lastIndexOf('/')
+        val rightSlash = rightPath.lastIndexOf('/')
+        if (leftSlash < 0 || rightSlash < 0) return false
+        if (leftPath.substring(0, leftSlash) != rightPath.substring(0, rightSlash)) return false
+        val leftFile = leftPath.substring(leftSlash + 1)
+        val rightFile = rightPath.substring(rightSlash + 1)
+        val leftId = LEADING_LONG_CHAPTER_ID.find(leftFile)?.groupValues?.getOrNull(1) ?: return false
+        val rightId = LEADING_LONG_CHAPTER_ID.find(rightFile)?.groupValues?.getOrNull(1) ?: return false
+        return leftId != rightId
+    }
+
+    private fun shouldStopContentPagination(
+        chapterUrl: String,
+        normalizedChapterUrl: String,
+        normalizedNextChapterUrl: String,
+        normalizedBookUrl: String,
+        chapterParentDir: String,
+        candidateUrl: String
+    ): Boolean {
+        val normalizedCandidate = normalizePaginationUrl(candidateUrl)
+        if (normalizedCandidate.isEmpty()) return true
+        if (normalizedCandidate == normalizedChapterUrl) return true
+        if (normalizedNextChapterUrl.isNotEmpty() && normalizedCandidate == normalizedNextChapterUrl) return true
+        if (normalizedBookUrl.isNotEmpty() && normalizedCandidate == normalizedBookUrl) return true
+        if (chapterParentDir.isNotEmpty() && normalizedCandidate == chapterParentDir) return true
+        return isDifferentNumericChapterSibling(chapterUrl, candidateUrl)
     }
 
     private fun parseSearchBook(
@@ -382,5 +460,6 @@ class LegadoSourceEngine(
     companion object {
         private const val MAX_CONTENT_PAGES = 10
         const val DEFAULT_MAX_TOC_PAGES = 20
+        private val LEADING_LONG_CHAPTER_ID = Regex("""^(\d{4,})(?:[._\-/]|$)""")
     }
 }

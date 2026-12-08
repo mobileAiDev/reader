@@ -48,6 +48,17 @@ class ReaderWrongChapterUiPolicyTest {
         assertEquals(R.string.reader_wrong_chapter_analysis_progress, state.statusTextRes)
         assertEquals(32, state.statusProcessed)
         assertEquals(127, state.statusTarget)
+        assertEquals(25, state.statusPercent)
+
+        val smoothState = ReaderWrongChapterUiPolicy.resolve(
+            featureEnabled = true,
+            sourceBackedNovel = true,
+            analysisRunning = true,
+            processed = 32,
+            target = 2870,
+            progressPercent = 72
+        )
+        assertEquals(72, smoothState.statusPercent)
     }
 
     @Test

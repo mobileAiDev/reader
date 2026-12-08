@@ -155,6 +155,23 @@ class V8BookCastProfile(
         )
     }
 
+    fun hasAnyOwnMember(text: String, startOffset: Int = 0): Boolean {
+        if (members.isEmpty() || startOffset >= text.length) return false
+        val safeStart = startOffset.coerceAtLeast(0)
+        var sliced: String? = null
+        for (member in members) {
+            val name = member.name
+            if (name.isEmpty()) continue
+            if (isAlnumHandle(name)) {
+                val s = sliced ?: (if (safeStart == 0) text else text.substring(safeStart)).also { sliced = it }
+                if (countOccurrences(s, name) > 0) return true
+            } else if (text.indexOf(name, safeStart) >= 0) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun hasBodyOwnCast(text: String, prefixSkipChars: Int = DEFAULT_BODY_PREFIX_SKIP_CHARS): Boolean {
         if (members.isEmpty() || text.isBlank()) return false
         val body = tailSliceForOwnershipCheck(text, prefixSkipChars)
@@ -486,7 +503,12 @@ class V8BookCastProfile(
                     val noisyLongerWrapper = candidate.contains(existing) &&
                         candHits <= (existingHits * NOISY_WRAPPER_RATIO) &&
                         !candidate.hasHonorificSuffix()
-                    shortInsideLong || noisyLongerWrapper
+                    val shiftedTailFragment = existing.length == 3 &&
+                        candidate.length == 3 &&
+                        candidate.startsWith(existing.substring(1)) &&
+                        candHits <= (existingHits * NOISY_WRAPPER_RATIO) &&
+                        !candidate.hasHonorificSuffix()
+                    shortInsideLong || noisyLongerWrapper || shiftedTailFragment
                 }
                 if (!redundant) deduplicated.add(candidate)
             }
@@ -717,7 +739,7 @@ class V8BookCastProfile(
                 s = s.substring(1)
             }
             if (s.length !in 3..4) return null
-            if (s in GENERIC_WORLD_NOUNS || s in STOP_WORDS) return null
+            if (s in GENERIC_WORLD_NOUNS || s in STOP_WORDS || isGenericRealmNoun(s)) return null
             if (s.any { ch -> ch in HARD_STOP_CHARS || ch in NUMERAL_CHARS }) return null
             if (s[0] in WORLD_BAD_FIRST_CHARS) return null
             return s
@@ -830,6 +852,7 @@ class V8BookCastProfile(
             }
             if (s.length !in 2..4) return null
             if (s in STOP_WORDS) return null
+            if (isGenericRealmHonorific(s) || isGenericRealmNoun(s)) return null
             if (s.length == 3 && s.substring(1) in TRAILING_TWO_CHAR_STOPS) return null
             if (s.length == 3 && s[1] == s[2]) {
                 if (s.substring(1) in ABB_ADVERB_TAILS || s[1] in HARD_STOP_CHARS || s[1] == '何') return null
@@ -870,6 +893,28 @@ class V8BookCastProfile(
 
         private fun String.hasHonorificSuffix(): Boolean {
             return length >= 3 && HONORIFIC_SUFFIXES.any { suffix -> endsWith(suffix) }
+        }
+
+        private fun isGenericRealmNoun(s: String): Boolean {
+            if (s in REALM_PREFIXES) return true
+            return s.length >= 3 &&
+                (s.endsWith('期') || s.endsWith('境') || s.endsWith('层') || s.endsWith('重') || s.endsWith('阶')) &&
+                s.dropLast(1) in REALM_PREFIXES
+        }
+
+        private fun isGenericRealmHonorific(s: String): Boolean {
+            if (s in STOP_WORDS || s.length < 3) return false
+            val matchedSuffix = HONORIFIC_SUFFIXES.firstOrNull { suffix -> s.endsWith(suffix) }
+                ?: GENERIC_TITLE_SUFFIXES.firstOrNull { suffix -> s.endsWith(suffix) }
+                ?: return false
+            val prefix = s.removeSuffix(matchedSuffix)
+            if (prefix in REALM_PREFIXES) return true
+            if (prefix.length >= 2 && (prefix.endsWith('期') || prefix.endsWith('境')) &&
+                prefix.dropLast(1) in REALM_PREFIXES
+            ) {
+                return true
+            }
+            return false
         }
 
         private fun countOccurrences(text: String, needle: String): Int {
@@ -1076,7 +1121,8 @@ class V8BookCastProfile(
         private val ABB_ADVERB_TAILS = setOf(
             "巴巴", "睁睁", "狠狠", "翼翼", "诺诺", "洋洋", "哈哈", "丽丽", "慢慢", "默默", "大大",
             "悄悄", "茫茫", "漆漆", "冰冰", "眯眯", "吞吞", "匆匆", "甸甸", "腾腾", "冲冲", "森森",
-            "沉沉", "昏昏", "幽幽", "惶惶", "凄凄", "惨惨", "凛凛"
+            "沉沉", "昏昏", "幽幽", "惶惶", "凄凄", "惨惨", "凛凛",
+            "刷刷", "呵呵", "嘿嘿", "嘻嘻", "彤彤", "溜溜", "滋滋"
         )
         private val MIDDLE_FUNCTION_CHARS = setOf('之', '以', '亦', '若', '如')
         private val NUMERAL_CHARS = setOf('零', '〇', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿')
@@ -1128,6 +1174,16 @@ class V8BookCastProfile(
             '托', '达', '菲', '哈', '吉', '科', '洛', '帕', '瑞', '塔', '瓦', '希', '扎', '莫', '雷', '迪',
             '凯', '蒂', '戴', '密', '逊', '沃', '贝'
         )
+        private val REALM_PREFIXES = setOf(
+            "炼气", "筑基", "结丹", "金丹", "元婴", "化神", "炼虚", "合体", "大乘", "渡劫",
+            "先天", "宗师", "武圣", "天仙", "真仙", "金仙", "太乙", "大罗", "混元",
+            "斗皇", "斗宗", "斗尊", "斗圣", "斗帝", "魂尊", "魂宗", "魂王", "魂帝", "魂圣",
+            "灵境", "真境", "神境", "圣境", "仙境"
+        )
+        private val GENERIC_TITLE_SUFFIXES = listOf(
+            "修士", "大能", "前辈", "道友", "尊者", "魔君", "妖王", "强者", "高手"
+        )
+
         private val HONORIFIC_SUFFIXES = listOf(
             "道人", "真人", "真君", "仙子", "仙师", "老祖", "老怪", "老头", "大夫", "博士", "教授", "先生",
             "小姐", "公子", "郡主", "王爷", "公主", "将军", "队长", "师兄", "师姐", "师弟", "师妹", "师叔",
@@ -1226,7 +1282,13 @@ class V8BookCastProfile(
             // 28 verified STOP_WORD_LEAK_AUDIT non-names
             "后退", "大吃", "没错", "干嘛", "房子", "武林", "高明", "老夫人", "大喝", "大喜",
             "路边", "前走", "无表情", "当即", "重重", "淡定", "家中", "包裹", "高高", "甘心",
-            "恭敬", "时刻", "庞大", "幽幽", "诧异", "焦急", "后者", "大怒"
+            "恭敬", "时刻", "庞大", "幽幽", "诧异", "焦急", "后者", "大怒",
+            // Generic Chinese common words + cultivation realms (no book-specific tokens)
+            "双目", "大门", "包围", "感慨", "说罢", "阴阳", "强硬", "阴气",
+            "扭头", "石板", "如此", "元素", "传音", "风暴", "提醒", "势力",
+            "凌厉", "储物袋", "储物镯", "张口", "强行", "斟酌", "时机", "轰隆", "闻声", "沙哑",
+            "封印", "心路", "钱袋", "枯骨", "金身",
+            "女士", "房东", "上去", "大骂", "郑重"
         ) + QUESTION_HE_WORDS
 
         internal val V5_STOP_WORDS: Set<String>
@@ -1258,7 +1320,10 @@ class V8BookCastProfile(
         )
         private val TRAILING_TWO_CHAR_STOPS = setOf(
             "自己", "众人", "对方", "平静", "沉默", "点头", "摇头", "起身", "转身", "开口", "说道", "问道", "笑道",
-            "冷笑", "苦笑", "微笑", "轻笑", "大笑", "低声", "轻声", "沉声", "大声", "失声", "仰头", "警惕", "坚定"
+            "冷笑", "苦笑", "微笑", "轻笑", "大笑", "低声", "轻声", "沉声", "大声", "失声", "仰头", "警惕", "坚定",
+            "暗暗", "连忙", "急忙", "赶紧", "惊讶", "震惊", "疑惑", "诧异", "转头", "扭头", "回头", "抬头", "低头",
+            "如此", "自主", "耐烦", "思议", "顿时", "立刻", "马上", "不由", "不禁", "微微", "轻轻", "缓缓", "慢慢",
+            "悄悄", "默默"
         )
 
         private val GENERIC_WORLD_NOUNS = setOf(

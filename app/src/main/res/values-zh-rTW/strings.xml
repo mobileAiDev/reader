@@ -93,7 +93,7 @@
     <string name="reader_brightness_bright">亮</string>
     <string name="reader_show_suspected_wrong_chapters">顯示疑似異常章節</string>
     <string name="reader_wrong_chapter_analysis_running">正在檢查異常章節…</string>
-    <string name="reader_wrong_chapter_analysis_progress">正在檢查異常章節（%1$d/%2$d）</string>
+    <string name="reader_wrong_chapter_analysis_progress">正在檢查異常章節（%1$d%%）</string>
 
     <!--dialog-->
     <string name="nb.dialog.text.introduce">我們會根據您的喜好\n推薦相對應的小說</string>

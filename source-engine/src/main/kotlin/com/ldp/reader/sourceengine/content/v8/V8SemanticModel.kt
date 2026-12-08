@@ -9,6 +9,11 @@ import java.io.DataOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -87,15 +92,19 @@ class V8BgeSemanticModel(
     private val maxDiskCacheEntries: Int = 50_000,
     private val maxDiskCacheBytes: Long = 512L * 1024L * 1024L,
     private val cacheNamespace: String = "v8-bge-embedding-v3",
-    intraOpNumThreads: Int = 0
+    intraOpNumThreads: Int = 0,
+    private val asyncDiskWrites: Boolean = false
 ) : V8SemanticModel, V8SemanticCacheStatsProvider, AutoCloseable {
     private val environment: OrtEnvironment = OrtEnvironment.getEnvironment()
     private val session: OrtSession = OrtSession.SessionOptions().use { options ->
+        options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         if (intraOpNumThreads > 0) {
             options.setIntraOpNumThreads(intraOpNumThreads)
         }
         environment.createSession(modelFile.absolutePath, options)
     }
+    private val supportsDynamicBatch: Boolean =
+        (session.inputInfo["input_ids"]?.info as? TensorInfo)?.shape?.getOrNull(0) == -1L
     private val supportsDynamicSequenceLength: Boolean =
         (session.inputInfo["input_ids"]?.info as? TensorInfo)?.shape?.getOrNull(1) == -1L
     private val tokenizer = V8BgeTokenizer(vocabFile.readLines(Charsets.UTF_8))
@@ -107,8 +116,23 @@ class V8BgeSemanticModel(
             return size > maxEmbeddingCacheEntries
         }
     }
-    private val referenceSemanticCache = V8ReferenceSemanticCache(::embed)
-    private var diskCacheWriteCount = 0
+    private val referenceSemanticCache = V8ReferenceSemanticCache(::embed, ::embedAll, 4)
+    private val diskCacheWriteCount = AtomicInteger(0)
+    private val diskWriteExecutor: ThreadPoolExecutor? = if (asyncDiskWrites && diskCacheDir != null) {
+        ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            TimeUnit.MILLISECONDS,
+            LinkedBlockingQueue(2048),
+            ThreadFactory { runnable ->
+                Thread(runnable, "v8-bge-disk-cache").apply { isDaemon = true }
+            },
+            ThreadPoolExecutor.DiscardPolicy()
+        )
+    } else {
+        null
+    }
 
     val inputNames: Set<String>
         get() = session.inputNames
@@ -123,12 +147,19 @@ class V8BgeSemanticModel(
         config: V8PsbmtConfig
     ): V8SemanticSpace {
         val reference = referenceSemanticCache.getOrBuild(referenceTexts, config)
-        val allWindows = reference.referenceWindows +
+        val extraWindows =
             v8SlidingWindows(currentText.take(2_800), config.windowSize, config.windowStride, config.minWindowChars) +
-            futureTexts.flatMap { text ->
-                v8SlidingWindows(text.take(2_800), config.windowSize, config.windowStride, config.minWindowChars)
-            }
-        val idf = v8BuildIdf(allWindows, config)
+                futureTexts.flatMap { text ->
+                    v8SlidingWindows(text.take(2_800), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+        val deltaDf = HashMap<String, Int>()
+        extraWindows.forEach { window ->
+            v8CharNgramCounts(window, config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+                .keys
+                .forEach { gram -> deltaDf[gram] = (deltaDf[gram] ?: 0) + 1 }
+        }
+        val documentCount = (reference.referenceWindows.size + extraWindows.size).coerceAtLeast(1)
+        val idf = V8OverlayIdfMap(reference.identityNgrams.refWindowDf, deltaDf, documentCount)
         return V8SemanticSpace(
             referenceWindows = reference.referenceWindows,
             referenceVectors = reference.referenceVectors,
@@ -136,7 +167,8 @@ class V8BgeSemanticModel(
             vectorizer = ::embed,
             config = config,
             referenceSelfSupports = reference.referenceSelfSupports,
-            referenceWindowChapterIndexes = reference.referenceWindowChapterIndexes
+            referenceWindowChapterIndexes = reference.referenceWindowChapterIndexes,
+            referenceIdentityNgrams = reference.identityNgrams
         )
     }
 
@@ -157,7 +189,82 @@ class V8BgeSemanticModel(
         return vector
     }
 
+    fun prefetch(texts: Collection<String>, batchSize: Int = DEFAULT_ONNX_BATCH_SIZE) {
+        if (texts.isEmpty()) return
+        val afterMemory = synchronized(embeddingCache) {
+            texts.asSequence()
+                .distinct()
+                .filter { text -> !embeddingCache.containsKey(text) }
+                .toList()
+        }
+        if (afterMemory.isEmpty()) return
+        val misses = ArrayList<String>(afterMemory.size)
+        val diskLoaded = ArrayList<Pair<String, V8SparseVector>>()
+        afterMemory.forEach { text ->
+            val diskVec = readDiskEmbedding(text)
+            if (diskVec != null) {
+                diskHits += 1
+                diskLoaded.add(text to diskVec)
+            } else {
+                misses.add(text)
+            }
+        }
+        if (diskLoaded.isNotEmpty()) {
+            synchronized(embeddingCache) {
+                diskLoaded.forEach { (text, vec) -> embeddingCache[text] = vec }
+            }
+        }
+        if (misses.isNotEmpty()) {
+            runBgeBatchAndCache(misses, batchSize)
+        }
+    }
+
+    @JvmOverloads
+    fun embedAll(texts: List<String>, batchSize: Int = DEFAULT_ONNX_BATCH_SIZE): List<V8SparseVector> {
+        if (texts.isEmpty()) return emptyList()
+        val resolved = HashMap<String, V8SparseVector>(texts.size)
+        val uniqueMisses = LinkedHashSet<String>()
+        synchronized(embeddingCache) {
+            texts.forEach { text ->
+                val hit = resolved[text] ?: embeddingCache[text]
+                if (hit != null) {
+                    resolved[text] = hit
+                    memoryHits += 1
+                } else {
+                    uniqueMisses.add(text)
+                }
+            }
+        }
+        if (uniqueMisses.isNotEmpty()) {
+            val onnxMisses = ArrayList<String>(uniqueMisses.size)
+            val diskLoaded = ArrayList<Pair<String, V8SparseVector>>()
+            uniqueMisses.forEach { text ->
+                val diskVec = readDiskEmbedding(text)
+                if (diskVec != null) {
+                    diskHits += 1
+                    resolved[text] = diskVec
+                    diskLoaded.add(text to diskVec)
+                } else {
+                    onnxMisses.add(text)
+                }
+            }
+            if (diskLoaded.isNotEmpty()) {
+                synchronized(embeddingCache) {
+                    diskLoaded.forEach { (text, vec) -> embeddingCache[text] = vec }
+                }
+            }
+            if (onnxMisses.isNotEmpty()) {
+                resolved.putAll(runBgeBatchAndCache(onnxMisses, batchSize))
+            }
+        }
+        return texts.map { text -> resolved.getValue(text) }
+    }
+
     override fun close() {
+        diskWriteExecutor?.let { executor ->
+            executor.shutdown()
+            runCatching { executor.awaitTermination(200, TimeUnit.MILLISECONDS) }
+        }
         session.close()
     }
 
@@ -181,6 +288,21 @@ class V8BgeSemanticModel(
         return tokens.firstOrNull() ?: FloatArray(0)
     }
 
+    private fun readBatchEmbeddings(value: Any, batchCount: Int): List<FloatArray> {
+        val rows = value as? Array<*>
+            ?: error("Unsupported BGE batch output tensor value: ${value.javaClass.name}")
+        require(rows.size == batchCount) {
+            "Expected BGE batch output size $batchCount but got ${rows.size}"
+        }
+        return rows.map { row ->
+            when (row) {
+                is FloatArray -> row
+                is Array<*> -> @Suppress("UNCHECKED_CAST") clsPool(row as Array<FloatArray>)
+                else -> error("Unsupported BGE batch row value: ${row?.javaClass?.name}")
+            }
+        }
+    }
+
     private fun Map<String, OnnxTensor>.useAll(block: () -> V8SparseVector): V8SparseVector {
         try {
             return block()
@@ -189,7 +311,17 @@ class V8BgeSemanticModel(
         }
     }
 
+    private inline fun <R> Map<String, OnnxTensor>.useAllGeneric(block: () -> R): R {
+        try {
+            return block()
+        } finally {
+            values.forEach { tensor -> tensor.close() }
+        }
+    }
+
     private fun readDiskEmbedding(text: String): V8SparseVector? {
+        val dir = diskCacheDir ?: return null
+        if (!dir.isDirectory) return null
         val file = diskCacheFile(text) ?: return null
         if (!file.isFile) return null
         return runCatching {
@@ -232,11 +364,24 @@ class V8BgeSemanticModel(
     }
 
     private fun writeDiskEmbedding(text: String, vector: V8SparseVector) {
-        val file = diskCacheFile(text) ?: return
+        val executor = diskWriteExecutor
+        if (executor != null && !executor.isShutdown) {
+            executor.execute {
+                val file = diskCacheFile(text) ?: return@execute
+                writeDiskEmbeddingAndCount(file, vector)
+            }
+        } else {
+            val file = diskCacheFile(text) ?: return
+            writeDiskEmbeddingAndCount(file, vector)
+        }
+    }
+
+    private fun writeDiskEmbeddingAndCount(file: File, vector: V8SparseVector) {
         if (writeDiskEmbeddingFile(file, vector)) {
-            diskCacheWriteCount += 1
             diskWrites += 1
-            if (diskCacheWriteCount % DISK_CACHE_EVICT_INTERVAL == 0) evictDiskCache()
+            if (diskCacheWriteCount.incrementAndGet() % DISK_CACHE_EVICT_INTERVAL == 0) {
+                evictDiskCache()
+            }
         }
     }
 
@@ -318,6 +463,10 @@ class V8BgeSemanticModel(
             maxTokens = maxTokens,
             padToMaxTokens = !supportsDynamicSequenceLength
         )
+        return runBgeEncoded(encoded)
+    }
+
+    private fun runBgeEncoded(encoded: V8BgeEncoding): V8SparseVector {
         val inputs = LinkedHashMap<String, OnnxTensor>()
         inputs["input_ids"] = OnnxTensor.createTensor(environment, arrayOf(encoded.inputIds))
         inputs["attention_mask"] = OnnxTensor.createTensor(environment, arrayOf(encoded.attentionMask))
@@ -336,6 +485,117 @@ class V8BgeSemanticModel(
                 v8NormalizedDenseBgeVector(readEmbedding(output[selectedName].get().value))
             }
         }
+    }
+
+    private fun runBgeBatchAndCache(
+        misses: List<String>,
+        batchSize: Int
+    ): Map<String, V8SparseVector> {
+        val out = LinkedHashMap<String, V8SparseVector>(misses.size)
+        val encodedItems = misses.map { text ->
+            EncodedBatchItem(
+                text = text,
+                encoded = tokenizer.encode(
+                    text = text,
+                    maxTokens = maxTokens,
+                    padToMaxTokens = !supportsDynamicSequenceLength
+                )
+            )
+        }
+        if (!supportsDynamicBatch || encodedItems.size == 1 || batchSize <= 1) {
+            encodedItems.forEach { item ->
+                val vector = runBgeEncoded(item.encoded)
+                onnxRuns += 1
+                writeDiskEmbedding(item.text, vector)
+                synchronized(embeddingCache) {
+                    embeddingCache[item.text] = vector
+                }
+                out[item.text] = vector
+            }
+            return out
+        }
+
+        val sorted = encodedItems.sortedBy { item -> item.encoded.inputIds.size }
+        val chunkLimit = batchSize.coerceAtLeast(1)
+        val padId = tokenizer.padTokenId
+        val needsTokenTypeIds = session.inputNames.contains("token_type_ids")
+        val batches = ArrayList<List<EncodedBatchItem>>()
+        var currentBatch = ArrayList<EncodedBatchItem>(chunkLimit)
+        sorted.forEach { item ->
+            if (currentBatch.isNotEmpty() &&
+                (currentBatch.size >= chunkLimit ||
+                    item.encoded.inputIds.size - currentBatch.first().encoded.inputIds.size > MAX_BATCH_PADDING_SLACK)
+            ) {
+                batches.add(currentBatch)
+                currentBatch = ArrayList(chunkLimit)
+            }
+            currentBatch.add(item)
+        }
+        if (currentBatch.isNotEmpty()) {
+            batches.add(currentBatch)
+        }
+        batches.forEach { chunk ->
+            if (chunk.size == 1) {
+                val item = chunk.first()
+                val vector = runBgeEncoded(item.encoded)
+                onnxRuns += 1
+                writeDiskEmbedding(item.text, vector)
+                synchronized(embeddingCache) {
+                    embeddingCache[item.text] = vector
+                }
+                out[item.text] = vector
+                return@forEach
+            }
+            val b = chunk.size
+            val maxLen = chunk.maxOf { item -> item.encoded.inputIds.size }
+            val inputIdsBatch = Array(b) { row ->
+                val src = chunk[row].encoded.inputIds
+                if (src.size == maxLen) {
+                    src
+                } else {
+                    LongArray(maxLen) { idx -> if (idx < src.size) src[idx] else padId }
+                }
+            }
+            val attentionMaskBatch = Array(b) { row ->
+                val src = chunk[row].encoded.attentionMask
+                if (src.size == maxLen) {
+                    src
+                } else {
+                    LongArray(maxLen) { idx -> if (idx < src.size) src[idx] else 0L }
+                }
+            }
+            val inputs = LinkedHashMap<String, OnnxTensor>()
+            inputs["input_ids"] = OnnxTensor.createTensor(environment, inputIdsBatch)
+            inputs["attention_mask"] = OnnxTensor.createTensor(environment, attentionMaskBatch)
+            if (needsTokenTypeIds) {
+                inputs["token_type_ids"] = OnnxTensor.createTensor(environment, Array(b) { LongArray(maxLen) })
+            }
+            val vectors = inputs.useAllGeneric {
+                session.run(inputs).use { output ->
+                    val names = session.outputNames
+                    val selectedName = when {
+                        names.contains("sentence_embedding") -> "sentence_embedding"
+                        names.contains("last_hidden_state") -> "last_hidden_state"
+                        names.contains("pooler_output") -> "pooler_output"
+                        else -> names.first()
+                    }
+                    readBatchEmbeddings(output[selectedName].get().value, b)
+                        .map { raw -> v8NormalizedDenseBgeVector(raw) }
+                }
+            }
+            onnxRuns += b.toLong()
+            chunk.forEachIndexed { index, item ->
+                val vector = vectors[index]
+                writeDiskEmbedding(item.text, vector)
+                out[item.text] = vector
+            }
+            synchronized(embeddingCache) {
+                chunk.forEachIndexed { index, item ->
+                    embeddingCache[item.text] = vectors[index]
+                }
+            }
+        }
+        return out
     }
 
     override fun cacheStats(): V8SemanticCacheStats {
@@ -361,7 +621,14 @@ class V8BgeSemanticModel(
         return bytes.joinToString("") { byte -> "%02x".format(byte) }
     }
 
-    private companion object {
+    private data class EncodedBatchItem(
+        val text: String,
+        val encoded: V8BgeEncoding
+    )
+
+    companion object {
+        const val DEFAULT_ONNX_BATCH_SIZE = 16
+        private const val MAX_BATCH_PADDING_SLACK = 16
         private const val DISK_CACHE_MAGIC = 0x56384247
         private const val DISK_CACHE_VERSION = 1
         private const val LEGACY_DISK_CACHE_HEADER_BYTES = Int.SIZE_BYTES * 3L
@@ -383,20 +650,99 @@ class V8BgeSemanticModel(
     private var diskEvictions: Long = 0
 }
 
+data class V8ReferenceIdentityNgrams(
+    val chapterCounts: List<Map<String, Int>>,
+    val frequency: Map<String, Int>,
+    val coverage: Map<String, Int>,
+    val refWindowDf: Map<String, Int>
+)
+
+internal fun v8BuildReferenceIdentityNgrams(
+    referenceTexts: List<String>,
+    referenceWindows: List<String>,
+    config: V8PsbmtConfig
+): V8ReferenceIdentityNgrams {
+    val chapterCounts = referenceTexts.map { text ->
+        v8CharNgramCounts(v8Compact(text.take(5_000)), config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+    }
+    val frequency = LinkedHashMap<String, Int>()
+    val coverage = LinkedHashMap<String, Int>()
+    chapterCounts.forEach { counts ->
+        counts.forEach { (gram, count) -> frequency[gram] = (frequency[gram] ?: 0) + count }
+        counts.keys.forEach { gram -> coverage[gram] = (coverage[gram] ?: 0) + 1 }
+    }
+    val refWindowDf = LinkedHashMap<String, Int>()
+    referenceWindows.forEach { window ->
+        v8CharNgramCounts(window, config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+            .keys
+            .forEach { gram -> refWindowDf[gram] = (refWindowDf[gram] ?: 0) + 1 }
+    }
+    return V8ReferenceIdentityNgrams(
+        chapterCounts = chapterCounts,
+        frequency = frequency,
+        coverage = coverage,
+        refWindowDf = refWindowDf
+    )
+}
+
+internal class V8OverlayIdfMap(
+    private val baseDf: Map<String, Int>,
+    private val deltaDf: Map<String, Int>,
+    private val documentCount: Int
+) : kotlin.collections.AbstractMap<String, Double>() {
+    override fun containsKey(key: String): Boolean = baseDf.containsKey(key) || deltaDf.containsKey(key)
+
+    override fun get(key: String): Double? {
+        val count = (baseDf[key] ?: 0) + (deltaDf[key] ?: 0)
+        if (count <= 0) return null
+        return ln((documentCount + 1.0) / (count + 1.0)) + 0.2
+    }
+
+    override val entries: Set<Map.Entry<String, Double>>
+        get() {
+            val all = LinkedHashMap<String, Double>(baseDf.size + deltaDf.size)
+            baseDf.keys.forEach { key -> get(key)?.let { value -> all[key] = value } }
+            deltaDf.keys.forEach { key ->
+                if (!all.containsKey(key)) get(key)?.let { value -> all[key] = value }
+            }
+            return all.entries
+        }
+}
+
 internal data class V8ReferenceSemanticBundle(
     val referenceWindows: List<String>,
     val referenceVectors: List<V8SparseVector>,
     val referenceWindowChapterIndexes: IntArray,
-    val referenceSelfSupports: DoubleArray
+    val referenceSelfSupports: DoubleArray,
+    val identityNgrams: V8ReferenceIdentityNgrams
 )
 
 internal class V8ReferenceSemanticCache(
     private val vectorizer: (String) -> V8SparseVector
 ) {
-    private val lock = Any()
+    private var batchVectorizer: ((List<String>) -> List<V8SparseVector>)? = null
+    private var maxEntries: Int = DEFAULT_MAX_CACHE_ENTRIES
 
-    @Volatile
-    private var entry: Entry? = null
+    constructor(
+        vectorizer: (String) -> V8SparseVector,
+        batchVectorizer: (List<String>) -> List<V8SparseVector>
+    ) : this(vectorizer) {
+        this.batchVectorizer = batchVectorizer
+    }
+
+    constructor(
+        vectorizer: (String) -> V8SparseVector,
+        batchVectorizer: (List<String>) -> List<V8SparseVector>,
+        maxEntries: Int
+    ) : this(vectorizer, batchVectorizer) {
+        this.maxEntries = maxEntries.coerceAtLeast(1)
+    }
+    private val lock = Any()
+    private val entries = object : LinkedHashMap<Key, V8ReferenceSemanticBundle>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, V8ReferenceSemanticBundle>?): Boolean {
+            return size > maxEntries.coerceAtLeast(1)
+        }
+    }
 
     fun getOrBuild(
         referenceTexts: List<String>,
@@ -406,39 +752,42 @@ internal class V8ReferenceSemanticCache(
             referenceTexts = referenceTexts.toList(),
             windowSize = config.windowSize,
             windowStride = config.windowStride,
-            minWindowChars = config.minWindowChars
+            minWindowChars = config.minWindowChars,
+            identityMinGram = config.identityMinGram,
+            identityMaxGram = config.identityMaxGram
         )
-        entry?.takeIf { cached -> cached.key == key }?.let { cached ->
-            return cached.bundle
+        synchronized(lock) {
+            entries[key]?.let { cached -> return cached }
         }
 
         val (referenceWindows, chapterIndexes) = v8ChapterWindows(referenceTexts, config)
-        val referenceVectors = referenceWindows.map(vectorizer)
+        val referenceVectors = batchVectorizer?.invoke(referenceWindows) ?: referenceWindows.map(vectorizer)
         val bundle = V8ReferenceSemanticBundle(
             referenceWindows = referenceWindows,
             referenceVectors = referenceVectors,
             referenceWindowChapterIndexes = chapterIndexes,
-            referenceSelfSupports = v8ReferenceSelfSupports(referenceVectors, chapterIndexes)
+            referenceSelfSupports = v8ReferenceSelfSupports(referenceVectors, chapterIndexes),
+            identityNgrams = v8BuildReferenceIdentityNgrams(referenceTexts, referenceWindows, config)
         )
         return synchronized(lock) {
-            entry?.takeIf { cached -> cached.key == key }?.bundle
-                ?: bundle.also { built -> entry = Entry(key, built) }
+            entries[key] ?: bundle.also { built -> entries[key] = built }
         }
     }
 
-    internal fun cachedEntryCount(): Int = if (entry == null) 0 else 1
+    internal fun cachedEntryCount(): Int = synchronized(lock) { entries.size }
 
     private data class Key(
         val referenceTexts: List<String>,
         val windowSize: Int,
         val windowStride: Int,
-        val minWindowChars: Int
+        val minWindowChars: Int,
+        val identityMinGram: Int,
+        val identityMaxGram: Int
     )
 
-    private data class Entry(
-        val key: Key,
-        val bundle: V8ReferenceSemanticBundle
-    )
+    private companion object {
+        private const val DEFAULT_MAX_CACHE_ENTRIES = 1
+    }
 }
 
 class V8SemanticSpace(
@@ -448,12 +797,40 @@ class V8SemanticSpace(
     private val vectorizer: (String) -> V8SparseVector,
     private val config: V8PsbmtConfig,
     private val referenceSelfSupports: DoubleArray? = null,
-    private val referenceWindowChapterIndexes: IntArray = IntArray(referenceVectors.size) { -1 }
+    private val referenceWindowChapterIndexes: IntArray = IntArray(referenceVectors.size) { -1 },
+    internal val referenceIdentityNgrams: V8ReferenceIdentityNgrams? = null
 ) {
     private val vectorCache = LinkedHashMap<String, V8SparseVector>()
+    private var cachedReferenceAdjMedian: Double? = null
+    private var referenceAdjMedianComputed = false
 
     fun referenceChapterIndex(referenceWindowIndex: Int): Int {
         return referenceWindowChapterIndexes.getOrElse(referenceWindowIndex) { -1 }
+    }
+
+    fun adjacentWindowCosineMedian(vectors: List<V8SparseVector>): Double? {
+        if (vectors.size < 2) return null
+        val cosines = ArrayList<Double>(vectors.size - 1)
+        for (i in 0 until vectors.lastIndex) {
+            cosines.add(v8Cosine(vectors[i], vectors[i + 1]))
+        }
+        return if (cosines.isEmpty()) null else v8Median(cosines)
+    }
+
+    fun referenceAdjacentWindowCosineMedian(): Double? {
+        if (referenceAdjMedianComputed) return cachedReferenceAdjMedian
+        referenceAdjMedianComputed = true
+        if (referenceVectors.size < 2) return null
+        val adjacentCosines = ArrayList<Double>()
+        for (i in 0 until referenceVectors.lastIndex) {
+            val chA = referenceChapterIndex(i)
+            val chB = referenceChapterIndex(i + 1)
+            if (chA >= 0 && chA == chB || (chA < 0 && chB < 0)) {
+                adjacentCosines.add(v8Cosine(referenceVectors[i], referenceVectors[i + 1]))
+            }
+        }
+        cachedReferenceAdjMedian = if (adjacentCosines.isEmpty()) null else v8Median(adjacentCosines)
+        return cachedReferenceAdjMedian
     }
 
     fun referenceSupport(segment: String): Double {
@@ -534,41 +911,101 @@ private fun v8ReferenceSelfSupports(
 }
 
 class V8IdentitySketch private constructor(
-    private val weights: Map<String, Double>,
+    private val frequency: Map<String, Int>,
+    private val coverage: Map<String, Int>,
+    private val chapterCounts: List<Map<String, Int>>,
     private val idf: Map<String, Double>,
-    private val config: V8PsbmtConfig,
-    private val excludedChapterWeights: List<Map<String, Double>> = emptyList()
+    private val config: V8PsbmtConfig
 ) {
     private val supportCache = LinkedHashMap<String, Double>()
 
-    val size: Int
-        get() = weights.size
+    val size: Int by lazy(LazyThreadSafetyMode.NONE) { countQualified(Int.MAX_VALUE) }
+
+    fun hasAtLeastTerms(minTerms: Int): Boolean {
+        if (minTerms <= 0) return true
+        return countQualified(minTerms) >= minTerms
+    }
+
+    private fun countQualified(limit: Int): Int {
+        var qualified = 0
+        frequency.forEach { (gram, totalCount) ->
+            val cov = coverage[gram] ?: return@forEach
+            if (totalCount <= 0 || cov <= 0) return@forEach
+            val rarity = idf[gram] ?: 0.2
+            val weight = ln(1.0 + totalCount) *
+                ln(1.0 + cov) *
+                rarity *
+                sqrtLen(gram.length)
+            if (weight >= config.minIdentityWeight) {
+                qualified += 1
+                if (qualified >= limit) return qualified
+            }
+        }
+        return qualified
+    }
 
     fun support(segment: String): Double {
         return supportCache.getOrPut(segment) {
-            scoreSegment(segment, weights)
+            scoreSegment(segment, excludedChapterIndex = -1)
         }
     }
 
     fun supportExcludingChapter(segment: String, excludedChapterIndex: Int): Double {
-        val activeWeights = excludedChapterWeights.getOrNull(excludedChapterIndex) ?: return support(segment)
-        return scoreSegment(segment, activeWeights)
+        if (excludedChapterIndex !in chapterCounts.indices || chapterCounts.size < 2) {
+            return support(segment)
+        }
+        return scoreSegment(segment, excludedChapterIndex)
     }
 
-    private fun scoreSegment(segment: String, activeWeights: Map<String, Double>): Double {
+    private fun scoreSegment(segment: String, excludedChapterIndex: Int): Double {
         val grams = v8CharNgramCounts(v8Compact(segment), config.identityMinGram, config.identityMaxGram, chineseOnly = true)
+        val excluded = if (excludedChapterIndex in chapterCounts.indices && chapterCounts.size >= 2) {
+            chapterCounts[excludedChapterIndex]
+        } else {
+            null
+        }
         var shared = 0.0
         var total = 0.0
         grams.forEach { (gram, count) ->
-            val base = sqrt(gram.length.toDouble()) * (idf[gram] ?: 0.2) * count
+            val sl = sqrtLen(gram.length)
+            val rarity = idf[gram] ?: 0.2
+            val base = sl * rarity * count
             total += base
-            val weight = activeWeights[gram]
-            if (weight != null) shared += min(base, weight * count)
+            val totalCount = frequency[gram] ?: return@forEach
+            val totalCov = coverage[gram] ?: return@forEach
+            val remCount = if (excluded != null) totalCount - (excluded[gram] ?: 0) else totalCount
+            val remCov = if (excluded != null) totalCov - (if (excluded.containsKey(gram)) 1 else 0) else totalCov
+            if (remCount > 0 && remCov > 0) {
+                val weight = ln(1.0 + remCount) * ln(1.0 + remCov) * rarity * sl
+                if (weight >= config.minIdentityWeight) {
+                    shared += min(base, weight * count)
+                }
+            }
         }
         return if (total <= 0.0) 0.0 else (shared / total).coerceIn(0.0, 1.0)
     }
 
     companion object {
+        private val SQRT_TABLE = DoubleArray(16) { len -> sqrt(len.toDouble()) }
+
+        private fun sqrtLen(len: Int): Double {
+            return if (len in SQRT_TABLE.indices) SQRT_TABLE[len] else sqrt(len.toDouble())
+        }
+
+        internal fun buildFromCached(
+            cached: V8ReferenceIdentityNgrams,
+            idf: Map<String, Double>,
+            config: V8PsbmtConfig
+        ): V8IdentitySketch {
+            return V8IdentitySketch(
+                frequency = cached.frequency,
+                coverage = cached.coverage,
+                chapterCounts = cached.chapterCounts,
+                idf = idf,
+                config = config
+            )
+        }
+
         fun build(
             referenceTexts: List<String>,
             idf: Map<String, Double>,
@@ -583,36 +1020,7 @@ class V8IdentitySketch private constructor(
                 counts.forEach { (gram, count) -> frequency[gram] = (frequency[gram] ?: 0) + count }
                 counts.keys.forEach { gram -> coverage[gram] = (coverage[gram] ?: 0) + 1 }
             }
-            val weights = LinkedHashMap<String, Double>()
-            frequency.forEach { (gram, count) ->
-                val rarity = idf[gram] ?: 0.2
-                val weight = ln(1.0 + count) *
-                    ln(1.0 + (coverage[gram] ?: 1)) *
-                    rarity *
-                    sqrt(gram.length.toDouble())
-                if (weight >= config.minIdentityWeight) weights[gram] = weight
-            }
-            val excludedWeights = if (chapterCounts.size >= 2) {
-                chapterCounts.map { excluded ->
-                    val subWeights = LinkedHashMap<String, Double>()
-                    frequency.forEach { (gram, totalCount) ->
-                        val remainingCount = totalCount - (excluded[gram] ?: 0)
-                        val remainingCoverage = (coverage[gram] ?: 0) - if (excluded.containsKey(gram)) 1 else 0
-                        if (remainingCount > 0 && remainingCoverage > 0) {
-                            val rarity = idf[gram] ?: 0.2
-                            val weight = ln(1.0 + remainingCount) *
-                                ln(1.0 + remainingCoverage) *
-                                rarity *
-                                sqrt(gram.length.toDouble())
-                            if (weight >= config.minIdentityWeight) subWeights[gram] = weight
-                        }
-                    }
-                    subWeights
-                }
-            } else {
-                emptyList()
-            }
-            return V8IdentitySketch(weights, idf, config, excludedWeights)
+            return V8IdentitySketch(frequency, coverage, chapterCounts, idf, config)
         }
     }
 }
@@ -776,7 +1184,7 @@ private fun bgeDimensionIndex(key: String): Int? {
 
 private const val BGE_DIMENSION_PREFIX = "bge:"
 
-private fun v8CharNgramCounts(text: String, minGram: Int, maxGram: Int, chineseOnly: Boolean): Map<String, Int> {
+internal fun v8CharNgramCounts(text: String, minGram: Int, maxGram: Int, chineseOnly: Boolean): Map<String, Int> {
     val counts = LinkedHashMap<String, Int>()
     if (text.isEmpty()) return counts
     for (size in minGram..maxGram) {
@@ -895,6 +1303,9 @@ private class V8BgeTokenizer(vocabLines: List<String>) {
     private val sepId = requireId("[SEP]")
     private val unkId = requireId("[UNK]")
     private val padId = requireId("[PAD]")
+
+    val padTokenId: Long
+        get() = padId
 
     fun encode(text: String, maxTokens: Int, padToMaxTokens: Boolean = true): V8BgeEncoding {
         require(maxTokens >= 8) { "maxTokens must be at least 8" }

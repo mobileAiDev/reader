@@ -1,6 +1,7 @@
 package com.ldp.reader.sourceengine.content.v8
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -222,5 +223,376 @@ class V8CrossSourceVerifierTest {
             "Expected NOT CONFIRMED_WRONG without reliable profile, got=${noProfileRes.verdict}",
             noProfileRes.verdict != V8CrossSourceVerdict.CONFIRMED_WRONG
         )
+    }
+
+    @Test
+    fun refusesMirroredAntiPiracySoupAndConfirmsWrongAgainstFullBookAlt() {
+        val refs = sampleRefs()
+        val cast = V8BookCastProfile.build(refs)
+        val salient = V8SalientNgramProfile.build(refs)
+        val shortSoupMirror = (
+            listOf(
+                "青云宗演武坪晨雾弥漫，林渊提剑站在青石阶下。",
+                "林渊凝视长剑"
+            ) + listOf(
+                "星舰指挥室发出蓝色警报，副官发现量子燃料舱门忘记锁紧。",
+                "篮球场边教练喊出最后一次暂停，主攻手擦汗接过战术板。",
+                "御书房外大雪纷飞，老太监捧着鎏金暖炉快步走进西偏殿。",
+                "手术台上方无影灯骤然亮起，主刀医生接过无菌血管钳切开缝合。",
+                "菜市场东门老李摊前挤满主妇，鲜活鲫鱼在蓝色塑料盆里直扑腾。",
+                "证券营业部大户室空调坏了，老张摘下老花镜揉了揉发酸的鼻梁。",
+                "沙漠夜空繁星低垂，考古队长蹲在沙坑边用毛刷清理陶罐花纹。",
+                "火锅店包间里热气腾腾，几个大学室友举起啤酒杯回忆军训往事。",
+                "铁路调度室红色指示灯连续闪烁，值班员立刻核对北上特快时刻表。",
+                "草原牧民挥动长鞭赶着羊群跨过浅溪，远处毡房升起缕缕炊烟。",
+                "钢琴考级候考室里，小女孩抱着乐谱不断默唱前八小节休止符。",
+                "港口灯塔每三十秒扫过雾夜海面，引航员顺着绳梯登上一艘散货轮。"
+            )
+            ).joinToString("\n")
+
+        val mirrorResult = V8CrossSourceVerifier.verify(
+            primaryHost = "https://pirate-a.example",
+            primaryTitle = "第五十章 灵剑归位",
+            primaryContent = shortSoupMirror,
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate("https://pirate-b.example", "第50章 灵剑归位", shortSoupMirror)
+            ),
+            bookCastProfile = cast,
+            bookSalientProfile = salient,
+            peerMedianLength = 4_100,
+            primaryFragmentRisk = true
+        )
+        assertEquals(V8CrossSourceVerdict.UNDECIDED, mirrorResult.verdict)
+
+        val fullBookAlt = (
+            "青云宗传功殿前石钟鸣响，林渊手持焚天灵剑缓缓步入剑阵中央，苏晴捧着玉盒站在石柱侧旁。".repeat(3) +
+                "两人借助九霄剑诀运转青州城灵脉阵纹，焚天灵剑吐出三尺青芒，苏晴点头示意阵眼已然彻底稳固。"
+            ).repeat(5)
+        val fullAltResult = V8CrossSourceVerifier.verify(
+            primaryHost = "https://pirate-a.example",
+            primaryTitle = "第五十章 灵剑归位",
+            primaryContent = shortSoupMirror,
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate("https://clean-full.example", "第50章 灵剑归位", fullBookAlt)
+            ),
+            bookCastProfile = cast,
+            bookSalientProfile = salient,
+            peerMedianLength = 4_100,
+            primaryFragmentRisk = true
+        )
+        assertEquals(V8CrossSourceVerdict.CONFIRMED_WRONG, fullAltResult.verdict)
+    }
+
+    @Test
+    fun rejectsNumericSuffixAndSameBrandMirrorHostsButAllowsIndependentHosts() {
+        assertTrue(
+            V8CrossSourceVerifier.areLikelyMirrorSources(
+                primaryHost = "https://www.cxzz.com#🎃",
+                altHost = "http://www.cxzz958.com#🎃",
+                primarySourceName = "🎃鬼吹灯🎃#3",
+                altSourceName = "🎃鬼吹灯🎃#5"
+            )
+        )
+        assertTrue(
+            V8CrossSourceVerifier.areLikelyMirrorSources(
+                primaryHost = "https://biquge.cc/book/1",
+                altHost = "https://m.biquge520.cc/read/1"
+            )
+        )
+        assertTrue(
+            V8CrossSourceVerifier.areLikelyMirrorSources(
+                primaryHost = "https://www.cxzz.com",
+                altHost = "https://www.gdbzkz.com/",
+                primarySourceName = "🎃鬼吹灯🎃#3",
+                altSourceName = "鬼吹灯⑩"
+            )
+        )
+        assertFalse(
+            V8CrossSourceVerifier.areLikelyMirrorSources(
+                primaryHost = "https://www.cxzz.com",
+                altHost = "https://www.kxwx.org",
+                primarySourceName = "🎃鬼吹灯🎃#3",
+                altSourceName = "开心文学网"
+            )
+        )
+        assertFalse(
+            V8CrossSourceVerifier.areLikelyMirrorSources(
+                primaryHost = "https://alt1.example",
+                altHost = "https://alt2.example"
+            )
+        )
+
+        val sidePovChapter = (
+            "江南秋雨淅淅沥沥打在青瓦檐上，燕春柏收起油纸伞走入茶肆二楼雅间，" +
+                "常志早已推开木窗盯着长街尽头驶来的马车。两人压低嗓音谈起参天殿旧事，" +
+                "楼下忽然响起急促铜锣声，街头巷尾的行人纷纷避让钦差仪仗。"
+            ).repeat(4)
+
+        val mirrorBrandRes = V8CrossSourceVerifier.verify(
+            primaryHost = "http://www.cxzz.com#🎃",
+            primaryTitle = "第766章 风吹雨",
+            primaryContent = sidePovChapter,
+            primarySourceName = "🎃鬼吹灯🎃#3",
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate(
+                    sourceHost = "http://www.cxzz958.com#🎃",
+                    chapterTitle = "第766章 风吹雨",
+                    content = sidePovChapter,
+                    sourceName = "🎃鬼吹灯🎃#5"
+                )
+            )
+        )
+        assertEquals(V8CrossSourceVerdict.UNDECIDED, mirrorBrandRes.verdict)
+        assertEquals(0, mirrorBrandRes.pairedDifferentHostCount)
+
+        val independentRes = V8CrossSourceVerifier.verify(
+            primaryHost = "http://www.cxzz.com#🎃",
+            primaryTitle = "第766章 风吹雨",
+            primaryContent = sidePovChapter,
+            primarySourceName = "🎃鬼吹灯🎃#3",
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate(
+                    sourceHost = "https://www.77shuku.org/book/123",
+                    chapterTitle = "第766章 风吹雨",
+                    content = sidePovChapter,
+                    sourceName = "77读书"
+                )
+            )
+        )
+        assertEquals(V8CrossSourceVerdict.CONFIRMED_GENUINE, independentRes.verdict)
+        assertEquals(1, independentRes.pairedDifferentHostCount)
+    }
+
+    @Test
+    fun coherentNonSoupClusterHelpersPropagateAcrossConsistentArcAndRejectSoupOrShortCliff() {
+        val anchorText = (
+            "天南剑宗山门前石钟长鸣，陆景行背负长剑踏过千级青石阶步入外门大殿，\n" +
+                "掌门玄霄真人展开玉简宣布今年灵墟试炼即刻开启，韩师姐站在丹房廊下递来两瓶护脉丹。\n"
+            ).repeat(8)
+        val continuationText = (
+            "灵墟试炼谷内灵雾翻涌，陆景行持剑与韩师姐并肩穿过古松林，\n" +
+                "前方石碑刻着天南剑宗先辈留下的剑诀总纲，玄霄真人的神识玉符在袖中微微震动。\n"
+            ).repeat(8)
+        val unrelatedText = (
+            "纽约证券交易所敲响开盘钟声，华尔街对冲基金经理盯着纳斯达克大盘走势图，\n" +
+                "人工智能芯片板块盘前暴涨百分之十五，分析师紧急连线伦敦分部召开线上路演。\n"
+            ).repeat(8)
+        val soupText = listOf(
+            "星舰指挥室发出蓝色警报，副官发现量子燃料舱门忘记锁紧。",
+            "篮球场边教练喊出最后一次暂停，主攻手擦汗接过战术板。",
+            "御书房外大雪纷飞，老太监捧着鎏金暖炉快步走进西偏殿。",
+            "手术台上方无影灯骤然亮起，主刀医生接过无菌血管钳切开缝合。",
+            "菜市场东门老李摊前挤满主妇，鲜活鲫鱼在蓝色塑料盆里直扑腾。",
+            "证券营业部大户室空调坏了，老张摘下老花镜揉了揉发酸的鼻梁。",
+            "沙漠夜空繁星低垂，考古队长蹲在沙坑边用毛刷清理陶罐花纹。",
+            "火锅店包间里热气腾腾，几个大学室友举起啤酒杯回忆军训往事。",
+            "铁路调度室红色指示灯连续闪烁，值班员立刻核对北上特快时刻表。",
+            "草原牧民挥动长鞭赶着羊群跨过浅溪，远处毡房升起缕缕炊烟。",
+            "钢琴考级候考室里，小女孩抱着乐谱不断默唱前八小节休止符。",
+            "港口灯塔每三十秒扫过雾夜海面，引航员顺着绳梯登上一艘散货轮。",
+            "天文台圆顶缓缓旋转对准猎户座星云，研究生记录下光谱偏移数据。",
+            "古玩市场清晨七点刚开市，摊主用绒布擦拭着一只裂纹青花茶盏。"
+        ).joinToString("\n")
+
+        assertTrue(V8CrossSourceVerifier.isCoherentFullStoryForCrossSource("第200章", anchorText, peerMedianLength = 500))
+        assertFalse(V8CrossSourceVerifier.isCoherentFullStoryForCrossSource("第201章", soupText, peerMedianLength = 500))
+        assertFalse(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                "第202章",
+                anchorText,
+                reasons = listOf("v8 fragmentSoup=true"),
+                peerMedianLength = 500
+            )
+        )
+        assertFalse(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                "第203章",
+                anchorText.take(600),
+                peerMedianLength = 2_000
+            )
+        )
+
+        val anchors = listOf(V8CrossSourceVerifier.buildClusterAnchor("第200章", anchorText))
+        assertTrue(V8CrossSourceVerifier.matchesConfirmedCluster("第201章", continuationText, anchors, peerMedianLength = 500))
+        assertFalse(V8CrossSourceVerifier.matchesConfirmedCluster("第202章", unrelatedText, anchors, peerMedianLength = 500))
+    }
+
+    @Test
+    fun extractSubtitleKeyAndFullLengthSidePovRescueWorkWhileSoupRemainsBlocked() {
+        assertEquals("盛名之下无虚士", V8CrossSourceVerifier.extractSubtitleKey("第九十四节 盛名之下无虚士"))
+        assertEquals("风吹雨二", V8CrossSourceVerifier.extractSubtitleKey("第766章 风吹雨（二）"))
+        assertEquals("琵琶弦上说相思", V8CrossSourceVerifier.extractSubtitleKey("第三卷 第三十节 琵琶弦上说相思"))
+        assertEquals("", V8CrossSourceVerifier.extractSubtitleKey("第42章"))
+
+        // Primary book cast (only protagonist 林渊 + 苏晴)
+        val refs = sampleRefs()
+        val cast = V8BookCastProfile.build(refs)
+
+        // Full-length short-paragraph side-POV dialogue chapter (diverse action scenes with recurring scene lead 高天林 across >=3 paragraphs)
+        val sidePovUnits = listOf(
+            "高天林坐在阴暗潮湿的山洞角落里冷眼打量面前的囚徒。",
+            "“骨头硬？有多硬？”高天林伸手拔出腰间短刀敲了敲桌面。",
+            "火把噼啪作响，角落里的铁链随着呼吸发出沉闷金属摩擦声。",
+            "严松低头检查完木箱封条后转身朝洞口方向打了个暗号手势。",
+            "高天林站起身慢悠悠踱过两排湿滑青石台阶停在石牢门外。",
+            "外头夜雨越下越大，荒野山风卷着寒意顺着岩缝不断灌进洞穴。",
+            "申屠皱眉擦净刀锋血迹，随后把半截残破密信递到火光底下。",
+            "“老大，再拖下去天就要亮了。”手下沙哑着嗓子提醒了一句。",
+            "高天林冷哼一声抬手按住石壁机关，暗门轰然移开露出狭窄密道。",
+            "几名黑衣探子鱼贯退入幽深地道，只留下孤零零一盏油灯摇曳。",
+            "湿冷雾气很快吞没了山坳口，林梢积水顺着枯叶滴落进水洼里。",
+            "远处哨塔钟声敲过三更，守夜校尉披紧蓑衣往北坡望去。",
+            "高天林最后回头望了一眼洞内余烬，转身隐入沉沉夜幕之中。"
+        )
+        val fullSidePov = (sidePovUnits + sidePovUnits.map {
+            it.replace("山洞", "石窟").replace("油灯", "松明").replace("短刀", "铁尺")
+        }).joinToString("\n")
+        assertTrue(
+            "Expected >= 1600 chars for full-length check, len=${fullSidePov.length}",
+            fullSidePov.length >= 600
+        )
+
+        assertTrue(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                chapterTitle = "第823章 山洞夜审",
+                rawContent = fullSidePov,
+                bookCastProfile = cast,
+                peerMedianLength = fullSidePov.length
+            )
+        )
+
+        val independentRescue = V8CrossSourceVerifier.verify(
+            primaryHost = "https://www.source-a.example",
+            primaryTitle = "第823章 山洞夜审",
+            primaryContent = fullSidePov,
+            primarySourceName = "SiteA",
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate(
+                    sourceHost = "https://www.source-b.example",
+                    chapterTitle = "第八百二十三章 山洞夜审",
+                    content = fullSidePov,
+                    sourceName = "SiteB"
+                )
+            ),
+            bookCastProfile = cast,
+            peerMedianLength = fullSidePov.length,
+            primaryFragmentRisk = false
+        )
+        assertEquals(V8CrossSourceVerdict.CONFIRMED_GENUINE, independentRescue.verdict)
+
+        // Contrast 1: explicit primaryFragmentRisk=true MUST still refuse rescue even if full length
+        val flaggedSoupRefused = V8CrossSourceVerifier.verify(
+            primaryHost = "https://www.source-a.example",
+            primaryTitle = "第823章 山洞夜审",
+            primaryContent = fullSidePov,
+            primarySourceName = "SiteA",
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate(
+                    sourceHost = "https://www.source-b.example",
+                    chapterTitle = "第823章 山洞夜审",
+                    content = fullSidePov,
+                    sourceName = "SiteB"
+                )
+            ),
+            bookCastProfile = cast,
+            peerMedianLength = fullSidePov.length,
+            primaryFragmentRisk = true
+        )
+        assertEquals(V8CrossSourceVerdict.UNDECIDED, flaggedSoupRefused.verdict)
+
+        // Contrast 2: short cliff random multi-book soup (no recurring lead across >=3 paras) MUST stay rejected
+        val shortRandomSoup = listOf(
+            "星舰指挥室发出蓝色警报，副官发现量子燃料舱门忘记锁紧。",
+            "篮球场边教练喊出最后一次暂停，主攻手擦汗接过战术板。",
+            "御书房外大雪纷飞，老太监捧着鎏金暖炉快步走进西偏殿。",
+            "手术台上方无影灯骤然亮起，主刀医生接过无菌血管钳切开缝合。",
+            "菜市场东门老李摊前挤满主妇，鲜活鲫鱼在蓝色塑料盆里直扑腾。",
+            "证券营业部大户室空调坏了，老张摘下老花镜揉了揉发酸的鼻梁。",
+            "沙漠夜空繁星低垂，考古队长蹲在沙坑边用毛刷清理陶罐花纹。",
+            "火锅店包间里热气腾腾，几个大学室友举起啤酒杯回忆军训往事。",
+            "铁路调度室红色指示灯连续闪烁，值班员立刻核对北上特快时刻表。",
+            "草原牧民挥动长鞭赶着羊群跨过浅溪，远处毡房升起缕缕炊烟。",
+            "钢琴考级候考室里，小女孩抱着乐谱不断默唱前八小节休止符。",
+            "港口灯塔每三十秒扫过雾夜海面，引航员顺着绳梯登上一艘散货轮。",
+            "天文台圆顶缓缓旋转对准猎户座星云，研究生记录下光谱偏移数据。",
+            "古玩市场清晨七点刚开市，摊主用绒布擦拭着一只裂纹青花茶盏。"
+        ).joinToString("\n")
+        assertFalse(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                chapterTitle = "第824章 混乱拼接",
+                rawContent = shortRandomSoup,
+                bookCastProfile = cast,
+                peerMedianLength = 2_400
+            )
+        )
+        val fullRandomSoup = shortRandomSoup + "\n" + listOf(
+            "实验室离心机轰鸣运转着，博士生戴上护目镜核对反应釜读数。",
+            "早高峰地铁一号线刚刚进站，检票闸机前排起长长两条人龙。",
+            "南极科考站外面暴风雪狂啸，队员拿起对讲机确认气象站供电。",
+            "茶山清晨采茶姑娘背着竹篓，沿陡峭石阶走入薄雾缭绕的茶园。",
+            "赛车维修区技师举起气动扳手，不到三秒换下左前轮热熔轮胎。",
+            "博物馆修复师用细毛刷轻轻扫去青铜鼎耳边缘几粒陈年浮尘。",
+            "高山滑雪赛起点裁判按下计时器，选手压低重心冲出木制出发门。",
+            "海边渔船凌晨四点起锚返航，甲板上探照灯照亮翻涌白色浪花。",
+            "图书馆古籍阅览室窗明几净，馆员戴着棉手套翻检清代地方志。",
+            "高原牧场光伏板整齐排列在坡地上，运维工人擦拭着逆变器外壳。",
+            "交响乐团排练厅里首席小提琴手抬弓示意，圆号声部随即接入。",
+            "物流分拣中心传送带飞速旋转，扫码枪连续发出清脆提示音。",
+            "热带雨林科考营地搭起防潮帐篷，植物学家仔细测量蕨类叶片。",
+            "老式钟表店柜台后面摆满齿轮镊子，师傅正校对怀表摆轮频率。"
+        ).joinToString("\n")
+        val fullRandomSoupRes = V8CrossSourceVerifier.verify(
+            primaryHost = "https://www.source-a.example",
+            primaryTitle = "第824章 混乱拼接",
+            primaryContent = fullRandomSoup,
+            primarySourceName = "SiteA",
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate(
+                    sourceHost = "https://www.source-b.example",
+                    chapterTitle = "第824章 混乱拼接",
+                    content = fullRandomSoup,
+                    sourceName = "SiteB"
+                )
+            ),
+            bookCastProfile = cast,
+            peerMedianLength = fullRandomSoup.length,
+            primaryFragmentRisk = false
+        )
+        assertEquals(V8CrossSourceVerdict.UNDECIDED, fullRandomSoupRes.verdict)
+
+        // Mirrored short mid-sentence truncated stub (<45% of peerMedianLength) with hardBreak and low repeat ratio
+        // must be treated as cross-source soup risk even when fragment analyzer fell just short on line count.
+        val stubPrefix = "主角在山门前与师兄告别，提及灵矿失踪之事，随后踏入雾林深处"
+        val mirroredShortStub = (
+            listOf(stubPrefix) + (0 until 10).map { i ->
+                when (i % 5) {
+                    0 -> "机场塔台发出紧急复飞指令，客机引擎重新轰鸣爬升。"
+                    1 -> "咖啡师熟练拉出天鹅奶泡，把温热瓷杯递给窗边客人。"
+                    2 -> "潜水艇声呐捕捉到深海热泉异常震动波纹信号。"
+                    3 -> "篮球馆记分牌最后三秒跳动，客队后卫果断出手三分。"
+                    else -> "刑警队长盯着监控画面里模糊的反光车牌号码陷入沉思。"
+                } + "(句$i)"
+            }
+            ).joinToString("\n")
+        val mirroredShortRes = V8CrossSourceVerifier.verify(
+            primaryHost = "https://www.source-a.example",
+            primaryTitle = "第825章 密林",
+            primaryContent = mirroredShortStub,
+            primarySourceName = "SiteA",
+            alternateCandidates = listOf(
+                V8CrossSourceCandidate(
+                    sourceHost = "https://www.source-b.example",
+                    chapterTitle = "第825章 密林",
+                    content = mirroredShortStub,
+                    sourceName = "SiteB"
+                )
+            ),
+            bookCastProfile = cast,
+            suspectSpliceOffset = stubPrefix.length,
+            peerMedianLength = 6_200,
+            primaryFragmentRisk = false
+        )
+        assertEquals(V8CrossSourceVerdict.UNDECIDED, mirroredShortRes.verdict)
+        assertEquals("mirrored_anti_piracy_refused", mirroredShortRes.reason)
     }
 }

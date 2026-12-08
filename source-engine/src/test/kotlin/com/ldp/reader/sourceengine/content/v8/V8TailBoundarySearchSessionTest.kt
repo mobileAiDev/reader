@@ -175,6 +175,86 @@ class V8TailBoundarySearchSessionTest {
         assertTrue((321..379).none { idx -> extrapolated.any { it.chapterIndex == idx } })
     }
 
+    @Test
+    fun locatesDisjointPatchyBadBlockAndBadTailPreservingCleanIsland() {
+        val total = 2_986
+        val chapters = (0 until total).map { V8ValidationChapter(it, "第${it + 1}章 正文") }
+        val session = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        val lengths = chapters.associate { ch ->
+            val len = if ((ch.index in 2840..2931 && ch.index != 2842) || ch.index >= 2979) 1_170 else 4_140
+            ch.index to len
+        }
+        session.recordChapterLengths(lengths, referenceMedianLength = 4_140)
+
+        var lastPct = 0
+        while (true) {
+            val batch = session.nextBatch() ?: break
+            val marks = batch.targetIndexes.map { idx ->
+                when {
+                    idx == 2842 -> mark(idx, V8ChapterMarkState.NON_STORY)
+                    idx in 2840..2931 || idx >= 2979 -> mark(idx, V8ChapterMarkState.WRONG, listOf("v8 dualStrongWrong=true"))
+                    else -> mark(idx, V8ChapterMarkState.NORMAL)
+                }
+            }
+            session.acceptBatch(batch.targetIndexes, marks)
+            val pct = session.estimatedProgressPercent()
+            assertTrue("progress must stay monotonic (prev=$lastPct, now=$pct)", pct >= lastPct)
+            if (!session.isDone) assertTrue("running pct=$pct must be in 1..99", pct in 1..99)
+            lastPct = pct
+        }
+        assertEquals(100, session.estimatedProgressPercent())
+        assertFalse(session.earlyStoppedClean)
+
+        val stabilized = V8TailBoundarySelector.stabilize(session.mergedPlanningMarks)
+        val boundary = V8TailBoundarySelector.firstCredibleBadTailIndex(stabilized)
+        val afterSuffix = V8TailBoundarySelector.extrapolateBadTailSuffix(chapters, stabilized, boundary)
+        val finalMarks = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, afterSuffix)
+
+        assertTrue((2840..2931).filter { it != 2842 }.all { idx ->
+            finalMarks.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG
+        })
+        assertTrue((2932..2978).all { idx ->
+            finalMarks.firstOrNull { it.chapterIndex == idx }?.state != V8ChapterMarkState.WRONG
+        })
+        assertTrue((2979 until total).all { idx ->
+            finalMarks.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG
+        })
+    }
+
+    @Test
+    fun lengthCliffRefusesFirstBatchCleanEarlyStopAndProbesNeighbors() {
+        val total = 500
+        val chapters = (0 until total).map { V8ValidationChapter(it, "第${it + 1}章 正文") }
+        val session = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        // Sparse probe offset 12 from catalog size (500 - 12 = 488) is a short length cliff whose neighbors are unprobed.
+        val cliffPos = total - 12
+        val cliffMap = chapters.associate { ch ->
+            ch.index to if (ch.index == cliffPos) 1_170 else 4_100
+        }
+        session.recordChapterLengths(cliffMap, referenceMedianLength = 4_100)
+
+        val first = session.nextBatch()!!
+        assertEquals(V8TailBoundarySearchSession.Phase.TAIL_PROBE, first.phase)
+        assertTrue(cliffPos in first.targetIndexes)
+        session.acceptBatch(first.targetIndexes, first.targetIndexes.map { mark(it, V8ChapterMarkState.NORMAL) })
+
+        assertFalse("sharp non-paginated length cliff must refuse batch-1 clean early stop", session.earlyStoppedClean)
+        val followUp = session.nextBatch()!!
+        assertEquals(V8TailBoundarySearchSession.Phase.PATCHY_EXPAND, followUp.phase)
+        assertTrue(followUp.targetIndexes.containsAll(listOf(486, 487, 489, 490)))
+
+        // Epilogue protection: an isolated short final chapter (total - 1) whose dense neighbors (494..498)
+        // were already probed clean and full-length allows normal clean early stop without wasted batches.
+        val epilogueSession = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        val epilogueMap = chapters.associate { ch ->
+            ch.index to if (ch.index == total - 1) 1_170 else 4_100
+        }
+        epilogueSession.recordChapterLengths(epilogueMap, referenceMedianLength = 4_100)
+        val epilogueFirst = epilogueSession.nextBatch()!!
+        epilogueSession.acceptBatch(epilogueFirst.targetIndexes, epilogueFirst.targetIndexes.map { mark(it, V8ChapterMarkState.NORMAL) })
+        assertTrue(epilogueSession.earlyStoppedClean)
+    }
+
     private fun mark(
         index: Int,
         state: V8ChapterMarkState,

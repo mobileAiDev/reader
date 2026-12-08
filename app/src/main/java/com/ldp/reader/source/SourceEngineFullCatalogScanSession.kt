@@ -14,7 +14,8 @@ data class SourceEngineV8ScanProgress(
     val phase: SourceEngineV8ScanPhase,
     val processed: Int,
     val target: Int,
-    val wrong: Int = 0
+    val wrong: Int = 0,
+    val progressPercent: Int? = null
 ) {
     val running: Boolean
         get() = phase == SourceEngineV8ScanPhase.RUNNING
@@ -58,7 +59,15 @@ internal class SourceEngineFullCatalogScanSession(
             phase = phase,
             processed = processedTargets.size,
             target = orderedTargets.size,
-            wrong = marksByChapterIndex.values.count { mark -> mark.state.isBadForTail }
+            wrong = marksByChapterIndex.values.count { mark -> mark.state.isBadForTail },
+            progressPercent = when (phase) {
+                SourceEngineV8ScanPhase.COMPLETED,
+                SourceEngineV8ScanPhase.CACHE_HIT -> 100
+                SourceEngineV8ScanPhase.RUNNING -> if (orderedTargets.isEmpty()) 0 else {
+                    (processedTargets.size * 99 / orderedTargets.size.coerceAtLeast(1)).coerceIn(0, 99)
+                }
+                else -> null
+            }
         )
 
     val processedTargetIndexes: Set<Int>

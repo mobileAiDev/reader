@@ -8,6 +8,8 @@ import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
 import com.ldp.reader.sourceengine.content.v8.V8DiagnosticSink
 import com.ldp.reader.sourceengine.content.v8.V8SparseSemanticModel
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -799,6 +801,1006 @@ class V8SourceChapterValidatorTest {
                 "顾南衣知道黑水寨不会善罢甘休，便决定先回武馆稳住弟子。"
             )
         )
+    }
+
+    @Test
+    fun strictCleanFastPathSkipsSemanticBuildWhenOwnProtagonistMatchesEveryZone() {
+        val refs = (0 until 6).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章 演武风波", richCleanStory(seed = idx))
+        }
+        val target = V8ChapterInput(6, "第7章 破庙夜会", richCleanStory(seed = 6))
+        val recorder = RecordingSemanticModel()
+        val fastValidator = V8SourceChapterValidator(semanticModel = recorder)
+
+        val result = fastValidator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "fast-clean",
+                chapters = refs + target,
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+
+        val mark = result.marks.single()
+        assertEquals(mark.reasons.joinToString("\n"), V8ChapterMarkState.NORMAL, mark.state)
+        assertTrue(mark.reasons.joinToString(), mark.reasons.any { it.contains("fastPathClean=true") })
+        assertEquals("clean fast path should not invoke semanticModel.build", 0, recorder.calls.size)
+    }
+
+    @Test
+    fun strictCleanFastPathFallsBackToSemanticModelWhenAnyGuardFails() {
+        val refs = (0 until 6).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章 演武风波", richCleanStory(seed = idx))
+        }
+        val cleanBase = richCleanStory(seed = 7)
+        val foreignTailBlock = storyText(foreignChapter())
+
+        fun validateCase(caseName: String, chapter: V8ChapterInput, extras: List<V8ChapterInput> = emptyList()) {
+            val recorder = RecordingSemanticModel()
+            val v = V8SourceChapterValidator(semanticModel = recorder)
+            val result = v.validate(
+                V8SourceRunRequest(
+                    title = "武馆旧案",
+                    author = "test",
+                    sourceKey = caseName,
+                    chapters = refs + extras + chapter,
+                    markableChapterIndexes = setOf(chapter.index),
+                    contextChapterIndexes = (0 until 6).toSet()
+                )
+            )
+            val mark = result.marks.single()
+            assertTrue(
+                "$caseName should invoke semanticModel.build, reasons=${mark.reasons}",
+                recorder.calls.isNotEmpty()
+            )
+            assertTrue(
+                "$caseName must not set fastPathClean",
+                mark.reasons.none { it.contains("fastPathClean=true") }
+            )
+        }
+
+        // (a) Late tail splice without any extracted protagonist in final 40%
+        val refCast = V8BookCastProfile.build(
+            referenceTexts = refs.map { it.content },
+            bookTitle = "武馆旧案",
+            referenceTitles = refs.map { it.title }
+        )
+        assertTrue(refCast.protagonists.isNotEmpty())
+        var strippedTail = cleanBase.takeLast(cleanBase.length * 40 / 100)
+        refCast.protagonists.forEach { member ->
+            strippedTail = strippedTail.replace(member.name, "路人甲")
+        }
+        val noTailProtag = cleanBase.take(cleanBase.length * 60 / 100) + strippedTail
+        validateCase("lateTailNoProtag", V8ChapterInput(6, "第7章", noTailProtag))
+
+        // (b) Foreign lead name in tail (multiple distinct foreign name frames in tail)
+        val foreignLeadTail = cleanBase.take(cleanBase.length * 65 / 100) + foreignTailBlock
+        validateCase("foreignLeadTail", V8ChapterInput(6, "第7章", foreignLeadTail))
+
+        // (c) Length cliff (< 70% of peer median length ~1368, yet >= 600 so only length-cliff blocks fast path)
+        val shortCliff = cleanBase.lines().take(12).joinToString("\n")
+        validateCase("lengthCliff", V8ChapterInput(6, "第7章", shortCliff))
+
+        // (d) Abrupt ending / soup tail without terminal punctuation
+        val abruptSoupTail = cleanBase.take(cleanBase.length * 55 / 100) + "\n" + nonRepeatingProse(100, 18).trimEnd('\n', '。')
+        validateCase("abruptSoup", V8ChapterInput(6, "第7章", abruptSoupTail))
+
+        // (e) 1st-person narration (>= 45% 我 vs 他/她)
+        val firstPersonBody = cleanBase.replace("顾南衣", "我").replace("沈听澜", "顾南衣")
+        validateCase("firstPerson", V8ChapterInput(6, "第7章", firstPersonBody))
+
+        // (f) Mid-chapter embedded chapter heading
+        val midPos = cleanBase.length / 2
+        val embeddedHeading = cleanBase.substring(0, midPos) + "\n第一百零九章 星际战舰启航\n" + cleanBase.substring(midPos)
+        validateCase("embeddedHeading", V8ChapterInput(6, "第7章", embeddedHeading))
+    }
+
+    @Test
+    fun reusesReferenceProfilesForIdenticalContextAndInvalidatesOnChange() {
+        val refs = (0 until 6).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章 演武风波", richCleanStory(seed = idx))
+        }
+        val t1 = V8ChapterInput(6, "第7章", richCleanStory(seed = 6))
+        val t2 = V8ChapterInput(7, "第8章", richCleanStory(seed = 7))
+        val validator = V8SourceChapterValidator(semanticModel = RecordingSemanticModel())
+
+        val first = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "ref-cache-1",
+                chapters = refs + t1 + t2,
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val second = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "ref-cache-2",
+                chapters = refs + t1 + t2,
+                markableChapterIndexes = setOf(7),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        assertEquals(V8ChapterMarkState.NORMAL, first.marks.single().state)
+        assertEquals(V8ChapterMarkState.NORMAL, second.marks.single().state)
+
+        val mutatedRefs = refs.map { ch ->
+            if (ch.index == 0) {
+                ch.copy(content = foreignChapter().joinToString("\n") + "\n" + foreignChapter().joinToString("\n"))
+            } else {
+                ch
+            }
+        }
+        val afterChange = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "ref-cache-3",
+                chapters = mutatedRefs + t2,
+                markableChapterIndexes = setOf(7),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        assertEquals(V8ChapterMarkState.NORMAL, afterChange.marks.single().state)
+    }
+
+    @Test
+    fun primitiveRepeatedNgramRatioMatchesReferenceBitForBit() {
+        fun referenceRatio(text: String): Double {
+            val compactText = text.filterNot { it.isWhitespace() }
+            val counts = LinkedHashMap<String, Int>()
+            var total = 0
+            for (size in 2..4) {
+                if (compactText.length < size) continue
+                for (index in 0..compactText.length - size) {
+                    val end = index + size
+                    if (!(index until end).any { compactText[it] in '\u4e00'..'\u9fff' }) continue
+                    val gram = compactText.substring(index, end)
+                    counts[gram] = (counts[gram] ?: 0) + 1
+                    total += 1
+                }
+            }
+            if (total == 0) return 1.0
+            val repeated = counts.values.sumOf { if (it > 1) it else 0 }
+            return repeated.toDouble() / total
+        }
+
+        val samples = listOf(
+            "",
+            "单字",
+            "ASCII only 12345 without any CJK!",
+            "顾南衣走在青石板上，微雨。\n沈听澜站在廊下。\r\n\t",
+            "Mixed 你好 world 测试 42 和 你好 世界 测试 42。",
+            (0 until 6).joinToString("\n") { seed -> richCleanStory(seed) }
+        )
+        samples.forEachIndexed { idx, sample ->
+            assertEquals(
+                "Mismatch on sample #$idx",
+                java.lang.Double.doubleToLongBits(referenceRatio(sample)),
+                java.lang.Double.doubleToLongBits(v8RepeatedNgramRatio(sample))
+            )
+        }
+    }
+
+    @Test
+    fun prepareOrFastPathReturnsCachedForBothNormalAndWrongEntries() {
+        val refs = (0 until 4).map { idx ->
+            V8ChapterContext(idx, "第${idx + 1}章", richCleanStory(seed = idx))
+        }
+        val cleanChapter = V8ChapterContext(4, "第5章", richCleanStory(seed = 5))
+        val wrongChapter = V8ChapterContext(5, "第6章", (foreignChapter().joinToString("\n") + "\n").repeat(6))
+
+        val detector = V8PsbmtDetector(
+            config = V8PsbmtConfig(
+                minLowThreshold = 0.015,
+                maxLowThreshold = 0.055,
+                lowThresholdMinDrop = 0.02,
+                normalThresholdMinDrop = 0.01,
+                minNormalThresholdGap = 0.01,
+                futureRescueThreshold = 0.08,
+                tailClusterFutureThreshold = 0.12
+            ),
+            semanticModel = V8SparseSemanticModel()
+        )
+        val normalInput = V8PsbmtInput(
+            previousChapters = refs,
+            current = cleanChapter,
+            nextChapters = listOf(wrongChapter)
+        )
+        val firstNormal = detector.detect(normalInput)
+        val cachedNormal = detector.prepareOrFastPath(normalInput).outcome
+        assertTrue(
+            "Expected Cached for NORMAL, got=$cachedNormal",
+            cachedNormal is V8PreBgeOutcome.Cached && cachedNormal.result.status == firstNormal.status
+        )
+
+        val wrongInput = V8PsbmtInput(
+            previousChapters = refs,
+            current = wrongChapter,
+            nextChapters = emptyList()
+        )
+        val firstWrong = detector.detect(wrongInput)
+        assertTrue(
+            "Expected abnormal status for foreign chapter, got=${firstWrong.status}",
+            firstWrong.status == V8PsbmtStatus.WRONG_CONFIRMED || firstWrong.status == V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED
+        )
+        val cachedWrong = detector.prepareOrFastPath(wrongInput).outcome
+        assertTrue(
+            "Expected Cached for abnormal entry, got=$cachedWrong",
+            cachedWrong is V8PreBgeOutcome.Cached &&
+                cachedWrong.result.status == firstWrong.status &&
+                cachedWrong.result.cacheHit
+        )
+    }
+
+    @Test
+    fun fastPathAllowsSoftWrapHardBreakWhenMultiHitTailPresentButBlocksSingleHit() {
+        val refs = (0 until 6).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章 演武风波", richCleanStory(seed = idx))
+        }
+        val refCast = V8BookCastProfile.build(
+            referenceTexts = refs.map { it.content },
+            bookTitle = "武馆旧案",
+            referenceTitles = refs.map { it.title }
+        )
+        assertTrue(refCast.protagonists.isNotEmpty())
+        val mainProtag = refCast.protagonists.first().name
+
+        val lines = richCleanStory(seed = 7).lines().filter { it.isNotBlank() }.toMutableList()
+        // Insert a soft-wrapped mid-sentence break within offset 40..720 so hardBreak=true fires
+        lines[2] = lines[2].trimEnd('。', '！', '？')
+        val softWrappedClean = lines.joinToString("\n") + "\n"
+
+        val multiHitRecorder = RecordingSemanticModel()
+        val multiHitValidator = V8SourceChapterValidator(semanticModel = multiHitRecorder)
+        val multiHitResult = multiHitValidator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "hardbreak-multihit",
+                chapters = refs + V8ChapterInput(6, "第7章", softWrappedClean),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val multiMark = multiHitResult.marks.single()
+        assertEquals(V8ChapterMarkState.NORMAL, multiMark.state)
+        assertTrue("Expected fastPathClean on multi-hit soft wrap", multiMark.reasons.any { it.contains("fastPathClean=true") })
+        assertTrue("Expected 0 semanticModel.build calls", multiHitRecorder.calls.isEmpty())
+
+        // Replace all cast members in the tail except 1 single stray hit at the very end -> ownScore < 3.2 -> falls back
+        val prefixSplit = (softWrappedClean.length * 55) / 100
+        val headPart = softWrappedClean.substring(0, prefixSplit)
+        val castNames = refCast.members.map { it.name }.sortedByDescending { it.length }
+        val rawTailLines = softWrappedClean.substring(prefixSplit).lines().filter { it.isNotBlank() }.map { line ->
+            var masked = line
+            castNames.forEach { memberName ->
+                masked = masked.replace(memberName, "路人甲")
+            }
+            masked
+        }.toMutableList()
+        rawTailLines[rawTailLines.lastIndex] = rawTailLines.last().replaceFirst("路人甲", mainProtag)
+        val singleHitTailSoftWrap = headPart + rawTailLines.joinToString("\n") + "\n"
+
+        val singleHitRecorder = RecordingSemanticModel()
+        val singleHitValidator = V8SourceChapterValidator(semanticModel = singleHitRecorder)
+        val singleHitResult = singleHitValidator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "hardbreak-singlehit",
+                chapters = refs + V8ChapterInput(6, "第7章", singleHitTailSoftWrap),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val singleMark = singleHitResult.marks.single()
+        assertFalse(
+            "Single-hit tail with hardBreak must not take fast path, reasons=${singleMark.reasons}",
+            singleMark.reasons.any { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Expected fallback to semanticModel.build", singleHitRecorder.calls.isNotEmpty())
+    }
+
+    @Test
+    fun fastPathAcceptsTwoHitSoleProtagonistChapterAboveCastProtectMinOwnScore() {
+        val refs = (0 until 6).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章 演武风波", richCleanStory(seed = idx))
+        }
+        val refCast = V8BookCastProfile.build(
+            referenceTexts = refs.map { it.content },
+            bookTitle = "武馆旧案",
+            referenceTitles = refs.map { it.title }
+        )
+        val mainProtag = refCast.protagonists.first().name
+        val base = richCleanStory(seed = 8)
+        val lines = base.lines().filter { it.isNotBlank() }
+        val nonEmptyLines = lines.map { line ->
+            var masked = line
+            refCast.members.map { it.name }.sortedByDescending { it.length }.forEach { memberName ->
+                masked = masked.replace(memberName, "随从")
+            }
+            masked
+        }.toMutableList()
+        // Place exact 2 hits of mainProtag in tail/deepTail -> ln(1+2)*3.0 = 3.2958 (>= 3.0, < 3.3!)
+        nonEmptyLines[nonEmptyLines.lastIndex - 2] = nonEmptyLines[nonEmptyLines.lastIndex - 2].replaceFirst("随从", mainProtag)
+        nonEmptyLines[nonEmptyLines.lastIndex] = nonEmptyLines[nonEmptyLines.lastIndex].replaceFirst("随从", mainProtag)
+        val twoHitChapter = nonEmptyLines.joinToString("\n") + "\n"
+
+        val recorder = RecordingSemanticModel()
+        val twoHitValidator = V8SourceChapterValidator(semanticModel = recorder)
+        val res = twoHitValidator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "two-hit-fastpath",
+                chapters = refs + V8ChapterInput(6, "第7章", twoHitChapter),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val mark = res.marks.single()
+        assertEquals(V8ChapterMarkState.NORMAL, mark.state)
+        assertTrue(
+            "Expected fastPathClean on 2-hit protagonist (ln(3)*3.0=3.296 >= 3.0), reasons=${mark.reasons}",
+            mark.reasons.any { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Expected 0 semanticModel.build calls", recorder.calls.isEmpty())
+    }
+
+    @Test
+    fun strictCleanFastPathAllowsLongCliffWithStrongProtagonistWhileBlockingShortAndWeakCliffs() {
+        fun cleanDistinctChapter(seed: Int, targetMinChars: Int): String {
+            val places = listOf(
+                "青石老街尽头的茶肆二楼", "西山古刹外面的松林小径", "城南漕运码头的货栈角落",
+                "药王谷后山的温泉竹舍", "太守府书房外的回廊砖道", "清风观丹房西侧的偏殿"
+            )
+            val topics = listOf(
+                "那半页泛黄的账册线索", "昨夜城门外留下的马蹄印记", "三江盟暗中调动人手的密信",
+                "北境边军遗失的那批粮草契约", "秋闱考场附近突然冒出的陌生摊贩", "老掌柜临终前塞进袖中的铜牌"
+            )
+            val actions = listOf(
+                "蹲下身仔细辨认木匣上的刻痕", "顺手合上窗棂以免惊动楼下行人", "抬手接过掌柜递来的粗瓷茶碗",
+                "沿着青砖墙根慢慢摸到后门边沿", "从内衬夹层抽出一枚旧式印信", "压低嗓音叮嘱随从先守住楼梯口"
+            )
+            val sb = StringBuilder()
+            var round = 0
+            while (sb.length < targetMinChars) {
+                val p = places[(seed * 3 + round) % places.size]
+                val t = topics[(seed * 5 + round * 2) % topics.size]
+                val a = actions[(seed * 7 + round * 3) % actions.size]
+                val num = seed * 100 + round
+                sb.append(
+                    when (round % 3) {
+                        0 -> "顾南衣走进${p}，低声说道：“先查第${num}份卷宗里记录的${t}。”说着${a}。\n"
+                        1 -> "暮色落下来的时候，顾南衣点了点头，在${p}附近反复推敲${t}的来龙去脉，随后${a}。\n"
+                        else -> "石阶上第${num}道灯影晃了晃，顾南衣笑道：“不必慌张。”说罢便谈起${t}，顺势${a}。\n"
+                    }
+                )
+                round += 1
+            }
+            return sb.toString()
+        }
+
+        val refs = (0 until 6).map { index ->
+            V8ChapterInput(index, "第${index + 1}章", cleanDistinctChapter(seed = index + 1, targetMinChars = 3_600))
+        }
+        val refCast = V8BookCastProfile.build(refs.map { it.content }, bookTitle = "武馆旧案")
+        assertTrue(refCast.reliable && refCast.protagonists.isNotEmpty())
+        val mainProtag = refCast.protagonists.first().name
+
+        // 1. Short cliff (< 1800 chars vs ~3600 baseline) must NOT hit fastPathClean even with own protagonist
+        val shortCliff = cleanDistinctChapter(seed = 20, targetMinChars = 1_200).take(1_250)
+        // 2. Long legitimate cliff (~2400 chars: >= 1800 and 0.66 < 0.70 of 3600) with >=2 protag hits hits fastPathClean
+        val longCliff = cleanDistinctChapter(seed = 30, targetMinChars = 2_400)
+        // 3. Long cliff with only 1 protagonist hit (< 2 required on cliff) must NOT hit fastPathClean
+        val singleHitLongCliff = run {
+            val maskedLines = longCliff.lines().filter { it.isNotBlank() }.map { line ->
+                var masked = line
+                refCast.members.map { it.name }.sortedByDescending { it.length }.forEach { memberName ->
+                    masked = masked.replace(memberName, "门人")
+                }
+                masked
+            }.toMutableList()
+            val lastIdx = maskedLines.lastIndex
+            maskedLines[lastIdx] = maskedLines[lastIdx].replaceFirst("门人", mainProtag)
+            maskedLines.joinToString("\n") + "\n"
+        }
+        // 4. Long cliff with foreign tail in deepTail must NOT hit fastPathClean (replace last 650 chars so deepTail has 0 protag hits)
+        val foreignTailCliff = longCliff.substring(0, (longCliff.length - 650).coerceAtLeast(800)) +
+            "\n" + (1..12).joinToString("\n") { round ->
+                "韩砚在第${round}舱室核对星舰航图说道：“阿诺，殖民区跃迁信标刚才彻底断开了。”\n" +
+                    "阿诺笑着点头回应道：“指挥官已经下令开启脉冲主炮准备强行突围。”"
+            } + "\n"
+
+        val shortRecorder = RecordingSemanticModel()
+        val shortRes = V8SourceChapterValidator(semanticModel = shortRecorder).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "short-cliff",
+                chapters = refs + V8ChapterInput(6, "第7章", shortCliff),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        assertTrue(
+            "Short cliff < 1800 chars must not fastPathClean, reasons=${shortRes.marks.single().reasons}",
+            shortRes.marks.single().reasons.none { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Short cliff should invoke semantic model", shortRecorder.calls.isNotEmpty())
+
+        val longRecorder = RecordingSemanticModel()
+        val longRes = V8SourceChapterValidator(semanticModel = longRecorder).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "long-cliff",
+                chapters = refs + V8ChapterInput(6, "第7章", longCliff),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        assertEquals(V8ChapterMarkState.NORMAL, longRes.marks.single().state)
+        assertTrue(
+            "Long cliff >= 1800 chars with >=2 protag hits should fastPathClean, reasons=${longRes.marks.single().reasons}",
+            longRes.marks.single().reasons.any { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Long cliff fastPath should avoid semantic calls", longRecorder.calls.isEmpty())
+
+        val singleRecorder = RecordingSemanticModel()
+        val singleRes = V8SourceChapterValidator(semanticModel = singleRecorder).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "single-protag-cliff",
+                chapters = refs + V8ChapterInput(6, "第7章", singleHitLongCliff),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        assertTrue(
+            "Single-protagonist cliff must not fastPathClean, reasons=${singleRes.marks.single().reasons}",
+            singleRes.marks.single().reasons.none { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Single-protagonist cliff should invoke semantic model", singleRecorder.calls.isNotEmpty())
+
+        val foreignRecorder = RecordingSemanticModel()
+        val foreignRes = V8SourceChapterValidator(semanticModel = foreignRecorder).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "foreign-tail-cliff",
+                chapters = refs + V8ChapterInput(6, "第7章", foreignTailCliff),
+                markableChapterIndexes = setOf(6),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        assertTrue(
+            "Foreign-tail cliff must not fastPathClean, reasons=${foreignRes.marks.single().reasons}",
+            foreignRes.marks.single().reasons.none { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Foreign-tail cliff should invoke semantic model", foreignRecorder.calls.isNotEmpty())
+    }
+
+    @Test
+    fun strictCleanFastPathSupportsSupportingOwnCastInDeepTailOnNonCliff() {
+        // n = 3 refs -> maxProtags = 2, so the 3rd named cast member enters SUPPORTING (weight = 1.5)
+        fun multiCastChapter(seed: Int): String {
+            val base = richCleanStory(seed)
+            return buildString {
+                append(base)
+                append("林青山说道：“先把城西那批货账核对一遍，天亮前务必送去总号。”\n")
+                append("林青山点了点头，低声提醒旁人留意城门口的巡夜差役。\n")
+                append("周明远说道：“各处暗哨都已就位，只等主事下令行动。”\n")
+                append("周明远笑了笑，将火折子收进袖袋里。\n")
+                append("沈听澜说道：“账册我都誊抄妥当了，今夜便随队同行。”\n")
+                append("沈听澜笑道：“放心，这套暗号绝不会出错。”\n")
+            }
+        }
+
+        val refs = (0 until 3).map { index ->
+            V8ChapterInput(index, "第${index + 1}章", multiCastChapter(seed = index))
+        }
+        val refCast = V8BookCastProfile.build(refs.map { it.content }, bookTitle = "武馆旧案")
+        assertTrue("Expected supporting member, cast=${refCast.members}", refCast.supporting.isNotEmpty())
+        val mainProtag = refCast.protagonists.first().name
+        val supportMember = refCast.supporting.first().name
+
+        val baseLines = richCleanStory(seed = 12).lines().filter { it.isNotBlank() }.toMutableList()
+        val deepTailStartIdx = (baseLines.size * 3) / 4
+        for (i in deepTailStartIdx..baseLines.lastIndex) {
+            baseLines[i] = baseLines[i].replace(mainProtag, supportMember)
+        }
+        val supportingTailChapter = baseLines.joinToString("\n") + "\n"
+
+        val recorder = RecordingSemanticModel()
+        val res = V8SourceChapterValidator(semanticModel = recorder).validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "supporting-deeptail",
+                chapters = refs + V8ChapterInput(3, "第4章", supportingTailChapter),
+                markableChapterIndexes = setOf(3),
+                contextChapterIndexes = (0 until 3).toSet()
+            )
+        )
+        val mark = res.marks.single()
+        assertEquals(V8ChapterMarkState.NORMAL, mark.state)
+        assertTrue(
+            "Expected fastPathClean when non-cliff deepTail holds own supporting cast, reasons=${mark.reasons}",
+            mark.reasons.any { it.contains("fastPathClean=true") }
+        )
+        assertTrue("Expected 0 semantic calls", recorder.calls.isEmpty())
+    }
+
+    @Test
+    fun lazyFutureEvaluationSkipsFutureVectorizationOnCleanChapterAndRunsOnDivergentChapter() {
+        val delegate = V8SparseSemanticModel()
+        val vectorizedTexts = ArrayList<String>()
+        fun testSparseVec(text: String, idf: Map<String, Double>): Map<String, Double> {
+            val counts = LinkedHashMap<String, Int>()
+            val nMax = text.length.coerceAtLeast(1)
+            for (n in 2..4) {
+                for (i in 0..(text.length - n)) {
+                    val gram = text.substring(i, i + n)
+                    counts[gram] = (counts[gram] ?: 0) + 1
+                }
+            }
+            if (counts.isEmpty()) return mapOf(text.take(nMax) to 1.0)
+            val weighted = LinkedHashMap<String, Double>(counts.size)
+            var sumSq = 0.0
+            counts.forEach { (g, c) ->
+                val w = (1.0 + kotlin.math.ln(c.toDouble())) * (idf[g] ?: 1.0)
+                weighted[g] = w
+                sumSq += w * w
+            }
+            val norm = kotlin.math.sqrt(sumSq).coerceAtLeast(1e-9)
+            weighted.replaceAll { _, v -> v / norm }
+            return weighted
+        }
+        val trackingModel = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val base = delegate.build(referenceTexts, currentText, futureTexts, config)
+                val chapterIndexes = IntArray(base.referenceWindows.size)
+                var ptr = 0
+                referenceTexts.forEachIndexed { chIdx, refText ->
+                    val count = v8SlidingWindows(
+                        refText.take(5_000),
+                        config.windowSize,
+                        config.windowStride,
+                        config.minWindowChars
+                    ).size
+                    repeat(count) {
+                        if (ptr < chapterIndexes.size) {
+                            chapterIndexes[ptr] = chIdx
+                            ptr += 1
+                        }
+                    }
+                }
+                return V8SemanticSpace(
+                    referenceWindows = base.referenceWindows,
+                    referenceVectors = base.referenceWindows.map { win -> testSparseVec(win, base.idf) },
+                    idf = base.idf,
+                    vectorizer = { text ->
+                        vectorizedTexts.add(text)
+                        testSparseVec(text, base.idf)
+                    },
+                    config = config,
+                    referenceWindowChapterIndexes = chapterIndexes
+                )
+            }
+        }
+        val refs = (0 until 5).map { idx ->
+            V8ChapterContext(idx, "第${idx + 1}章", richCleanStory(seed = idx))
+        }
+        val futureMarker = "星港主舰跃迁指令标记未来检测"
+        val futureChapter = V8ChapterContext(
+            index = 6,
+            title = "第7章",
+            text = richCleanStory(seed = 8) +
+                "\n顾南衣顺手收起那枚标注${futureMarker}的铜牌，低声问道：“后院暗门可都锁好了？”\n"
+        )
+        // Force clean chapter past fastPath with an embedded heading line
+        val cleanWithoutFastPath = V8ChapterContext(
+            index = 5,
+            title = "第6章",
+            text = richCleanStory(seed = 5).let { body ->
+                val mid = body.length / 2
+                body.substring(0, mid) + "\n第6章 续\n" + body.substring(mid)
+            }
+        )
+
+        val detector = V8PsbmtDetector(semanticModel = trackingModel)
+        vectorizedTexts.clear()
+        val cleanRes = detector.detect(
+            V8PsbmtInput(
+                previousChapters = refs,
+                current = cleanWithoutFastPath,
+                nextChapters = listOf(futureChapter)
+            )
+        )
+        assertEquals(V8PsbmtStatus.NORMAL, cleanRes.status)
+        assertTrue(
+            "Lazy future eval must NOT vectorize future marker on clean NORMAL chapter",
+            vectorizedTexts.none { it.contains(futureMarker) }
+        )
+
+        val longForeignParagraphs = (1..18).joinToString("\n") { round ->
+            when (round % 3) {
+                0 -> "韩砚站在第${round}舰队指挥舱，盯着全息星图说道：“猎户悬臂跃迁航道刚刚被激光封锁了。”"
+                1 -> "阿诺点了点头，把加密芯片插进反应堆终端笑道：“第九殖民区的护盾还能撑十分钟。”"
+                else -> "副官林克沿着金属舱壁快步走来，低声问道：“巡洋舰的脉冲炮充能完成了没有？”"
+            }
+        }
+        val divergentChapter = V8ChapterContext(
+            index = 5,
+            title = "第6章",
+            text = longForeignParagraphs
+        )
+        vectorizedTexts.clear()
+        detector.detect(
+            V8PsbmtInput(
+                previousChapters = refs,
+                current = divergentChapter,
+                nextChapters = listOf(futureChapter)
+            )
+        )
+        assertTrue(
+            "Divergent chapter MUST trigger future evidence vectorization, len=${divergentChapter.text.length}, vecCount=${vectorizedTexts.size}",
+            vectorizedTexts.any { it.contains(futureMarker) }
+        )
+    }
+
+    @Test
+    fun qualityCachePreservesIdenticalMarksAcrossMultiEpochValidationRuns() {
+        val validator = V8SourceChapterValidator(semanticModel = RecordingSemanticModel())
+        val refs = (0 until 6).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(seed = idx))
+        }
+        val ch6 = V8ChapterInput(6, "第7章", richCleanStory(seed = 15))
+        val ch7Text = (1..18).joinToString("\n") { round ->
+            when (round % 3) {
+                0 -> "韩砚站在第${round}舰队指挥舱，盯着全息星图说道：“猎户悬臂跃迁航道刚刚被激光封锁了。”"
+                1 -> "阿诺点了点头，把加密芯片插进反应堆终端笑道：“第九殖民区的护盾还能撑十分钟。”"
+                else -> "副官林克沿着金属舱壁快步走来，低声问道：“巡洋舰的脉冲炮充能完成了没有？”"
+            }
+        }
+        val ch7 = V8ChapterInput(7, "第8章", ch7Text)
+        val ch8NonStory = V8ChapterInput(8, "请假条", "今天家里临时有事需要处理，先请假一天，明天恢复双更，还请各位书友多多包涵。")
+
+        val firstRun = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "cache-epoch-1",
+                chapters = refs + ch6 + ch7 + ch8NonStory,
+                markableChapterIndexes = setOf(6, 8),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val secondRun = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "cache-epoch-2",
+                chapters = refs + ch6 + ch7 + ch8NonStory,
+                markableChapterIndexes = setOf(6, 7, 8),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val thirdRun = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "cache-epoch-3",
+                chapters = refs + ch6 + ch7 + ch8NonStory,
+                markableChapterIndexes = setOf(6, 7, 8),
+                contextChapterIndexes = (0 until 6).toSet()
+            )
+        )
+        val firstMark6 = firstRun.marks.single { it.chapterIndex == 6 }
+        val secondMark6 = secondRun.marks.single { it.chapterIndex == 6 }
+        val thirdMark6 = thirdRun.marks.single { it.chapterIndex == 6 }
+        assertEquals(firstMark6.state, secondMark6.state)
+        assertEquals(firstMark6.qualityType, secondMark6.qualityType)
+        assertEquals(secondMark6.state, thirdMark6.state)
+        assertEquals(secondMark6.qualityType, thirdMark6.qualityType)
+
+        val secondMark7 = secondRun.marks.single { it.chapterIndex == 7 }
+        val thirdMark7 = thirdRun.marks.single { it.chapterIndex == 7 }
+        assertTrue("Expected ch7 not NORMAL, got ${secondMark7.state}", secondMark7.state != V8ChapterMarkState.NORMAL)
+        assertEquals(secondMark7.state, thirdMark7.state)
+        assertEquals(secondMark7.qualityType, thirdMark7.qualityType)
+
+        val firstMark8 = firstRun.marks.single { it.chapterIndex == 8 }
+        val secondMark8 = secondRun.marks.single { it.chapterIndex == 8 }
+        val thirdMark8 = thirdRun.marks.single { it.chapterIndex == 8 }
+        assertEquals(V8ChapterMarkState.NON_STORY, firstMark8.state)
+        assertEquals(firstMark8.state, secondMark8.state)
+        assertEquals(secondMark8.state, thirdMark8.state)
+    }
+
+    @Test
+    fun hasAnyOwnMemberAndCachedIdentitySketchMatchFullBaselineBitExact() {
+        val refs = (0 until 5).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(seed = idx))
+        }
+        val refTexts = refs.map { it.content }
+        val castProfile = V8BookCastProfile.build(refTexts, bookTitle = "武馆旧案")
+        assertTrue(castProfile.reliable)
+
+        val ownBody = richCleanStory(seed = 9)
+        val foreignBody = (1..10).joinToString("\n") { round ->
+            "第${round}舰队穿过猎户悬臂折跃信标，韩砚坐在全息战情室里核对能源反应堆读数，阿诺抱着加密光盘提醒第九殖民区护盾仅剩三成。"
+        }
+        val splicedBody = ownBody.substring(0, 600) + "\n" + foreignBody
+        for ((text, offset) in listOf(
+            ownBody to 0,
+            ownBody to 300,
+            foreignBody to 0,
+            splicedBody to 0,
+            splicedBody to 601,
+            splicedBody to splicedBody.length
+        )) {
+            val expectedHasOwn = if (offset >= text.length) false else castProfile.match(text.substring(offset)).ownScore > 0.0
+            assertEquals(
+                "Mismatch for hasAnyOwnMember at offset=$offset len=${text.length}",
+                expectedHasOwn,
+                castProfile.hasAnyOwnMember(text, offset)
+            )
+        }
+
+        // Also test ASCII handle boundary matching inside hasAnyOwnMember
+        val asciiRefs = (0 until 3).map { idx ->
+            "Kaplan stepped onto the bridge at sector ${idx + 1}. Kaplan spoke softly: \"Check reactor core.\"\n" +
+                "Kaplan checked the navigation log. Kaplan nodded to the crew.\n" +
+                richCleanStory(seed = idx)
+        }
+        val asciiCast = V8BookCastProfile.build(asciiRefs, bookTitle = "Orbital")
+        val superOnly = "Kaplanian sensors detected nothing at sector 9."
+        val exactAscii = "At dusk Kaplan inspected the lower deck."
+        assertEquals(asciiCast.match(superOnly).ownScore > 0.0, asciiCast.hasAnyOwnMember(superOnly, 0))
+        assertEquals(asciiCast.match(exactAscii).ownScore > 0.0, asciiCast.hasAnyOwnMember(exactAscii, 0))
+        assertEquals(asciiCast.match(exactAscii.substring(15)).ownScore > 0.0, asciiCast.hasAnyOwnMember(exactAscii, 15))
+
+        // Verify V8OverlayIdfMap + V8IdentitySketch.buildFromCached matches v8BuildIdf + V8IdentitySketch.build bit-exact
+        val cfg = V8PsbmtConfig()
+        val refWindows = refTexts.flatMap { t -> v8SlidingWindows(t.take(5_000), cfg.windowSize, cfg.windowStride, cfg.minWindowChars) }
+        val extraWindows = v8SlidingWindows(ownBody.take(2_800), cfg.windowSize, cfg.windowStride, cfg.minWindowChars) +
+            v8SlidingWindows(foreignBody.take(2_800), cfg.windowSize, cfg.windowStride, cfg.minWindowChars)
+        val fullIdf = v8BuildIdf(refWindows + extraWindows, cfg)
+
+        val cachedNgrams = v8BuildReferenceIdentityNgrams(refTexts, refWindows, cfg)
+        val deltaDf = HashMap<String, Int>()
+        extraWindows.forEach { w ->
+            v8CharNgramCounts(w, cfg.identityMinGram, cfg.identityMaxGram, chineseOnly = true).keys.forEach { gram ->
+                deltaDf[gram] = (deltaDf[gram] ?: 0) + 1
+            }
+        }
+        val overlayIdf = V8OverlayIdfMap(cachedNgrams.refWindowDf, deltaDf, (refWindows.size + extraWindows.size).coerceAtLeast(1))
+
+        val baselineSketch = V8IdentitySketch.build(refTexts, fullIdf, cfg)
+        val cachedSketch = V8IdentitySketch.buildFromCached(cachedNgrams, overlayIdf, cfg)
+        assertEquals(baselineSketch.size, cachedSketch.size)
+        assertEquals(baselineSketch.hasAtLeastTerms(cfg.minIdentitySketchTerms), cachedSketch.hasAtLeastTerms(cfg.minIdentitySketchTerms))
+        assertEquals(baselineSketch.hasAtLeastTerms(baselineSketch.size + 1), cachedSketch.hasAtLeastTerms(baselineSketch.size + 1))
+
+        for (seg in listOf(ownBody.take(200), ownBody, foreignBody.take(300))) {
+            assertEquals(baselineSketch.support(seg).toBits(), cachedSketch.support(seg).toBits())
+            for (excludedIdx in -1..refTexts.size) {
+                assertEquals(
+                    baselineSketch.supportExcludingChapter(seg, excludedIdx).toBits(),
+                    cachedSketch.supportExcludingChapter(seg, excludedIdx).toBits()
+                )
+            }
+        }
+    }
+
+    @Test
+    fun needsFutureContextFlagStaysFalseForFastPathCleanAndTrueWhenFutureNeeded() {
+        val references = (0 until 8).map { idx ->
+            V8ChapterInput(index = idx, title = "第${idx + 1}章", content = richCleanStory(idx))
+        }
+        val validator = V8SourceChapterValidator(semanticModel = V8SparseSemanticModel())
+        val cleanChapter = V8ChapterInput(index = 8, title = "第9章 夜行", content = richCleanStory(8))
+        val cleanRun = validator.validate(
+            V8SourceRunRequest(
+                title = "三江行",
+                author = "作者",
+                sourceKey = "test-source",
+                chapters = references + cleanChapter,
+                markableChapterIndexes = setOf(8),
+                contextChapterIndexes = (0 until 8).toSet()
+            )
+        )
+        assertFalse("pure-clean fast-path chapter must not request Pass 2 future fetch", 8 in cleanRun.needsFutureContextIndexes)
+
+        val foreignChapterInput = V8ChapterInput(
+            index = 8,
+            title = "第9章 星空港",
+            content = buildString { repeat(10) { append(foreignChapter().joinToString("\n")).append('\n') } }
+        )
+        val suspectRun = validator.validate(
+            V8SourceRunRequest(
+                title = "三江行",
+                author = "作者",
+                sourceKey = "test-source",
+                chapters = references + foreignChapterInput,
+                markableChapterIndexes = setOf(8),
+                contextChapterIndexes = (0 until 8).toSet()
+            )
+        )
+        assertTrue("foreign/suspect chapter without future neighbor must set needsFutureContextIndexes", 8 in suspectRun.needsFutureContextIndexes)
+    }
+
+    @Test
+    fun preservesSameBookMultiPovSuffixAndRejectsForeignDomainSplice() {
+        assertTrue(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 1.07,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.128,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 3.86,
+                suffixPersonFlip = false,
+                embeddedHeading = false,
+                postSemLowRatio = 0.18
+            )
+        )
+        assertFalse(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 0.25,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.128,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 3.86,
+                suffixPersonFlip = false,
+                embeddedHeading = false,
+                postSemLowRatio = 0.18
+            )
+        )
+        assertFalse(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 1.07,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.128,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 7.5,
+                suffixPersonFlip = false,
+                embeddedHeading = false,
+                postSemLowRatio = 0.18
+            )
+        )
+        assertFalse(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 1.07,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.128,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 3.86,
+                suffixPersonFlip = true,
+                embeddedHeading = false,
+                postSemLowRatio = 0.18
+            )
+        )
+        assertFalse(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 1.07,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.128,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 3.86,
+                suffixPersonFlip = false,
+                embeddedHeading = true,
+                postSemLowRatio = 0.18
+            )
+        )
+        assertFalse(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 1.07,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.128,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 3.86,
+                suffixPersonFlip = false,
+                embeddedHeading = false,
+                postSemLowRatio = 0.50
+            )
+        )
+        assertFalse(
+            V8PsbmtDetector.isStrongSameBookPovSuffix(
+                prefixRatio = 1.03,
+                suffixRatio = 1.07,
+                suffixRawCosine = 0.275,
+                selfCosine = 0.05,
+                wholeCastOwnScore = 12.79,
+                foreignLeadScore = 3.86,
+                suffixPersonFlip = false,
+                embeddedHeading = false,
+                postSemLowRatio = 0.18
+            )
+        )
+
+        val references = (0..4).map { idx ->
+            V8ChapterInput(
+                index = idx,
+                title = "第${idx + 1}章 正文",
+                content = richCleanStory(idx)
+            )
+        }
+        val prefixOwn = richCleanStory(0).lines().take(16).joinToString("\n")
+        val sameBookPovSuffix = (0..15).joinToString("\n") { round ->
+            when (round % 4) {
+                0 -> "苏景行立在三江盟议事厅檐下，目光扫过青砖天井里陈列的黑水寨密信，心中推演着伏虎劲拳谱上的批注。"
+                1 -> "苏景行从檀香盒内取出北境残案卷宗，转头吩咐随从封锁三江盟后院井栏，勿让黑水寨探子窥得伏虎劲真意。"
+                2 -> "闻讯赶来的许知微与苏景行并肩站在西厢茶案旁，低声核对三江盟各堂口呈上的北境残案口供与伏虎劲脉络。"
+                else -> "暮色里苏景行按住腰间长剑，再次审视黑水寨传来的密信与三江盟旧账，确认北境残案的关键仍在青砖天井。"
+            }
+        }
+        val multiPovChapter = V8ChapterInput(
+            index = 5,
+            title = "第6章 另一路人马",
+            content = "$prefixOwn\n$sameBookPovSuffix"
+        )
+        val foreignSuffixA = (0..11).joinToString("\n") { foreignChapter().joinToString("\n") }
+        val splicedForeignChapterA = V8ChapterInput(
+            index = 6,
+            title = "第7章 正常章节",
+            content = "${richCleanStory(0).take(140)}\n$foreignSuffixA"
+        )
+        val inputs = references + listOf(multiPovChapter, splicedForeignChapterA)
+        val request = V8SourceRunRequest(
+            title = "三江行",
+            author = "测试作者",
+            sourceKey = "src-pov-test",
+            chapters = inputs,
+            markableChapterIndexes = setOf(5, 6),
+            contextChapterIndexes = (0..4).toSet()
+        )
+
+        val result = V8SourceChapterValidator(semanticModel = V8SparseSemanticModel()).validate(request)
+        val byIdx = result.marks.associateBy { it.chapterIndex }
+        val planningByIdx = result.planningMarks.associateBy { it.chapterIndex }
+
+        assertEquals(V8ChapterMarkState.NORMAL, byIdx.getValue(5).state)
+        assertEquals(V8ChapterMarkState.WRONG, planningByIdx.getValue(6).state)
+    }
+
+    private fun richCleanStory(seed: Int): String {
+        val locales = listOf("东廊石阶", "西厢茶案", "后圃井栏", "南轩竹榻", "前厅木桌", "偏屋药碾", "青砖天井", "松下石凳")
+        val props = listOf("粗瓷碗", "铁算盘", "檀香盒", "朱漆匣", "绿萼梅", "竹青砚", "油纸帖", "麻绳捆")
+        val weathers = listOf("微雨斜飘", "暮色渐浓", "晨露未晞", "晚风拂檐", "薄雾初散", "晴光入窗", "寒风掠梢", "月影挪移")
+        val locale = locales[seed % locales.size]
+        val prop = props[seed % props.size]
+        val weather = weathers[seed % weathers.size]
+        val units = listOf(
+            "顾南衣走过${locale}边沿，${weather}之际看见青砖缝里积水微晃，沈听澜抱着刀匣站在廊下低声提醒他今日三江盟来访不同寻常。\n",
+            "老掌柜从${locale}下取出一卷泛黄伏虎劲拳谱，顾南衣借着昏黄油灯翻看${prop}旁夹着的批注，发现北境残案和黑水寨的密信竟然互相印证。\n",
+            "三江盟使者坐在${locale}附近饮茶，顾南衣盯着对方放在${prop}旁的旧痕，与沈听澜交换眼神后不动声色试探北境旧事。\n",
+            "后巷突然响起急促铜哨，${weather}之中顾南衣收住气血率先掠过${locale}，沈听澜拔刀封住墙头退路，拦下两名前来窥探黑水寨的探子。\n"
+        )
+        return buildString {
+            repeat(24) { round ->
+                append(units[(seed + round) % units.size])
+            }
+        }
     }
 
     private fun foreignChapter(): List<String> {

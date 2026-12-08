@@ -372,6 +372,86 @@ class V8TailBoundarySelectorTest {
         assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 11 }.state)
     }
 
+    @Test
+    fun promotesDualWorldAndCliffSoupTailHolesAndExtrapolatesInteriorBlockSafely() {
+        val chapters = (0 until 120).map { V8ValidationChapter(it, "第${it + 1}章") }
+        val interiorMarks = (40..47).map { mark(it, V8ChapterMarkState.NORMAL) } +
+            listOf(
+                mark(50, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+                mark(54, V8ChapterMarkState.INCONCLUSIVE).copy(
+                    reasons = listOf("v8 status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}", V8TailBoundarySelector.DUAL_WORLD_BAD_TAIL_REASON)
+                ),
+                mark(55, V8ChapterMarkState.NORMAL).copy(reasons = listOf(V8TailBoundarySelector.DUAL_CLIFF_SOUP_BAD_TAIL_REASON)),
+                mark(58, V8ChapterMarkState.NON_STORY),
+                mark(60, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+                mark(65, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true"))
+            ) +
+            (70..80).map { mark(it, V8ChapterMarkState.NORMAL) } +
+            (95..98).map { mark(it, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")) }
+
+        val stabilized = V8TailBoundarySelector.stabilize(interiorMarks)
+        assertEquals(V8ChapterMarkState.WRONG, stabilized.single { it.chapterIndex == 54 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, stabilized.single { it.chapterIndex == 55 }.state)
+
+        val afterSuffix = V8TailBoundarySelector.extrapolateBadTailSuffix(chapters, stabilized, boundaryIndex = 50)
+        // Clean island 70..80 must NOT be overwritten, while trailing 95..119 is extrapolated
+        assertTrue((70..80).all { idx -> afterSuffix.single { it.chapterIndex == idx }.state == V8ChapterMarkState.NORMAL })
+        assertTrue((95 until 120).all { idx -> afterSuffix.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG })
+
+        val afterInterior = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, afterSuffix)
+        assertTrue((50..65).filter { it != 58 }.all { idx ->
+            afterInterior.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG
+        })
+        assertEquals(V8ChapterMarkState.NON_STORY, afterInterior.single { it.chapterIndex == 58 }.state)
+
+        // ISO_GLITCH: 2 isolated WRONG marks inside clean sequence must NOT trigger interior extrapolation
+        val glitchMarks = (0..10).map { mark(it, V8ChapterMarkState.NORMAL) } +
+            listOf(
+                mark(12, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+                mark(14, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true"))
+            ) +
+            (18..30).map { mark(it, V8ChapterMarkState.NORMAL) }
+        val glitchAfter = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, glitchMarks)
+        assertEquals(glitchMarks.size, glitchAfter.size)
+    }
+
+    @Test
+    fun doesNotPromoteNormalsInsidePrequelShiftWithoutPrecedingCleanGuard() {
+        val sliceMarks = listOf(
+            mark(5, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+            mark(6, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+            mark(7, V8ChapterMarkState.NORMAL).copy(reasons = listOf(V8TailBoundarySelector.DUAL_SALIENT_BAD_TAIL_REASON)),
+            mark(8, V8ChapterMarkState.NORMAL).copy(
+                reasons = listOf(
+                    V8TailBoundarySelector.DUAL_BIGRAM_BAD_TAIL_REASON,
+                    V8TailBoundarySelector.DUAL_SALIENT_BAD_TAIL_REASON
+                )
+            ),
+            mark(9, V8ChapterMarkState.NORMAL).copy(
+                reasons = listOf(
+                    V8TailBoundarySelector.DUAL_BIGRAM_BAD_TAIL_REASON,
+                    V8TailBoundarySelector.DUAL_SALIENT_BAD_TAIL_REASON
+                )
+            ),
+            mark(10, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+            mark(11, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+            mark(12, V8ChapterMarkState.INCONCLUSIVE),
+            mark(13, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")),
+            mark(14, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true"))
+        )
+        val stableSlice = V8TailBoundarySelector.stabilize(sliceMarks)
+        assertEquals(V8ChapterMarkState.NORMAL, stableSlice.single { it.chapterIndex == 7 }.state)
+        assertEquals(V8ChapterMarkState.NORMAL, stableSlice.single { it.chapterIndex == 8 }.state)
+        assertEquals(V8ChapterMarkState.NORMAL, stableSlice.single { it.chapterIndex == 9 }.state)
+
+        // Larger 20-mark sequence with no preceding clean guard before 5..11 and 3 consecutive NORMALs must also NOT bridge.
+        val longerNoGuard = sliceMarks + (15..24).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) }
+        val stableLonger = V8TailBoundarySelector.stabilize(longerNoGuard)
+        assertEquals(V8ChapterMarkState.NORMAL, stableLonger.single { it.chapterIndex == 7 }.state)
+        assertEquals(V8ChapterMarkState.NORMAL, stableLonger.single { it.chapterIndex == 8 }.state)
+        assertEquals(V8ChapterMarkState.NORMAL, stableLonger.single { it.chapterIndex == 9 }.state)
+    }
+
     private fun genericInconclusive(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,

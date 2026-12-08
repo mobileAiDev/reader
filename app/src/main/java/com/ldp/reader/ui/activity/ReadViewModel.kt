@@ -49,7 +49,8 @@ class ReadViewModel : ViewModel() {
         val target: Int = 0,
         val wrong: Int = 0,
         val cacheHit: Boolean = false,
-        val phase: SourceEngineV8ScanPhase? = null
+        val phase: SourceEngineV8ScanPhase? = null,
+        val progressPercent: Int? = null
     ) {
         companion object {
             internal fun fromProgress(
@@ -66,7 +67,8 @@ class ReadViewModel : ViewModel() {
                     target = progress?.target ?: 0,
                     wrong = progress?.wrong ?: 0,
                     cacheHit = progress?.cacheHit == true,
-                    phase = progress?.phase
+                    phase = progress?.phase,
+                    progressPercent = progress?.progressPercent
                 )
             }
 

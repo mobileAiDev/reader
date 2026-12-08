@@ -1062,6 +1062,77 @@ class LegadoSourceEngineTest {
         assertEquals(listOf("第1章"), chapters.map { it.name })
     }
 
+    @Test
+    fun loadRawContentPagesFollowsSubpagesAndStopsAtSiblingOrTocUrls() {
+        val source = BookSource(
+            sourceName = "分页边界源",
+            sourceUrl = "https://paged.example",
+            sourceGroup = null,
+            sourceComment = null,
+            enabled = true,
+            headers = emptyMap(),
+            searchUrl = null,
+            ruleSearch = LegadoRuleSet("ruleSearch", emptyMap()),
+            ruleBookInfo = LegadoRuleSet("ruleBookInfo", emptyMap()),
+            ruleToc = LegadoRuleSet(
+                "ruleToc",
+                mapOf(
+                    "chapterList" to ".list a",
+                    "chapterName" to "text",
+                    "chapterUrl" to "href"
+                )
+            ),
+            ruleContent = LegadoRuleSet(
+                "ruleContent",
+                mapOf(
+                    "content" to "#content@p@textNodes",
+                    "nextContentUrl" to "text.下一页@href"
+                )
+            ),
+            diagnostics = emptyList()
+        )
+        val book = SourceBook(source, "分页测试", "作者", "https://paged.example/shu/29/29743/", "", "", "", "")
+        val detail = SourceBookDetail(book, "分页测试", "作者", "", "", "", "", "https://paged.example/shu/29/29743/")
+        val requestedUrls = ArrayList<String>()
+        val responses = mapOf(
+            "https://paged.example/shu/29/29743/" to """
+                <html><body><div class="list">
+                  <a href="/shu/29/29743/15238937.html">第一章</a>
+                  <a href="/shu/29/29743/15238938.html">第二章</a>
+                  <a href="/shu/29/29743/15238939.html">第三章</a>
+                </div></body></html>
+            """.trimIndent(),
+            "https://paged.example/shu/29/29743/15238937.html" to pagedHtml("第一页正文开始，夜色沉沉山雨欲来。", "/shu/29/29743/15238937_2.html"),
+            "https://paged.example/shu/29/29743/15238937_2.html" to pagedHtml("第二页正文继续，远方钟声隐约传来。", "/shu/29/29743/15238938.html"),
+            "https://paged.example/shu/29/29743/15238938.html" to pagedHtml("后续独立章节正文，长风掠过山岗。", "/shu/29/29743/"),
+            "https://paged.example/shu/29/29743/15238939.html" to pagedHtml("末章正文内容，晨光洒满院落石阶。", "/shu/29/29743/15238940.html"),
+            "https://paged.example/shu/29/29743/15238940.html" to pagedHtml("绝对不能抓取的邻近页面。", null)
+        )
+        val engine = LegadoSourceEngine(
+            fetcher = object : HttpFetcher {
+                override fun fetch(request: HttpRequest): HttpResponse {
+                    requestedUrls.add(request.url)
+                    return HttpResponse(request.url, responses[request.url] ?: error("Unexpected fetch ${request.url}"))
+                }
+            }
+        )
+        val chapters = (engine.getChapterList(detail) as EngineResult.Success).value
+        assertEquals("https://paged.example/shu/29/29743/15238938.html", chapters[0].nextChapterUrl)
+
+        val ch1 = (engine.getCleanContent(chapters[0]) as EngineResult.Success).value.cleanedContent
+        assertTrue(ch1.contains("第一页正文开始"))
+        assertTrue(ch1.contains("第二页正文继续"))
+        assertTrue(!ch1.contains("后续独立章节正文"))
+
+        val ch2 = (engine.getCleanContent(chapters[1]) as EngineResult.Success).value.cleanedContent
+        assertTrue(ch2.contains("后续独立章节正文"))
+
+        val ch3 = (engine.getCleanContent(chapters[2]) as EngineResult.Success).value.cleanedContent
+        assertTrue(ch3.contains("末章正文内容"))
+        assertTrue(!ch3.contains("绝对不能抓取的邻近页面"))
+        assertTrue("15238940.html must never be fetched via nextContentUrl", "https://paged.example/shu/29/29743/15238940.html" !in requestedUrls)
+    }
+
     private fun pagedHtml(content: String, nextUrl: String?): String {
         val nextLink = nextUrl?.let { """<a href="$it">下一页</a>""" }.orEmpty()
         return """

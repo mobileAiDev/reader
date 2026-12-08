@@ -2,26 +2,25 @@ package com.ldp.reader.sourceengine.content.v8
 
 object V8TailBoundarySelector {
     fun stabilize(marks: List<V8ChapterMarkResult>): List<V8ChapterMarkResult> {
-        val boundary = firstCredibleBadTailIndex(marks) ?: return marks.map { mark ->
-            if (mark.state == V8ChapterMarkState.WRONG && !mark.isStrongConfirmedWrong()) {
-                mark.downgradeIsolatedWrong()
-            } else {
-                mark
-            }
-        }
+        val boundary = firstCredibleBadTailIndex(marks)
         val boundaryStable = marks.map { mark ->
-            if (mark.chapterIndex < boundary && mark.state == V8ChapterMarkState.WRONG && !mark.isStrongConfirmedWrong()) {
+            val beforeBoundary = boundary == null || mark.chapterIndex < boundary
+            if (beforeBoundary && mark.state == V8ChapterMarkState.WRONG && !mark.isStrongConfirmedWrong()) {
                 mark.downgradeIsolatedWrong()
             } else {
                 mark
             }
         }
-        return stabilizeCredibleBadTail(boundaryStable, boundary)
+        val interiorRanges = findInteriorWrongClusterRanges(boundaryStable)
+        if (boundary == null && interiorRanges.isEmpty()) return boundaryStable
+        return stabilizeCredibleBadTail(boundaryStable, boundary, interiorRanges)
     }
 
     fun refreshCachedStableMarks(marks: List<V8ChapterMarkResult>): List<V8ChapterMarkResult> {
-        val boundary = firstCredibleBadTailIndex(marks) ?: return marks
-        return stabilizeCredibleBadTail(marks, boundary)
+        val boundary = firstCredibleBadTailIndex(marks)
+        val interiorRanges = findInteriorWrongClusterRanges(marks)
+        if (boundary == null && interiorRanges.isEmpty()) return marks
+        return stabilizeCredibleBadTail(marks, boundary, interiorRanges)
     }
 
     fun firstBadTailOrdinal(marks: List<V8ChapterMarkResult>): Int? {
@@ -93,19 +92,76 @@ object V8TailBoundarySelector {
         )
     }
 
+    private fun findInteriorWrongClusterRanges(marks: List<V8ChapterMarkResult>): List<IntRange> {
+        val story = marks
+            .filter { mark -> mark.state != V8ChapterMarkState.NON_STORY }
+            .sortedBy { mark -> mark.chapterIndex }
+        if (story.size < MIN_INTERIOR_CLUSTER_TOTAL_MARKS) return emptyList()
+        val runs = ArrayList<List<V8ChapterMarkResult>>()
+        var currentRun = ArrayList<V8ChapterMarkResult>()
+        var cleanNormalStreak = 0
+        story.forEach { mark ->
+            when {
+                mark.state == V8ChapterMarkState.WRONG -> {
+                    val gapOk = currentRun.isEmpty() ||
+                        (mark.chapterIndex - currentRun.last().chapterIndex <= MAX_INTERIOR_BLOCK_GAP &&
+                            cleanNormalStreak < MIN_CLEAN_ISLAND_NORMALS)
+                    if (gapOk) {
+                        currentRun.add(mark)
+                    } else {
+                        if (currentRun.size >= MIN_INTERIOR_CLUSTER_WRONG_ANCHORS) runs.add(currentRun)
+                        currentRun = arrayListOf(mark)
+                    }
+                    cleanNormalStreak = 0
+                }
+                mark.state == V8ChapterMarkState.NORMAL && !mark.hasReason(DUAL_CLIFF_SOUP_BAD_TAIL_REASON) -> {
+                    cleanNormalStreak += 1
+                    if (cleanNormalStreak >= MIN_CLEAN_ISLAND_NORMALS && currentRun.isNotEmpty()) {
+                        if (currentRun.size >= MIN_INTERIOR_CLUSTER_WRONG_ANCHORS) runs.add(currentRun)
+                        currentRun = ArrayList()
+                    }
+                }
+            }
+        }
+        if (currentRun.size >= MIN_INTERIOR_CLUSTER_WRONG_ANCHORS) runs.add(currentRun)
+        return runs.mapNotNull { run ->
+            val startIndex = run.first().chapterIndex
+            val preceding = story.filter { mark -> mark.chapterIndex < startIndex }
+            val hasPrecedingCleanGuard =
+                preceding.count { mark -> mark.state == V8ChapterMarkState.NORMAL } >= MIN_INTERIOR_CLUSTER_PRECEDING_NORMALS &&
+                    preceding.size >= MIN_INTERIOR_CLUSTER_PRECEDING_TAIL_NORMALS &&
+                    preceding.takeLast(MIN_INTERIOR_CLUSTER_PRECEDING_TAIL_NORMALS)
+                        .all { mark -> mark.state == V8ChapterMarkState.NORMAL }
+            if (hasPrecedingCleanGuard) startIndex..run.last().chapterIndex else null
+        }
+    }
+
     private fun stabilizeCredibleBadTail(
         marks: List<V8ChapterMarkResult>,
-        boundary: Int
+        boundary: Int?,
+        interiorRanges: List<IntRange>
     ): List<V8ChapterMarkResult> {
+        fun inBadZone(chapterIndex: Int): Boolean {
+            return (boundary != null && chapterIndex >= boundary) ||
+                interiorRanges.any { range -> chapterIndex in range }
+        }
+
         val pass1 = marks.map { mark ->
-            if (mark.chapterIndex < boundary) return@map mark
+            if (!inBadZone(mark.chapterIndex)) return@map mark
+            if (mark.state == V8ChapterMarkState.NON_STORY || mark.state == V8ChapterMarkState.BAD_EXTRACTION) {
+                return@map mark
+            }
             if (mark.isTailClusterSuspect()) return@map mark.promoteTailClusterSuspect()
             val ownCastClean = mark.hasReason(OWN_CAST_CLEAN_REASON)
             if (mark.state != V8ChapterMarkState.WRONG && !ownCastClean) {
+                val suspectDualWorld = mark.state == V8ChapterMarkState.INCONCLUSIVE &&
+                    mark.hasReason(DUAL_WORLD_BAD_TAIL_REASON)
                 if (mark.hasReason(DUAL_CAST_BAD_TAIL_REASON) ||
                     mark.hasReason(DUAL_SEMANTIC_BAD_TAIL_REASON) ||
                     mark.hasReason(DUAL_BIGRAM_BAD_TAIL_REASON) ||
-                    mark.hasReason(DUAL_SALIENT_BAD_TAIL_REASON)
+                    mark.hasReason(DUAL_SALIENT_BAD_TAIL_REASON) ||
+                    mark.hasReason(DUAL_CLIFF_SOUP_BAD_TAIL_REASON) ||
+                    suspectDualWorld
                 ) {
                     return@map mark.promoteBadTailHole(
                         confidence = maxOf(mark.confidence, 0.74),
@@ -115,22 +171,24 @@ object V8TailBoundarySelector {
             }
             mark
         }
-        val sorted = pass1.sortedBy { mark -> mark.chapterIndex }
-        val sortedPositionByIndex = sorted
+        val sortedStory = pass1
+            .filter { mark -> mark.state != V8ChapterMarkState.NON_STORY }
+            .sortedBy { mark -> mark.chapterIndex }
+        val sortedPositionByIndex = sortedStory
             .mapIndexed { position, mark -> mark.chapterIndex to position }
             .toMap()
         return pass1.map { mark ->
-            if (mark.chapterIndex < boundary) return@map mark
+            if (!inBadZone(mark.chapterIndex)) return@map mark
             val ownCastClean = mark.hasReason(OWN_CAST_CLEAN_REASON)
             if (mark.state == V8ChapterMarkState.NORMAL &&
                 !ownCastClean &&
                 mark.hasReason(OWN_CAST_ZERO_REASON)
             ) {
                 val position = sortedPositionByIndex[mark.chapterIndex]
-                if (position != null && position > 0 && position < sorted.lastIndex) {
-                    val prev = sorted[position - 1]
-                    val next = sorted[position + 1]
-                    val prevIsBad = prev.chapterIndex >= boundary &&
+                if (position != null && position > 0 && position < sortedStory.lastIndex) {
+                    val prev = sortedStory[position - 1]
+                    val next = sortedStory[position + 1]
+                    val prevIsBad = inBadZone(prev.chapterIndex) &&
                         (prev.state.isBadForTail || prev.isTailClusterSuspect())
                     val nextIsBad = next.state.isBadForTail || next.isTailClusterSuspect()
                     if (prevIsBad && nextIsBad) {
@@ -156,6 +214,46 @@ object V8TailBoundarySelector {
             .filter { mark -> mark.chapterIndex >= boundaryIndex }
             .sortedBy { mark -> mark.chapterIndex }
         if (probedTail.size < MIN_EXTRAPOLATE_TAIL_MARKS) return marks
+
+        val storyTail = probedTail.filter { mark -> mark.state != V8ChapterMarkState.NON_STORY }
+        val hasCleanIsland = hasConsecutiveNormals(storyTail, MIN_CLEAN_ISLAND_NORMALS)
+        if (hasCleanIsland) {
+            val lastNormalPos = storyTail.indexOfLast { mark -> mark.state == V8ChapterMarkState.NORMAL }
+            val trailingRun = if (lastNormalPos >= 0 && lastNormalPos < storyTail.lastIndex) {
+                storyTail.subList(lastNormalPos + 1, storyTail.size)
+            } else {
+                emptyList()
+            }
+            val trailingBad = trailingRun.takeWhile { mark -> mark.state.isBadForTail }
+            if (trailingRun.isEmpty() ||
+                trailingBad.size != trailingRun.size ||
+                trailingBad.size < MIN_TRAILING_AFTER_ISLAND_BAD_MARKS
+            ) {
+                return marks
+            }
+            val trailingStart = trailingBad.first().chapterIndex
+            val existingByIndex = marks.associateBy { mark -> mark.chapterIndex }
+            val merged = ArrayList<V8ChapterMarkResult>(allChapters.size)
+            merged.addAll(marks)
+            allChapters.forEach { chapter ->
+                if (chapter.index > trailingStart && chapter.index !in existingByIndex) {
+                    merged.add(
+                        V8ChapterMarkResult(
+                            chapterIndex = chapter.index,
+                            chapterTitle = chapter.title,
+                            state = V8ChapterMarkState.WRONG,
+                            confidence = 0.78,
+                            qualityType = null,
+                            suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
+                            action = V8CleanAction.MARK_ONLY,
+                            reasons = listOf("v8 extrapolated contiguous bad tail suffix boundary=${trailingStart + 1}")
+                        )
+                    )
+                }
+            }
+            return merged.sortedBy { mark -> mark.chapterIndex }
+        }
+
         val badCount = probedTail.count { mark -> mark.state.isBadForTail }
         val badRatio = badCount.toDouble() / probedTail.size.toDouble()
         if (badRatio < MIN_EXTRAPOLATE_BAD_RATIO) return marks
@@ -183,6 +281,83 @@ object V8TailBoundarySelector {
             }
         }
         return merged.sortedBy { mark -> mark.chapterIndex }
+    }
+
+    fun extrapolateInteriorBadBlocks(
+        allChapters: List<V8ValidationChapter>,
+        marks: List<V8ChapterMarkResult>,
+        minCatalogSize: Int = V8ValidationPlanner.SHORT_BOOK_CHAPTER_THRESHOLD
+    ): List<V8ChapterMarkResult> {
+        if (allChapters.size < minCatalogSize || marks.isEmpty()) return marks
+        val sortedAllMarks = marks.sortedBy { mark -> mark.chapterIndex }
+        val existingByIndex = sortedAllMarks.associateBy { mark -> mark.chapterIndex }
+        val storyMarks = sortedAllMarks.filter { mark -> mark.state != V8ChapterMarkState.NON_STORY }
+        if (storyMarks.size < MIN_INTERIOR_BLOCK_BAD_MARKS) return marks
+
+        val runs = ArrayList<List<V8ChapterMarkResult>>()
+        var currentRun = ArrayList<V8ChapterMarkResult>()
+        storyMarks.forEach { mark ->
+            if (mark.state.isBadForTail) {
+                if (currentRun.isEmpty() ||
+                    mark.chapterIndex - currentRun.last().chapterIndex <= MAX_INTERIOR_BLOCK_GAP
+                ) {
+                    currentRun.add(mark)
+                } else {
+                    if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
+                    currentRun = arrayListOf(mark)
+                }
+            } else {
+                if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
+                currentRun = ArrayList()
+            }
+        }
+        if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
+        if (runs.isEmpty()) return marks
+
+        val additions = ArrayList<V8ChapterMarkResult>()
+        for (run in runs) {
+            val left = run.first().chapterIndex
+            val right = run.last().chapterIndex
+            if (right - left < MIN_INTERIOR_BLOCK_BAD_MARKS) continue
+            val storyInside = storyMarks.filter { mark -> mark.chapterIndex in left..right }
+            if (storyInside.any { mark -> mark.state == V8ChapterMarkState.NORMAL || mark.state == V8ChapterMarkState.INCONCLUSIVE }) {
+                continue
+            }
+            val badRatio = storyInside.count { mark -> mark.state.isBadForTail }.toDouble() / storyInside.size.coerceAtLeast(1)
+            if (badRatio < MIN_INTERIOR_BLOCK_BAD_RATIO) continue
+
+            allChapters.forEach { chapter ->
+                if (chapter.index in (left + 1) until right && chapter.index !in existingByIndex) {
+                    additions.add(
+                        V8ChapterMarkResult(
+                            chapterIndex = chapter.index,
+                            chapterTitle = chapter.title,
+                            state = V8ChapterMarkState.WRONG,
+                            confidence = 0.78,
+                            qualityType = null,
+                            suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
+                            action = V8CleanAction.MARK_ONLY,
+                            reasons = listOf("v8 extrapolated interior bad block ${left + 1}..${right + 1}")
+                        )
+                    )
+                }
+            }
+        }
+        if (additions.isEmpty()) return marks
+        return (marks + additions).sortedBy { mark -> mark.chapterIndex }
+    }
+
+    private fun hasConsecutiveNormals(storyMarks: List<V8ChapterMarkResult>, countNeeded: Int): Boolean {
+        var streak = 0
+        storyMarks.forEach { mark ->
+            if (mark.state == V8ChapterMarkState.NORMAL) {
+                streak += 1
+                if (streak >= countNeeded) return true
+            } else {
+                streak = 0
+            }
+        }
+        return false
     }
 
     private fun V8ChapterMarkResult.isTailBoundaryRisk(): Boolean {
@@ -240,6 +415,8 @@ object V8TailBoundarySelector {
     internal const val DUAL_BIGRAM_BAD_TAIL_REASON = "v8 dualBigramBadTail=true"
     internal const val DUAL_SALIENT_BAD_TAIL_REASON = "v8 dualSalientBadTail=true"
     internal const val DUAL_WORLD_BAD_TAIL_REASON = "v8 dualWorldBadTail=true"
+    internal const val DUAL_CLIFF_SOUP_BAD_TAIL_REASON = "v8 dualCliffSoupBadTail=true"
+    internal const val FRAGMENT_SOUP_REASON = "v8 fragmentSoup=true"
 
     private const val CLEAN_GUARD_CHAPTERS = 8
     private const val DUAL_STRONG_WRONG_REASON = "v8 dualStrongWrong=true"
@@ -254,4 +431,13 @@ object V8TailBoundarySelector {
     private const val NEAR_TAIL_BAD_RATIO = 0.34
     private const val MIN_EXTRAPOLATE_TAIL_MARKS = 4
     private const val MIN_EXTRAPOLATE_BAD_RATIO = 0.70
+    private const val MIN_CLEAN_ISLAND_NORMALS = 2
+    private const val MIN_TRAILING_AFTER_ISLAND_BAD_MARKS = 2
+    private const val MIN_INTERIOR_CLUSTER_TOTAL_MARKS = 14
+    private const val MIN_INTERIOR_CLUSTER_PRECEDING_NORMALS = 3
+    private const val MIN_INTERIOR_CLUSTER_PRECEDING_TAIL_NORMALS = 2
+    private const val MIN_INTERIOR_CLUSTER_WRONG_ANCHORS = 3
+    private const val MIN_INTERIOR_BLOCK_BAD_MARKS = 4
+    private const val MAX_INTERIOR_BLOCK_GAP = 32
+    private const val MIN_INTERIOR_BLOCK_BAD_RATIO = 0.90
 }

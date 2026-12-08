@@ -23,6 +23,7 @@ class V8TailBoundarySearchSession(
         BINARY_SEARCH("binary_search"),
         BOUNDARY_REFINE("boundary_refine"),
         GAP_VERIFY("gap_verify"),
+        PATCHY_EXPAND("patchy_expand"),
         DONE("done")
     }
 
@@ -38,6 +39,14 @@ class V8TailBoundarySearchSession(
     private val marksByPos = LinkedHashMap<Int, V8ChapterMarkResult>()
     private val candidateCleanVerifyPending = LinkedHashSet<Int>()
     private val badSeedPositionsForIsolatedCheck = LinkedHashSet<Int>()
+    private val chapterLengthsByPos = HashMap<Int, Int>()
+    private val lengthCliffCheckedPositions = HashSet<Int>()
+    private val patchyPendingPositions = LinkedHashSet<Int>()
+    private var refMedianLength: Int? = null
+    private var deepSparseCheckDone = false
+    private var patchyBackStep = PATCHY_INITIAL_BACK_STEP
+    private var effectiveMaxProbedChapters = maxProbedChapters
+    private var maxEmittedPercent = 0
     private var expStep = INITIAL_EXP_STEP
     private var gapVerifyCompleted = false
     private var pendingBatch: Batch? = null
@@ -91,6 +100,47 @@ class V8TailBoundarySearchSession(
         }
     }
 
+    fun recordChapterLengths(lengthsByChapterIndex: Map<Int, Int>, referenceMedianLength: Int? = null) {
+        if (referenceMedianLength != null && referenceMedianLength > 0) {
+            refMedianLength = referenceMedianLength
+        }
+        lengthsByChapterIndex.forEach { (chapterIndex, length) ->
+            val pos = positionByChapterIndex[chapterIndex] ?: return@forEach
+            if (length > 0) chapterLengthsByPos[pos] = length
+        }
+    }
+
+    fun estimatedProgressPercent(): Int {
+        if (chapters.isEmpty()) return 0
+        if (currentPhase == Phase.DONE) {
+            maxEmittedPercent = 100
+            return 100
+        }
+        if (probedPositions.isEmpty()) return 0
+        val rawPct = if (chapters.size < V8ValidationPlanner.SHORT_BOOK_CHAPTER_THRESHOLD) {
+            (probedPositions.size * 98 / chapters.size.coerceAtLeast(1)).coerceIn(1, 98)
+        } else {
+            val denom = maxOf(effectiveMaxProbedChapters, probedPositions.size + 4).coerceAtLeast(1)
+            val probeFrac = (probedPositions.size.toDouble() / denom.toDouble()).coerceIn(0.0, 0.96)
+            val phaseFloor = when (currentPhase) {
+                Phase.TAIL_PROBE -> 12
+                Phase.ISOLATED_CHECK -> 28
+                Phase.EXPONENTIAL_BACKTRACK -> 44
+                Phase.BINARY_SEARCH -> 62
+                Phase.BOUNDARY_REFINE -> 78
+                Phase.GAP_VERIFY -> 88
+                Phase.PATCHY_EXPAND -> 85
+                Phase.SHORT_BOOK_SCAN -> 50
+                Phase.DONE -> 100
+            }
+            maxOf(phaseFloor, (probeFrac * 96.0).toInt()).coerceIn(1, 98)
+        }
+        if (rawPct > maxEmittedPercent) {
+            maxEmittedPercent = rawPct
+        }
+        return maxEmittedPercent
+    }
+
     fun nextBatch(): Batch? {
         if (currentPhase == Phase.DONE) return null
         pendingBatch?.let { return it }
@@ -103,6 +153,7 @@ class V8TailBoundarySearchSession(
             Phase.BINARY_SEARCH -> nextBinarySearchBatch()
             Phase.BOUNDARY_REFINE -> nextBoundaryRefineBatch()
             Phase.GAP_VERIFY -> nextGapVerifyBatch()
+            Phase.PATCHY_EXPAND -> nextPatchyExpandBatch()
             Phase.DONE -> null
         }
         if (built == null) {
@@ -145,16 +196,17 @@ class V8TailBoundarySearchSession(
         }
         if (completedPhase == Phase.GAP_VERIFY) {
             gapVerifyCompleted = true
-            currentPhase = Phase.DONE
+            transitionAfterTailOrPatchy()
             return
         }
-        if (probedPositions.size >= maxProbedChapters &&
+        updateEffectiveBudgetForPatchy()
+        if (probedPositions.size >= effectiveMaxProbedChapters &&
             completedPhase != Phase.BOUNDARY_REFINE
         ) {
             // Still allow one bounded refinement if a clean guard hasn't been filled and hard cap not blown.
             val bracket = computeBracket()
             if (bracket != null &&
-                probedPositions.size < maxProbedChapters + GUARD_HARD_BUFFER &&
+                probedPositions.size < effectiveMaxProbedChapters + GUARD_HARD_BUFFER &&
                 unprobedBoundaryGuard(bracket.hi).isNotEmpty()
             ) {
                 currentPhase = Phase.BOUNDARY_REFINE
@@ -177,6 +229,10 @@ class V8TailBoundarySearchSession(
                 tailProbedMarks.isNotEmpty() &&
                 tailProbedMarks.all { (_, mark) -> mark.state == V8ChapterMarkState.NORMAL }
             ) {
+                if (scheduleLengthCliffPatchyProbeIfAny()) {
+                    currentPhase = Phase.PATCHY_EXPAND
+                    return
+                }
                 earlyStoppedClean = true
                 currentPhase = Phase.DONE
                 return
@@ -203,27 +259,37 @@ class V8TailBoundarySearchSession(
                 } &&
                 marksByPos.keys.none { pos -> isBadPos(pos) && pos !in badSeedPositionsForIsolatedCheck }
             if (confirmedIsolated) {
+                if (scheduleDeepSparseProbeIfNeeded(null)) {
+                    currentPhase = Phase.PATCHY_EXPAND
+                    return
+                }
                 currentPhase = Phase.DONE
                 return
             }
             val stillHasTailCluster = computeBracket() != null
             if (!stillHasTailCluster) {
-                currentPhase = Phase.DONE
+                transitionAfterTailOrPatchy()
                 return
             }
         }
 
+        if (completedPhase == Phase.PATCHY_EXPAND) {
+            updateEffectiveBudgetForPatchy()
+            transitionAfterTailOrPatchy()
+            return
+        }
+
         val bracket = computeBracket()
         if (bracket == null) {
-            currentPhase = Phase.DONE
+            transitionAfterTailOrPatchy()
             return
         }
 
         if (completedPhase == Phase.BOUNDARY_REFINE && unprobedBoundaryGuard(bracket.hi).isEmpty()) {
-            currentPhase = if (!gapVerifyCompleted && hasLargeProbedGap(bracket.hi)) {
-                Phase.GAP_VERIFY
+            if (!gapVerifyCompleted && hasLargeProbedGap(bracket.hi)) {
+                currentPhase = Phase.GAP_VERIFY
             } else {
-                Phase.DONE
+                transitionAfterTailOrPatchy()
             }
             return
         }
@@ -254,15 +320,15 @@ class V8TailBoundarySearchSession(
         }
 
         val guardRemaining = unprobedBoundaryGuard(hi)
-        if (guardRemaining.isNotEmpty() && probedPositions.size < maxProbedChapters + GUARD_HARD_BUFFER) {
+        if (guardRemaining.isNotEmpty() && probedPositions.size < effectiveMaxProbedChapters + GUARD_HARD_BUFFER) {
             currentPhase = Phase.BOUNDARY_REFINE
             return
         }
 
-        currentPhase = if (!gapVerifyCompleted && hasLargeProbedGap(hi)) {
-            Phase.GAP_VERIFY
+        if (!gapVerifyCompleted && hasLargeProbedGap(hi)) {
+            currentPhase = Phase.GAP_VERIFY
         } else {
-            Phase.DONE
+            transitionAfterTailOrPatchy()
         }
     }
 
@@ -306,6 +372,223 @@ class V8TailBoundarySearchSession(
             verifiedLo = 0
         }
         return Bracket(verifiedLo = verifiedLo, hi = hi, unverifiedCleanCandidate = unverifiedClean)
+    }
+
+    private fun isStoryNormalPos(pos: Int): Boolean {
+        val mark = marksByPos[pos] ?: return false
+        return mark.state == V8ChapterMarkState.NORMAL
+    }
+
+    private fun isTransparentNonStoryPos(pos: Int): Boolean {
+        val mark = marksByPos[pos] ?: return false
+        return mark.state == V8ChapterMarkState.NON_STORY
+    }
+
+    private fun hasDisjointEarlierBadBlock(tailBracket: Bracket? = computeBracket()): Boolean {
+        val tailBoundary = tailBracket?.verifiedLo ?: return false
+        return marksByPos.entries.any { (pos, mark) ->
+            pos < tailBoundary && isBadOrSuspect(mark)
+        }
+    }
+
+    private fun updateEffectiveBudgetForPatchy() {
+        if (hasDisjointEarlierBadBlock()) {
+            effectiveMaxProbedChapters = maxOf(effectiveMaxProbedChapters, maxProbedChapters + PATCHY_EXTRA_BUDGET)
+        }
+    }
+
+    private fun scheduleLengthCliffPatchyProbeIfAny(): Boolean {
+        val refLen = refMedianLength ?: return false
+        if (refLen < PATCHY_CLIFF_MIN_REF_LEN) return false
+        val maxCliffLen = (refLen * PATCHY_CLIFF_RATIO_NUM) / 100
+        val cliffPositions = probedPositions
+            .filter { pos ->
+                pos !in lengthCliffCheckedPositions &&
+                    !V8FragmentCoherenceAnalyzer.isPaginatedOrPartTitle(chapters[pos].title) &&
+                    (chapterLengthsByPos[pos] ?: Int.MAX_VALUE) in PATCHY_CLIFF_MIN_LEN..maxCliffLen
+            }
+            .sorted()
+        if (cliffPositions.isEmpty()) return false
+        lengthCliffCheckedPositions.addAll(cliffPositions)
+        val additions = LinkedHashSet<Int>()
+        for (cliffPos in cliffPositions) {
+            for (delta in intArrayOf(-2, -1, 1, 2)) {
+                val cand = cliffPos + delta
+                if (cand in chapters.indices && cand !in probedPositions) {
+                    additions.add(cand)
+                    if (additions.size >= 4) break
+                }
+            }
+            if (additions.size >= 4) break
+        }
+        if (additions.isEmpty()) return false
+        patchyPendingPositions.addAll(additions)
+        return true
+    }
+
+    private fun scheduleDeepSparseProbeIfNeeded(tailBracket: Bracket?): Boolean {
+        if (deepSparseCheckDone) return false
+        if (!hasAnyBadOrSuspectMark) return false
+        if (probedPositions.size + 3 > effectiveMaxProbedChapters) return false
+        deepSparseCheckDone = true
+        val cutoff = tailBracket?.verifiedLo ?: chapters.size
+        val tailRef = chapters.lastIndex
+        val additions = LinkedHashSet<Int>()
+        for (offset in PATCHY_DEEP_SPARSE_OFFSETS) {
+            val pos = tailRef - offset
+            if (pos in chapters.indices &&
+                pos < cutoff &&
+                pos !in probedPositions &&
+                probedPositions.none { existing -> abs(existing - pos) <= 8 }
+            ) {
+                additions.add(pos)
+            }
+        }
+        if (additions.isEmpty()) return false
+        patchyPendingPositions.addAll(additions)
+        return true
+    }
+
+    private fun scheduleEarlierBlockExpansion(tailBracket: Bracket?): Boolean {
+        updateEffectiveBudgetForPatchy()
+        val tailLo = tailBracket?.verifiedLo ?: Int.MAX_VALUE
+        val sortedBad = marksByPos.entries
+            .filter { (pos, mark) -> pos < tailLo && isBadPos(pos) && !isTransparentNonStoryPos(pos) }
+            .map { (pos, _) -> pos }
+            .sorted()
+        if (sortedBad.isEmpty()) return false
+
+        val sortedStoryNormal = marksByPos.entries
+            .filter { (_, mark) -> mark.state == V8ChapterMarkState.NORMAL }
+            .map { (pos, _) -> pos }
+            .sorted()
+
+        val additions = LinkedHashSet<Int>()
+        // Group disjoint earlier bad marks (split by any intervening NORMAL mark or huge gap > 96)
+        val runs = ArrayList<MutableList<Int>>()
+        sortedBad.forEach { badPos ->
+            val prevRun = runs.lastOrNull()
+            val prevBad = prevRun?.lastOrNull()
+            val interveningNormal = prevBad != null && sortedStoryNormal.any { it in (prevBad + 1) until badPos }
+            if (prevBad != null && !interveningNormal && badPos - prevBad <= 160) {
+                prevRun.add(badPos)
+            } else {
+                runs.add(mutableListOf(badPos))
+            }
+        }
+
+        // Process most recent earlier block first
+        for (run in runs.asReversed()) {
+            val leftBad = run.first()
+            val rightBad = run.last()
+
+            // 1. Expand right edge of earlier block toward first NORMAL above rightBad
+            val rightNormal = sortedStoryNormal.firstOrNull { it > rightBad }
+            if (rightNormal != null && rightNormal - rightBad > 1) {
+                val gap = rightNormal - rightBad
+                if (gap <= 6) {
+                    for (p in (rightBad + 1) until rightNormal) {
+                        if (p !in probedPositions && !isTransparentNonStoryPos(p)) additions.add(p)
+                    }
+                } else {
+                    nearestUnprobedInOpenRange(rightBad, rightNormal)?.let(additions::add)
+                }
+            }
+
+            // 2. Expand left edge of earlier block toward highest NORMAL below leftBad (or backtrack)
+            val leftNormal = sortedStoryNormal.lastOrNull { it < leftBad }
+            if (leftNormal != null) {
+                if (leftBad - leftNormal > 1) {
+                    val gap = leftBad - leftNormal
+                    if (gap <= 6) {
+                        for (p in (leftNormal + 1) until leftBad) {
+                            if (p !in probedPositions && !isTransparentNonStoryPos(p)) additions.add(p)
+                        }
+                    } else {
+                        nearestUnprobedInOpenRange(leftNormal, leftBad)?.let(additions::add)
+                    }
+                } else if (leftNormal > 0) {
+                    // Verify clean guard below leftNormal (at least 2 adjacent NORMALs below boundary)
+                    val guardPrev = (leftNormal - 1).coerceAtLeast(0)
+                    if (guardPrev !in probedPositions) additions.add(guardPrev)
+                }
+            } else if (leftBad > 0) {
+                val step = patchyBackStep.coerceAtMost(leftBad)
+                var target = (leftBad - step).coerceAtLeast(0)
+                while (target in probedPositions && target > 0) {
+                    target -= 1
+                }
+                if (target !in probedPositions) additions.add(target)
+                patchyBackStep = (patchyBackStep * 2).coerceAtMost(chapters.size)
+            }
+
+            // 3. Fill wide interior gaps (> 26 chapters) inside this bad block so extrapolation is dense
+            if (rightBad - leftBad > PATCHY_INTERIOR_GAP_MAX) {
+                for (k in 0 until run.lastIndex) {
+                    val a = run[k]
+                    val b = run[k + 1]
+                    if (b - a > PATCHY_INTERIOR_GAP_MAX) {
+                        nearestUnprobedInOpenRange(a, b)?.let(additions::add)
+                    }
+                }
+            }
+        }
+
+        if (additions.isEmpty()) return false
+        patchyPendingPositions.addAll(additions)
+        return true
+    }
+
+    private fun transitionAfterTailOrPatchy() {
+        updateEffectiveBudgetForPatchy()
+        val hardCap = effectiveMaxProbedChapters + GUARD_HARD_BUFFER
+        if (probedPositions.size >= hardCap) {
+            currentPhase = Phase.DONE
+            return
+        }
+        val bracket = computeBracket()
+        if (scheduleEarlierBlockExpansion(bracket)) {
+            currentPhase = Phase.PATCHY_EXPAND
+            return
+        }
+        if (scheduleDeepSparseProbeIfNeeded(bracket)) {
+            currentPhase = Phase.PATCHY_EXPAND
+            return
+        }
+        currentPhase = Phase.DONE
+    }
+
+    private fun nearestUnprobedInOpenRange(leftExclusive: Int, rightExclusive: Int): Int? {
+        if (rightExclusive - leftExclusive <= 1) return null
+        val mid = (leftExclusive + rightExclusive) / 2
+        if (mid !in probedPositions) return mid
+        for (delta in 1..((rightExclusive - leftExclusive) / 2)) {
+            val rightCand = mid + delta
+            if (rightCand < rightExclusive && rightCand !in probedPositions) return rightCand
+            val leftCand = mid - delta
+            if (leftCand > leftExclusive && leftCand !in probedPositions) return leftCand
+        }
+        return null
+    }
+
+    private fun nextPatchyExpandBatch(): Batch? {
+        if (patchyPendingPositions.isEmpty()) return null
+        val remainingBudget = (effectiveMaxProbedChapters + GUARD_HARD_BUFFER - probedPositions.size).coerceAtLeast(0)
+        if (remainingBudget == 0) {
+            patchyPendingPositions.clear()
+            return null
+        }
+        val maxNow = minOf(batchSize, PATCHY_MAX_BATCH_SIZE, remainingBudget)
+        val picked = LinkedHashSet<Int>(maxNow)
+        val iter = patchyPendingPositions.iterator()
+        while (iter.hasNext() && picked.size < maxNow) {
+            val pos = iter.next()
+            iter.remove()
+            if (pos in chapters.indices && pos !in probedPositions) {
+                chapters.getOrNull(pos)?.index?.let(picked::add)
+            }
+        }
+        return picked.takeIf { it.isNotEmpty() }?.let { Batch(Phase.PATCHY_EXPAND, it) }
     }
 
     private fun nextShortBookBatch(): Batch? {
@@ -545,5 +828,13 @@ class V8TailBoundarySearchSession(
         private const val BOUNDARY_REFINE_AFTER = 3
         private const val GAP_VERIFY_THRESHOLD = 48
         private const val MAX_GAP_VERIFY_PROBES = 4
+        private const val PATCHY_EXTRA_BUDGET = 24
+        private const val PATCHY_CLIFF_MIN_REF_LEN = 2_400
+        private const val PATCHY_CLIFF_RATIO_NUM = 55
+        private const val PATCHY_CLIFF_MIN_LEN = 600
+        private val PATCHY_DEEP_SPARSE_OFFSETS = intArrayOf(96, 144, 208)
+        private const val PATCHY_INITIAL_BACK_STEP = 32
+        private const val PATCHY_INTERIOR_GAP_MAX = 26
+        private const val PATCHY_MAX_BATCH_SIZE = 8
     }
 }

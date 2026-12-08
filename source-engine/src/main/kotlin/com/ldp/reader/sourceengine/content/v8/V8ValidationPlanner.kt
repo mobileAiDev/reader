@@ -268,13 +268,19 @@ class V8ValidationPlanner(
             .toSet()
     }
 
-    private fun selectContextPositions(
-        chapterCount: Int,
+    fun primaryContextCandidatePositions(chapters: List<V8ValidationChapter>): List<Int> {
+        if (chapters.isEmpty()) return emptyList()
+        val desiredCount = targetContextCount(chapters.size)
+        val skippedByTitle = skippedTitlePositions(chapters)
+        return buildAnchorSafePrimary(chapters, skippedByTitle, desiredCount).take(desiredCount)
+    }
+
+    private fun buildAnchorSafePrimary(
+        chapters: List<V8ValidationChapter>,
         skippedByTitle: Set<Int>,
-        readContent: (position: Int, chapter: V8ValidationChapter) -> String,
-        chapters: List<V8ValidationChapter>
-    ): Set<Int> {
-        val desiredCount = targetContextCount(chapterCount)
+        desiredCount: Int
+    ): LinkedHashSet<Int> {
+        val chapterCount = chapters.size
         val safeEndExclusive = safeContextEndExclusive(chapterCount)
         val startSkip = prologueSkipCount(chapterCount)
         val effectiveStart = startSkip.coerceAtMost((safeEndExclusive - desiredCount).coerceAtLeast(0))
@@ -298,6 +304,18 @@ class V8ValidationPlanner(
             if (anchorSafePrimary.size >= MAX_CONTEXT_CANDIDATES) break
             addIfAnchorSafe(pos)
         }
+        return anchorSafePrimary
+    }
+
+    private fun selectContextPositions(
+        chapterCount: Int,
+        skippedByTitle: Set<Int>,
+        readContent: (position: Int, chapter: V8ValidationChapter) -> String,
+        chapters: List<V8ValidationChapter>
+    ): Set<Int> {
+        val desiredCount = targetContextCount(chapterCount)
+        val safeEndExclusive = safeContextEndExclusive(chapterCount)
+        val anchorSafePrimary = buildAnchorSafePrimary(chapters, skippedByTitle, desiredCount)
 
         val selected = LinkedHashSet<Int>()
         val usableCache = HashMap<Int, Boolean>(MAX_CONTEXT_CANDIDATES)

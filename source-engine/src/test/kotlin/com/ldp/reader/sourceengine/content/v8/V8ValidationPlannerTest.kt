@@ -398,6 +398,22 @@ class V8ValidationPlannerTest {
         assertEquals(initial, expanded)
     }
 
+    @Test
+    fun primaryContextCandidatePositionsMatchesInitialProbedPositions() {
+        val chapters = (0 until 120).map { index ->
+            V8ValidationChapter(index = index, title = "第${index + 1}章 正文")
+        }
+        val probed = ArrayList<Int>()
+        val plan = planner.selectChapters(chapters) { position, _ ->
+            probed.add(position)
+            storyContent(position)
+        }
+        val candidates = planner.primaryContextCandidatePositions(chapters)
+
+        assertEquals(V8ValidationPlanner.targetContextCount(120), candidates.size)
+        assertEquals(candidates, probed)
+        assertEquals(candidates.toSet(), plan.contextPositions)
+    }
 
     private fun mark(index: Int, state: V8ChapterMarkState): V8ChapterMarkResult {
         return V8ChapterMarkResult(

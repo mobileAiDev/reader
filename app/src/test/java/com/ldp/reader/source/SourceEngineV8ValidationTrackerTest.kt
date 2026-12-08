@@ -435,4 +435,37 @@ class SourceEngineV8ValidationTrackerTest {
         assertTrue(latest?.cacheHit == true)
         assertEquals(0, latest?.wrong)
     }
+
+    @Test
+    fun runningProgressPercentStaysMonotonicAndCompletesAt100() {
+        val tracker = SourceEngineV8ValidationTracker()
+        val sourceBookKey = "https://pct.example\n/book/1"
+        val key = "$sourceBookKey\nshape\nscope=full-catalog"
+        val activeBook = SourceEngineV8ValidationTracker.ActiveBook(sourceBookKey, "百分比测试", "作者")
+        assertTrue(
+            tracker.start(
+                key,
+                Job(),
+                activeBook,
+                SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 0, 2870, wrong = 0, progressPercent = 18)
+            )
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 16, 2870, wrong = 2, progressPercent = 65)
+        )
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 24, 2870, wrong = 2, progressPercent = 42)
+        )
+        val mid = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "百分比测试", "作者")
+        assertEquals(65, mid?.progressPercent)
+
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.COMPLETED, 2870, 2870, wrong = 2)
+        )
+        val done = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "百分比测试", "作者")
+        assertEquals(100, done?.progressPercent)
+    }
 }

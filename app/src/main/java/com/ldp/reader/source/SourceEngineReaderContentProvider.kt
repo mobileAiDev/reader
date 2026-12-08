@@ -22,7 +22,9 @@ import com.ldp.reader.sourceengine.content.v8.V8CleanAction
 import com.ldp.reader.sourceengine.content.v8.V8ContentQualitySignal
 import com.ldp.reader.sourceengine.content.v8.V8CatalogTitleClassifier
 import com.ldp.reader.sourceengine.content.v8.V8CrossSourceCandidate
+import com.ldp.reader.sourceengine.content.v8.V8CrossSourceClusterAnchor
 import com.ldp.reader.sourceengine.content.v8.V8CrossSourceVerdict
+import com.ldp.reader.sourceengine.content.v8.V8CrossSourceVerdictResult
 import com.ldp.reader.sourceengine.content.v8.V8CrossSourceVerifier
 import com.ldp.reader.sourceengine.content.v8.V8DiagnosticSink
 import com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType
@@ -36,6 +38,7 @@ import com.ldp.reader.sourceengine.content.v8.V8ValidationChapter
 import com.ldp.reader.sourceengine.content.v8.V8ValidationPlan
 import com.ldp.reader.sourceengine.content.v8.V8ValidationPlanner
 import com.ldp.reader.sourceengine.model.BookSource
+import com.ldp.reader.sourceengine.model.BookSourceType
 import com.ldp.reader.sourceengine.model.CanonicalChapter
 import com.ldp.reader.sourceengine.model.CanonicalChapterList
 import com.ldp.reader.sourceengine.model.CleanContent
@@ -62,6 +65,10 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
@@ -87,6 +94,7 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.Executors
@@ -156,7 +164,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private val searchSourceRequestHardTimeoutMs: Long = SEARCH_SOURCE_REQUEST_HARD_TIMEOUT_MS,
     private val searchHealthTracker: SourceSearchHealthTracker = SourceSearchHealthTracker(),
     private val searchValidationHints: SourceSearchValidationHints = SourceSearchValidationHints(),
-    private val enableLegacyTailProbeOnly: Boolean = false
+    private val enableLegacyTailProbeOnly: Boolean = false,
+    private val v8CrossSourceAltBookProvider: (suspend (String, String, BookSource) -> List<SourceBook>)? = null
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -197,6 +206,12 @@ class SourceEngineReaderContentProvider internal constructor(
     private val v8MaintenanceStarted = AtomicBoolean(false)
     private var v8MaintenanceJob: Job? = null
     private val v8ChapterMarks = Collections.synchronizedMap(mutableMapOf<String, Map<Int, V8ChapterMarkResult>>())
+    private val v8SharedProbeLock = Any()
+    private val v8SharedProbeCache = object : LinkedHashMap<String, V8CachedProbeEntry>(256, 0.75f, true) {}
+    private var v8SharedProbeChars = 0
+    private val v8InFlightProbes = ConcurrentHashMap<String, CompletableDeferred<V8ProbeContent>>()
+    private val v8SharedProbeCacheHits = AtomicLong()
+    private val v8SharedProbeCoalescedHits = AtomicLong()
     private val contentLoadFailureCounts = Collections.synchronizedMap(mutableMapOf<String, AtomicInteger>())
     private val requestScopeIds = AtomicLong()
 
@@ -8291,7 +8306,7 @@ class SourceEngineReaderContentProvider internal constructor(
             )
             return
         }
-        val rawContentByChapterIndex = LinkedHashMap<Int, V8ProbeContent>()
+        val rawContentByChapterIndex = ConcurrentHashMap<Int, V8ProbeContent>()
         val diagnosticSink = V8DiagnosticSink { line -> traceV8Diagnostic(resolved, line) }
         val v8Fingerprint = if (scope != V8ValidationScope.FULL) {
             null
@@ -8301,7 +8316,11 @@ class SourceEngineReaderContentProvider internal constructor(
         suspend fun probeContentFor(position: Int): V8ProbeContent {
             val sourceChapter = sourceChapters.getOrNull(position) ?: return V8ProbeContent()
             rawContentByChapterIndex[sourceChapter.index]?.let { content -> return content }
-            val probe = loadV8ProbeContentWithTimeout(sourceChapter, resolved, v8Fingerprint)
+            val probe = loadSharedV8ProbeContentWithTimeout(
+                chapter = sourceChapter,
+                resolved = resolved,
+                fingerprint = v8Fingerprint
+            )
             rawContentByChapterIndex[sourceChapter.index] = probe
             return probe
         }
@@ -8319,7 +8338,8 @@ class SourceEngineReaderContentProvider internal constructor(
                         SourceEngineV8ScanPhase.COMPLETED,
                         processed = validationChapters.size,
                         target = validationChapters.size,
-                        wrong = 0
+                        wrong = 0,
+                        progressPercent = 100
                     ),
                     expectedJob = progressOwnerJob
                 )
@@ -8335,6 +8355,24 @@ class SourceEngineReaderContentProvider internal constructor(
                 )
             )
             return
+        }
+        val initialContextPositions = v8ValidationPlanner
+            .primaryContextCandidatePositions(validationChapters)
+            .filter { position ->
+                val ch = sourceChapters.getOrNull(position)
+                ch != null && !rawContentByChapterIndex.containsKey(ch.index)
+            }
+        if (initialContextPositions.size > 1) {
+            coroutineScope {
+                val prefetchSemaphore = Semaphore(V8_PROBE_PREFETCH_CONCURRENCY)
+                initialContextPositions.map { position ->
+                    async {
+                        prefetchSemaphore.withPermit {
+                            probeContentFor(position)
+                        }
+                    }
+                }.awaitAll()
+            }
         }
         val plan = v8ValidationPlanner.selectChapters(
             chapters = validationChapters,
@@ -8380,21 +8418,67 @@ class SourceEngineReaderContentProvider internal constructor(
                 }.iterator()
             }
         }
+        val sourcePosByIndex = sourceChapters.withIndex().associate { (pos, ch) -> ch.index to pos }
         suspend fun runV8Epoch(
             phase: String,
-            targetIndexes: Set<Int>
+            targetIndexes: Set<Int>,
+            onFirstPrefetchDone: (() -> Unit)? = null
         ): V8ValidationEpoch {
-            val v8AnalysisPositions = v8ValidationAnalysisPositions(plan, sourceChapters, targetIndexes)
-            val inputs = v8AnalysisPositions.mapNotNull { position ->
-                val sourceChapter = sourceChapters.getOrNull(position) ?: return@mapNotNull null
-                val probe = probeContentFor(position)
-                V8ChapterInput(
-                    index = sourceChapter.index,
-                    title = sourceChapter.name,
-                    content = probe.rawContent,
-                    contentQualitySignal = probe.qualitySignal
-                )
+            val futureNeighborCount = if (scope.scansFullCatalog) 0 else V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS
+            val baseAnalysisPositions = v8ValidationAnalysisPositions(
+                plan = plan,
+                sourceChapters = sourceChapters,
+                targetIndexes = targetIndexes,
+                futureNeighborCount = futureNeighborCount
+            )
+            val v8AnalysisPositions = if (scope.scansFullCatalog && phase == "tail_finalize") {
+                val withCachedFutures = LinkedHashSet(baseAnalysisPositions)
+                targetIndexes.forEach { targetIndex ->
+                    val pos = sourcePosByIndex[targetIndex] ?: return@forEach
+                    for (future in 1..V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS) {
+                        val futurePos = pos + future
+                        val futureCh = sourceChapters.getOrNull(futurePos) ?: continue
+                        if (rawContentByChapterIndex.containsKey(futureCh.index)) {
+                            withCachedFutures.add(futurePos)
+                        }
+                    }
+                }
+                withCachedFutures.sorted()
+            } else {
+                baseAnalysisPositions
             }
+            val uncachedPositions = v8AnalysisPositions.filter { position ->
+                val ch = sourceChapters.getOrNull(position)
+                ch != null && !rawContentByChapterIndex.containsKey(ch.index)
+            }
+            if (uncachedPositions.size == 1) {
+                probeContentFor(uncachedPositions.first())
+            } else if (uncachedPositions.size > 1) {
+                coroutineScope {
+                    val prefetchSemaphore = Semaphore(V8_PROBE_PREFETCH_CONCURRENCY)
+                    uncachedPositions.map { position ->
+                        async {
+                            prefetchSemaphore.withPermit {
+                                probeContentFor(position)
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+            onFirstPrefetchDone?.invoke()
+            suspend fun buildEpochInputs(positions: List<Int>): List<V8ChapterInput> {
+                return positions.mapNotNull { position ->
+                    val sourceChapter = sourceChapters.getOrNull(position) ?: return@mapNotNull null
+                    val probe = probeContentFor(position)
+                    V8ChapterInput(
+                        index = sourceChapter.index,
+                        title = sourceChapter.name,
+                        content = probe.rawContent,
+                        contentQualitySignal = probe.qualitySignal
+                    )
+                }
+            }
+            val inputs = buildEpochInputs(v8AnalysisPositions)
             AiBridgeTrace.event(
                 "source_catalog_v8_validate_input_ready",
                 resolved.detail.name,
@@ -8484,21 +8568,73 @@ class SourceEngineReaderContentProvider internal constructor(
                     replayedFromCache = true
                 )
             }
-            val validateStartedAtMs = System.currentTimeMillis()
-            val result = v8ValidationSemaphore.withPermit {
-                v8Validator(
-                    V8SourceRunRequest(
-                        title = resolved.detail.name,
-                        author = resolved.detail.author,
-                        sourceKey = sourceKey,
-                        chapters = inputs,
-                        markableChapterIndexes = targetIndexes,
-                        contextChapterIndexes = plan.contextIndexes,
-                        diagnosticSink = diagnosticSink
+            suspend fun executeValidator(epochInputs: List<V8ChapterInput>): Pair<V8SourceRunResult, Long> {
+                val startedAtMs = System.currentTimeMillis()
+                val runResult = v8ValidationSemaphore.withPermit {
+                    v8Validator(
+                        V8SourceRunRequest(
+                            title = resolved.detail.name,
+                            author = resolved.detail.author,
+                            sourceKey = sourceKey,
+                            chapters = epochInputs,
+                            markableChapterIndexes = targetIndexes,
+                            contextChapterIndexes = plan.contextIndexes,
+                            diagnosticSink = diagnosticSink
+                        )
                     )
-                )
+                }
+                return runResult to (System.currentTimeMillis() - startedAtMs)
             }
-            val validateMs = System.currentTimeMillis() - validateStartedAtMs
+            var (result, validateMs) = executeValidator(inputs)
+            var finalInputs = inputs
+            var finalDigest = contentDigest
+            if (scope.scansFullCatalog) {
+                val pass1InputIndexes = inputs.mapTo(HashSet(inputs.size)) { it.index }
+                val abnormalTargets = result.planningMarks
+                    .asSequence()
+                    .filter { it.state != V8ChapterMarkState.NORMAL }
+                    .mapTo(HashSet()) { it.chapterIndex }
+                val followUpFuturePositions = LinkedHashSet<Int>()
+                for (targetIndex in targetIndexes) {
+                    if (targetIndex !in result.needsFutureContextIndexes && targetIndex !in abnormalTargets) {
+                        continue
+                    }
+                    val pos = sourcePosByIndex[targetIndex] ?: continue
+                    for (future in 1..V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS) {
+                        val futurePos = pos + future
+                        val futureCh = sourceChapters.getOrNull(futurePos) ?: continue
+                        if (futureCh.index !in pass1InputIndexes) {
+                            followUpFuturePositions.add(futurePos)
+                        }
+                    }
+                }
+                if (followUpFuturePositions.isNotEmpty()) {
+                    val missingFuturePositions = followUpFuturePositions.filter { position ->
+                        val ch = sourceChapters.getOrNull(position)
+                        ch != null && !rawContentByChapterIndex.containsKey(ch.index)
+                    }
+                    if (missingFuturePositions.size == 1) {
+                        probeContentFor(missingFuturePositions.first())
+                    } else if (missingFuturePositions.size > 1) {
+                        coroutineScope {
+                            val prefetchSemaphore = Semaphore(V8_PROBE_PREFETCH_CONCURRENCY)
+                            missingFuturePositions.map { position ->
+                                async {
+                                    prefetchSemaphore.withPermit {
+                                        probeContentFor(position)
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    }
+                    val expandedPositions = (v8AnalysisPositions + followUpFuturePositions).distinct().sorted()
+                    finalInputs = buildEpochInputs(expandedPositions)
+                    finalDigest = v8ValidationContentDigest(finalInputs, targetIndexes)
+                    val (pass2Result, pass2Ms) = executeValidator(finalInputs)
+                    result = pass2Result
+                    validateMs += pass2Ms
+                }
+            }
             val resultCounts = result.marks.groupingBy { mark -> mark.state }.eachCount()
             AiBridgeTrace.event(
                 "source_catalog_v8_validate_finished",
@@ -8509,7 +8645,7 @@ class SourceEngineReaderContentProvider internal constructor(
                     "phase" to phase,
                     "scope" to scope.traceName,
                     "strategy" to "dynamic",
-                    "analysis" to inputs.size,
+                    "analysis" to finalInputs.size,
                     "targets" to targetIndexes.size,
                     "marks" to result.marks.size,
                     "planningMarks" to result.planningMarks.size,
@@ -8518,11 +8654,11 @@ class SourceEngineReaderContentProvider internal constructor(
                     "inconclusive" to (resultCounts[V8ChapterMarkState.INCONCLUSIVE] ?: 0),
                     "badTail" to result.firstBadTailOrdinal,
                     "durationMs" to validateMs,
-                    "digest" to contentDigest.take(12),
+                    "digest" to finalDigest.take(12),
                     *runtimeHeapTraceFields()
                 )
             )
-            return V8ValidationEpoch(result, inputs, targetIndexes, contentDigest)
+            return V8ValidationEpoch(result, finalInputs, targetIndexes, finalDigest)
         }
 
         if (scope.scansFullCatalog) {
@@ -8544,27 +8680,57 @@ class SourceEngineReaderContentProvider internal constructor(
                 .mapIndexed { pos, chapter -> chapter.index to pos }
                 .toMap()
 
+            var maxPublishedRunningPct = 0
             fun publishScanProgress(
                 scanPhase: SourceEngineV8ScanPhase,
                 processedCount: Int,
-                wrongCount: Int
+                wrongCount: Int,
+                minPercentOverride: Int = 0
             ) {
+                val pct = when (scanPhase) {
+                    SourceEngineV8ScanPhase.COMPLETED,
+                    SourceEngineV8ScanPhase.CACHE_HIT -> 100
+                    SourceEngineV8ScanPhase.RUNNING -> {
+                        val rawPct = maxOf(searchSession.estimatedProgressPercent(), minPercentOverride)
+                            .coerceIn(0, 99)
+                        maxPublishedRunningPct = maxOf(maxPublishedRunningPct, rawPct).coerceIn(0, 99)
+                        maxPublishedRunningPct
+                    }
+                    SourceEngineV8ScanPhase.CANCELLED,
+                    SourceEngineV8ScanPhase.FAILED -> null
+                }
                 v8ValidationTracker.updateFullCatalogProgress(
                     progressTrackerKey,
                     SourceEngineV8ScanProgress(
                         phase = scanPhase,
                         processed = processedCount.coerceAtMost(orderedTargetIndexes.size),
                         target = orderedTargetIndexes.size,
-                        wrong = wrongCount
+                        wrong = wrongCount,
+                        progressPercent = pct
                     ),
                     expectedJob = progressOwnerJob
                 )
             }
 
+            val contextLengthsSorted = plan.contextIndexes
+                .mapNotNull { idx -> rawContentByChapterIndex[idx]?.rawContent?.length }
+                .filter { it >= 300 }
+                .sorted()
+            val refMedianLength = if (contextLengthsSorted.size >= 4) {
+                contextLengthsSorted[contextLengthsSorted.size / 2]
+            } else {
+                null
+            }
+            searchSession.recordChapterLengths(
+                rawContentByChapterIndex.mapValues { (_, probe) -> probe.rawContent.length },
+                referenceMedianLength = refMedianLength
+            )
+
             publishScanProgress(
                 SourceEngineV8ScanPhase.RUNNING,
                 searchSession.probedTargetIndexes.size,
-                searchSession.mergedPlanningMarks.count { mark -> mark.state.isBadForTail }
+                searchSession.mergedPlanningMarks.count { mark -> mark.state.isBadForTail },
+                minPercentOverride = 18
             )
             var batchNumber = 0
             while (true) {
@@ -8572,7 +8738,26 @@ class SourceEngineReaderContentProvider internal constructor(
                 val batch = step.targetIndexes
                 batchNumber += 1
                 waitForForegroundNetworkIdle("v8-full-catalog-batch", resolved.detail.name)
-                val epoch = runV8Epoch("tail_${step.phase.traceName}_$batchNumber", batch)
+                val epoch = runV8Epoch(
+                    "tail_${step.phase.traceName}_$batchNumber",
+                    batch,
+                    onFirstPrefetchDone = if (batchNumber == 1) {
+                        {
+                            publishScanProgress(
+                                SourceEngineV8ScanPhase.RUNNING,
+                                searchSession.probedTargetIndexes.size,
+                                searchSession.mergedPlanningMarks.count { mark -> mark.state.isBadForTail },
+                                minPercentOverride = 55
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                )
+                searchSession.recordChapterLengths(
+                    epoch.inputs.associate { input -> input.index to input.content.length },
+                    referenceMedianLength = refMedianLength
+                )
                 searchSession.acceptBatch(batch, epoch.result.planningMarks)
                 cumulativeFingerprints.putAll(
                     SourceEngineV8ValidationDigest.computeInputFingerprints(epoch.inputs)
@@ -8654,10 +8839,14 @@ class SourceEngineReaderContentProvider internal constructor(
                 initialStabilizedMarks
             }
             val firstBadIndex = V8TailBoundarySelector.firstCredibleBadTailIndex(stabilizedMarks)
-            val finalMarks = V8TailBoundarySelector.extrapolateBadTailSuffix(
+            val suffixExtrapolated = V8TailBoundarySelector.extrapolateBadTailSuffix(
                 allChapters = eligibleChapters,
                 marks = stabilizedMarks,
                 boundaryIndex = firstBadIndex
+            )
+            val finalMarks = V8TailBoundarySelector.extrapolateInteriorBadBlocks(
+                allChapters = eligibleChapters,
+                marks = suffixExtrapolated
             )
             val extrapolatedCount = (finalMarks.size - stabilizedMarks.size).coerceAtLeast(0)
             val finalCounts = finalMarks.groupingBy { mark -> mark.state }.eachCount()
@@ -9078,13 +9267,108 @@ class SourceEngineReaderContentProvider internal constructor(
         )
     }
 
+    internal fun sharedProbeCacheHits(): Long = v8SharedProbeCacheHits.get()
+
+    internal fun sharedProbeCoalescedHits(): Long = v8SharedProbeCoalescedHits.get()
+
+    internal fun clearSharedProbeCacheForTest() {
+        synchronized(v8SharedProbeLock) {
+            v8SharedProbeCache.clear()
+            v8SharedProbeChars = 0
+        }
+        v8InFlightProbes.clear()
+        v8SharedProbeCacheHits.set(0L)
+        v8SharedProbeCoalescedHits.set(0L)
+    }
+
+    private suspend fun loadSharedV8ProbeContentWithTimeout(
+        chapter: SourceChapter,
+        resolved: ResolvedSourceBook,
+        fingerprint: BookContentFingerprint?,
+        timeoutMs: Long = V8_VALIDATION_CONTENT_TIMEOUT_MS,
+        purpose: String = "v8"
+    ): V8ProbeContent {
+        val cacheKey = listOf(
+            sourceBookKey(resolved.book),
+            chapter.index.toString(),
+            chapter.chapterUrl
+        ).joinToString("\n")
+        val now = System.currentTimeMillis()
+        synchronized(v8SharedProbeLock) {
+            val cached = v8SharedProbeCache[cacheKey]
+            if (cached != null) {
+                if (now - cached.cachedAtMs <= V8_PROBE_CACHE_TTL_MS) {
+                    v8SharedProbeCacheHits.incrementAndGet()
+                    return cached.probe
+                }
+                v8SharedProbeCache.remove(cacheKey)
+                v8SharedProbeChars = (v8SharedProbeChars - cached.probe.estimatedChars()).coerceAtLeast(0)
+            }
+        }
+        var ownerDeferred: CompletableDeferred<V8ProbeContent>? = null
+        val existing = v8InFlightProbes[cacheKey]
+        val activeDeferred = if (existing != null) {
+            v8SharedProbeCoalescedHits.incrementAndGet()
+            existing
+        } else {
+            val created = CompletableDeferred<V8ProbeContent>()
+            val racer = v8InFlightProbes.putIfAbsent(cacheKey, created)
+            if (racer != null) {
+                v8SharedProbeCoalescedHits.incrementAndGet()
+                racer
+            } else {
+                ownerDeferred = created
+                created
+            }
+        }
+        if (ownerDeferred == null) {
+            return try {
+                activeDeferred.await()
+            } catch (t: Throwable) {
+                coroutineContext.ensureActive()
+                loadV8ProbeContentWithTimeout(chapter, resolved, fingerprint, timeoutMs, purpose)
+            }
+        }
+        return try {
+            val probe = loadV8ProbeContentWithTimeout(chapter, resolved, fingerprint, timeoutMs, purpose)
+            if (probe.rawContent.isNotEmpty() || !probe.readableCleanedContent.isNullOrEmpty()) {
+                val entry = V8CachedProbeEntry(probe = probe, cachedAtMs = System.currentTimeMillis())
+                synchronized(v8SharedProbeLock) {
+                    val previous = v8SharedProbeCache.put(cacheKey, entry)
+                    if (previous != null) {
+                        v8SharedProbeChars = (v8SharedProbeChars - previous.probe.estimatedChars()).coerceAtLeast(0)
+                    }
+                    v8SharedProbeChars += probe.estimatedChars()
+                    val iter = v8SharedProbeCache.entries.iterator()
+                    while (iter.hasNext() &&
+                        (v8SharedProbeCache.size > V8_PROBE_CACHE_MAX_ENTRIES ||
+                            v8SharedProbeChars > V8_PROBE_CACHE_MAX_CHARS)
+                    ) {
+                        val evicted = iter.next().value
+                        iter.remove()
+                        v8SharedProbeChars = (v8SharedProbeChars - evicted.probe.estimatedChars()).coerceAtLeast(0)
+                    }
+                }
+            }
+            ownerDeferred.complete(probe)
+            probe
+        } catch (t: Throwable) {
+            ownerDeferred.completeExceptionally(t)
+            throw t
+        } finally {
+            v8InFlightProbes.remove(cacheKey, ownerDeferred)
+        }
+    }
+
     private suspend fun loadV8ProbeContentWithTimeout(
         chapter: SourceChapter,
         resolved: ResolvedSourceBook,
-        fingerprint: BookContentFingerprint?
+        fingerprint: BookContentFingerprint?,
+        timeoutMs: Long = V8_VALIDATION_CONTENT_TIMEOUT_MS,
+        purpose: String = "v8"
     ): V8ProbeContent {
         val startedAt = System.currentTimeMillis()
-        val content = loadCleanContentWithTimeout(chapter, V8_VALIDATION_CONTENT_TIMEOUT_MS, fingerprint, "v8")
+        val content = loadCleanContentWithTimeout(chapter, timeoutMs, fingerprint, purpose)
         AiBridgeTrace.event(
             "source_catalog_v8_probe_fetched",
             resolved.detail.name,
@@ -9129,8 +9413,143 @@ class SourceEngineReaderContentProvider internal constructor(
                     cleanedLength = report.cleanedLength,
                     warnings = report.warnings
                 )
-            }
+            },
+            readableCleanedContent = content?.takeIf { isReadableContent(it) }?.cleanedContent
         )
+    }
+
+    private suspend fun resolveLazyCrossSourceAlternates(
+        resolved: ResolvedSourceBook,
+        primarySourceKey: String,
+        primaryHost: String,
+        primarySourceName: String
+    ): List<ResolvedSourceBook> {
+        val providedBooks = if (v8CrossSourceAltBookProvider != null) {
+            try {
+                v8CrossSourceAltBookProvider.invoke(
+                    resolved.detail.name,
+                    resolved.detail.author,
+                    resolved.book.source
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } else {
+            val targetTitleKey = searchRanker.canonicalTitleKey(resolved.book)
+            val seenSearchHosts = HashSet<String>()
+            val seenSearchStems = HashSet<String>()
+            val seenSearchBrands = HashSet<String>()
+            val candidateSources = sourceProvider()
+                .asSequence()
+                .filter { src ->
+                    src.enabled &&
+                        src.sourceType == BookSourceType.TEXT &&
+                        !src.searchUrl.isNullOrBlank() &&
+                        !V8CrossSourceVerifier.areLikelyMirrorSources(
+                            primaryHost = primaryHost,
+                            altHost = src.sourceUrl,
+                            primarySourceName = primarySourceName,
+                            altSourceName = src.sourceName
+                        )
+                }
+                .filter { src ->
+                    val host = V8CrossSourceVerifier.normalizeHost(src.sourceUrl)
+                    val stem = V8CrossSourceVerifier.hostCoreStem(src.sourceUrl)
+                    val brand = V8CrossSourceVerifier.sourceBrandStem(src.sourceName)
+                    host.isNotBlank() &&
+                        seenSearchHosts.add(host) &&
+                        (stem.length < 4 || seenSearchStems.add(stem)) &&
+                        (brand.length < 2 || seenSearchBrands.add(brand))
+                }
+                .take(V8_CROSS_SOURCE_ALT_SEARCH_SOURCES)
+                .toList()
+            if (candidateSources.isEmpty()) {
+                emptyList()
+            } else {
+                try {
+                    withTimeoutOrNull(V8_CROSS_SOURCE_ALT_SEARCH_TIMEOUT_MS) {
+                        coroutineScope {
+                            candidateSources.map { src ->
+                                async(SourceNetworkDispatchers.background) {
+                                    when (
+                                        val res = searchEngine.search(
+                                            sources = listOf(src),
+                                            keyword = resolved.detail.name,
+                                            maxSources = 1,
+                                            maxResultsPerSource = MAX_RESULTS_PER_SOURCE
+                                        )
+                                    ) {
+                                        is EngineResult.Success -> res.value.books.filter { hit ->
+                                            targetTitleKey.isNotBlank() &&
+                                                searchRanker.canonicalTitleKey(hit) == targetTitleKey
+                                        }
+                                        is EngineResult.Failure -> emptyList()
+                                    }
+                                }
+                            }.awaitAll().flatten()
+                        }
+                    }.orEmpty()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+            }
+        }
+        if (providedBooks.isEmpty()) return emptyList()
+
+        val seenHosts = HashSet<String>()
+        val seenStems = HashSet<String>()
+        val seenBrands = HashSet<String>()
+        val pickedBooks = providedBooks
+            .asSequence()
+            .filter { book -> sourceBookKey(book) != primarySourceKey }
+            .filter { book ->
+                !V8CrossSourceVerifier.areLikelyMirrorSources(
+                    primaryHost = primaryHost,
+                    altHost = book.source.sourceUrl,
+                    primarySourceName = primarySourceName,
+                    altSourceName = book.source.sourceName
+                )
+            }
+            .filter { book ->
+                val host = V8CrossSourceVerifier.normalizeHost(book.source.sourceUrl)
+                val stem = V8CrossSourceVerifier.hostCoreStem(book.source.sourceUrl)
+                val brand = V8CrossSourceVerifier.sourceBrandStem(book.source.sourceName)
+                host.isNotBlank() &&
+                    seenHosts.add(host) &&
+                    (stem.length < 4 || seenStems.add(stem)) &&
+                    (brand.length < 2 || seenBrands.add(brand))
+            }
+            .take(V8_CROSS_SOURCE_ALT_RESOLVE_MAX)
+            .toList()
+        if (pickedBooks.isEmpty()) return emptyList()
+
+        return try {
+            coroutineScope {
+                pickedBooks.map { altBook ->
+                    async {
+                        try {
+                            loadReadableBookWithTimeout(
+                                altBook,
+                                detailProbeEngine,
+                                V8_CROSS_SOURCE_ALT_RESOLVE_TIMEOUT_MS
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     private suspend fun applyCrossSourceVerificationIfNeeded(
@@ -9146,19 +9565,6 @@ class SourceEngineReaderContentProvider internal constructor(
         fetchPrimaryRaw: suspend (Int) -> String
     ): List<V8ChapterMarkResult> {
         if (stabilizedMarks.isEmpty()) return stabilizedMarks
-        val primarySourceKey = sourceBookKey(resolved.book)
-        val primaryHost = V8CrossSourceVerifier.normalizeHost(resolved.book.source.sourceUrl)
-        val alternateBooks = (verifiedBooksSnapshot(waterfall) +
-            synchronized(waterfall.resolvedBooks) { waterfall.resolvedBooks.values.toList() })
-            .asSequence()
-            .distinctBy { alt -> sourceBookKey(alt.book) }
-            .filter { alt -> sourceBookKey(alt.book) != primarySourceKey }
-            .filter { alt ->
-                val host = V8CrossSourceVerifier.normalizeHost(alt.book.source.sourceUrl)
-                host.isNotBlank() && host != primaryHost
-            }
-            .toList()
-        if (alternateBooks.isEmpty()) return stabilizedMarks
 
         fun isSuspectMark(mark: V8ChapterMarkResult): Boolean {
             return mark.state == V8ChapterMarkState.INCONCLUSIVE &&
@@ -9166,30 +9572,9 @@ class SourceEngineReaderContentProvider internal constructor(
                     mark.reasons.any { r -> r.contains("SUSPECT_RECHECK_REQUIRED") })
         }
 
-        fun isBorderlineMark(mark: V8ChapterMarkResult): Boolean {
-            if (isSuspectMark(mark)) return true
-            if (mark.state == V8ChapterMarkState.WRONG && firstBadIndex != null) {
-                val nearBoundary = abs(mark.chapterIndex - firstBadIndex) <= V8_CROSS_SOURCE_BOUNDARY_RADIUS
-                if (nearBoundary && (mark.confidence < V8_CROSS_SOURCE_BORDERLINE_CONFIDENCE || firstBadIndex <= 3)) {
-                    return true
-                }
-            }
-            return false
+        if (stabilizedMarks.none { it.state == V8ChapterMarkState.WRONG || isSuspectMark(it) }) {
+            return stabilizedMarks
         }
-
-        val borderlineTargets = stabilizedMarks
-            .filter(::isBorderlineMark)
-            .sortedWith(
-                compareBy<V8ChapterMarkResult> { mark ->
-                    when {
-                        firstBadIndex != null && mark.chapterIndex == firstBadIndex -> 0
-                        isSuspectMark(mark) -> 1
-                        else -> 2
-                    }
-                }.thenBy { mark -> mark.chapterIndex }
-            )
-            .take(V8_CROSS_SOURCE_MAX_BORDERLINE_CHAPTERS)
-        if (borderlineTargets.isEmpty()) return stabilizedMarks
 
         val badMarkedIndexes = stabilizedMarks
             .filter { it.state.isBadForTail }
@@ -9212,136 +9597,499 @@ class SourceEngineReaderContentProvider internal constructor(
         } else {
             null
         }
+        val sortedContextLengths = contextTexts.map { text ->
+            V8CrossSourceVerifier.cleanedLength(text)
+        }.sorted()
+        val peerMedianLength = if (sortedContextLengths.size >= 4) {
+            sortedContextLengths[sortedContextLengths.size / 2]
+        } else {
+            null
+        }
 
-        val altChapterLookups = alternateBooks.map { alt ->
-            val srcList = alt.catalog.chapters.mapNotNull { canonical ->
-                canonical.sourceChapters.firstOrNull()?.let { src -> canonical to src }
+        fun rawTextForIndex(idx: Int): String? {
+            return cachedInputs.firstOrNull { it.index == idx }?.content?.takeIf { it.isNotBlank() }
+                ?: cachedRawByIndex[idx]?.rawContent?.takeIf { it.isNotBlank() }
+        }
+
+        fun isCoherentNonSoupWrong(mark: V8ChapterMarkResult): Boolean {
+            if (mark.state != V8ChapterMarkState.WRONG) return false
+            val raw = rawTextForIndex(mark.chapterIndex) ?: return false
+            return V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                chapterTitle = mark.chapterTitle,
+                rawContent = raw,
+                reasons = mark.reasons,
+                bookCastProfile = bookCastProfile,
+                peerMedianLength = peerMedianLength
+            )
+        }
+
+        fun isBorderlineMark(mark: V8ChapterMarkResult): Boolean {
+            if (isSuspectMark(mark)) {
+                val raw = rawTextForIndex(mark.chapterIndex)
+                if (raw != null && V8CrossSourceVerifier.cleanedLength(raw, mark.chapterTitle) < V8CrossSourceVerifier.MIN_PRIMARY_CLEANED_CHARS) {
+                    return false
+                }
+                return true
             }
-            val byOrdinal = LinkedHashMap<Int, SourceChapter>(srcList.size)
-            val byKey = LinkedHashMap<String, SourceChapter>(srcList.size)
-            val byIndex = LinkedHashMap<Int, SourceChapter>(srcList.size)
-            srcList.forEach { (canonical, src) ->
+            if (mark.state == V8ChapterMarkState.WRONG && firstBadIndex != null) {
+                val nearBoundary = abs(mark.chapterIndex - firstBadIndex) <= V8_CROSS_SOURCE_BOUNDARY_RADIUS
+                if (nearBoundary && (mark.confidence < V8_CROSS_SOURCE_BORDERLINE_CONFIDENCE || firstBadIndex <= 3)) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        val borderlineTargets = stabilizedMarks
+            .filter(::isBorderlineMark)
+            .sortedWith(
+                compareBy<V8ChapterMarkResult> { mark ->
+                    when {
+                        firstBadIndex != null && mark.chapterIndex == firstBadIndex -> 0
+                        isSuspectMark(mark) -> 1
+                        else -> 2
+                    }
+                }.thenBy { mark -> mark.chapterIndex }
+            )
+            .take(V8_CROSS_SOURCE_MAX_BORDERLINE_CHAPTERS)
+
+        val coherentNonSoupWrong = stabilizedMarks
+            .filter(::isCoherentNonSoupWrong)
+            .sortedBy { it.chapterIndex }
+        val coherentNonSoupWrongSet = coherentNonSoupWrong.mapTo(HashSet()) { it.chapterIndex }
+
+        val nonSoupClusters = ArrayList<List<V8ChapterMarkResult>>()
+        if (coherentNonSoupWrong.isNotEmpty()) {
+            var currentCluster = ArrayList<V8ChapterMarkResult>()
+            coherentNonSoupWrong.forEach { mark ->
+                if (currentCluster.isEmpty() ||
+                    mark.chapterIndex - currentCluster.last().chapterIndex <= V8_CROSS_SOURCE_CLUSTER_GAP_CHAPTERS
+                ) {
+                    currentCluster.add(mark)
+                } else {
+                    nonSoupClusters.add(currentCluster)
+                    currentCluster = ArrayList<V8ChapterMarkResult>().apply { add(mark) }
+                }
+            }
+            if (currentCluster.isNotEmpty()) {
+                nonSoupClusters.add(currentCluster)
+            }
+        }
+
+        val nonSoupAnchorTargets = if (coherentNonSoupWrong.size <= V8_CROSS_SOURCE_MAX_NON_SOUP_CLUSTER_PROBES) {
+            coherentNonSoupWrong
+        } else {
+            val quotaByCluster = IntArray(nonSoupClusters.size)
+            var remainingBudget = V8_CROSS_SOURCE_MAX_NON_SOUP_CLUSTER_PROBES
+            val multiClusters = nonSoupClusters.indices
+                .filter { nonSoupClusters[it].size > 1 }
+                .sortedByDescending { nonSoupClusters[it].size }
+            if (multiClusters.isNotEmpty()) {
+                val primaryClusterIdx = multiClusters.first()
+                val singleReserve = minOf(nonSoupClusters[primaryClusterIdx].size, V8_CROSS_SOURCE_CLUSTER_MIN_ANCHORS_FOR_PROPAGATION)
+                for (idx in nonSoupClusters.indices) {
+                    if (nonSoupClusters[idx].size == 1 && remainingBudget > singleReserve) {
+                        quotaByCluster[idx] = 1
+                        remainingBudget -= 1
+                    }
+                }
+                val activeMulti = multiClusters.filter { nonSoupClusters[it].size > quotaByCluster[it] }
+                var pass = 0
+                while (remainingBudget > 0 && pass < 20) {
+                    var allocatedAny = false
+                    for (cIdx in activeMulti) {
+                        if (remainingBudget <= 0) break
+                        val minWanted = if (quotaByCluster[cIdx] == 0) {
+                            minOf(nonSoupClusters[cIdx].size, V8_CROSS_SOURCE_CLUSTER_MIN_ANCHORS_FOR_PROPAGATION)
+                        } else {
+                            quotaByCluster[cIdx] + 1
+                        }
+                        if (quotaByCluster[cIdx] == 0 && remainingBudget >= minWanted) {
+                            quotaByCluster[cIdx] = minWanted
+                            remainingBudget -= minWanted
+                            allocatedAny = true
+                        } else if (quotaByCluster[cIdx] in 1 until nonSoupClusters[cIdx].size) {
+                            quotaByCluster[cIdx] += 1
+                            remainingBudget -= 1
+                            allocatedAny = true
+                        }
+                    }
+                    if (!allocatedAny) break
+                    pass += 1
+                }
+            } else {
+                for (i in 0 until minOf(remainingBudget, nonSoupClusters.size)) {
+                    quotaByCluster[i] = 1
+                }
+            }
+            buildList {
+                nonSoupClusters.forEachIndexed { cIdx, cluster ->
+                    val quota = quotaByCluster[cIdx]
+                    when {
+                        quota <= 0 -> Unit
+                        quota >= cluster.size -> addAll(cluster)
+                        quota == 1 -> add(cluster.first())
+                        else -> {
+                            val lastIdx = cluster.lastIndex
+                            val chosen = (0 until quota)
+                                .map { step -> ((lastIdx.toLong() * step) / (quota - 1)).toInt() }
+                                .distinct()
+                            chosen.forEach { pos -> add(cluster[pos]) }
+                        }
+                    }
+                }
+            }
+        }
+
+        val probeTargets = (borderlineTargets + nonSoupAnchorTargets).distinctBy { it.chapterIndex }
+        if (probeTargets.isEmpty()) return stabilizedMarks
+
+        val primaryChapterUrlSet = sourceChapters
+            .mapTo(HashSet(sourceChapters.size)) { it.chapterUrl.substringBefore('#').trim().trimEnd('/') }
+        val primaryChapterHost = sourceChapters
+            .firstNotNullOfOrNull { V8CrossSourceVerifier.normalizeHost(it.chapterUrl).takeIf(String::isNotBlank) }
+        val primarySourceKey = sourceBookKey(resolved.book)
+        val primaryHost = V8CrossSourceVerifier.normalizeHost(resolved.book.source.sourceUrl)
+        val primarySourceName = resolved.book.source.sourceName
+        val seenAltHosts = HashSet<String>()
+        val seenAltStems = HashSet<String>()
+        val seenAltBrands = HashSet<String>()
+        val existingAlternateBooks = (verifiedBooksSnapshot(waterfall) +
+            synchronized(waterfall.resolvedBooks) { waterfall.resolvedBooks.values.toList() })
+            .asSequence()
+            .distinctBy { alt -> sourceBookKey(alt.book) }
+            .filter { alt -> sourceBookKey(alt.book) != primarySourceKey }
+            .filter { alt ->
+                !V8CrossSourceVerifier.areLikelyMirrorSources(
+                    primaryHost = primaryHost,
+                    altHost = alt.book.source.sourceUrl,
+                    primarySourceName = primarySourceName,
+                    altSourceName = alt.book.source.sourceName
+                )
+            }
+            .filter { alt ->
+                val host = V8CrossSourceVerifier.normalizeHost(alt.book.source.sourceUrl)
+                val stem = V8CrossSourceVerifier.hostCoreStem(alt.book.source.sourceUrl)
+                val brand = V8CrossSourceVerifier.sourceBrandStem(alt.book.source.sourceName)
+                host.isNotBlank() &&
+                    seenAltHosts.add(host) &&
+                    (stem.length < 4 || seenAltStems.add(stem)) &&
+                    (brand.length < 2 || seenAltBrands.add(brand))
+            }
+            .toList()
+        val alternateBooks = existingAlternateBooks.ifEmpty {
+            resolveLazyCrossSourceAlternates(
+                resolved = resolved,
+                primarySourceKey = primarySourceKey,
+                primaryHost = primaryHost,
+                primarySourceName = primarySourceName
+            )
+        }
+        if (alternateBooks.isEmpty()) return stabilizedMarks
+
+        data class AltChapterIndex(
+            val alt: ResolvedSourceBook,
+            val altHost: String,
+            val altChapterHost: String,
+            val altSize: Int,
+            val bySubtitle: Map<String, List<SourceChapter>>,
+            val byOrdinal: Map<Int, List<SourceChapter>>,
+            val byIndex: Map<Int, SourceChapter>
+        )
+
+        val primarySize = maxOf(1, sourceChapters.size)
+        val seenAltChapterHosts = HashSet<String>()
+        val altChapterLookups = alternateBooks.mapNotNull { alt ->
+            val altUrl = alt.book.source.sourceUrl
+            val flattened = alt.catalog.chapters.flatMap { canonical ->
+                val matching = canonical.sourceChapters.filter { it.source.sourceUrl == altUrl }
+                val picks = if (matching.isNotEmpty()) matching else canonical.sourceChapters
+                picks.map { src -> canonical to src }
+            }
+            val altFirstChapterHost = flattened
+                .firstNotNullOfOrNull { (_, src) ->
+                    V8CrossSourceVerifier.normalizeHost(src.chapterUrl).takeIf(String::isNotBlank)
+                }
+                .orEmpty()
+            if (primaryChapterHost != null && altFirstChapterHost.isNotBlank() &&
+                V8CrossSourceVerifier.areLikelyMirrorSources(
+                    primaryHost = primaryChapterHost,
+                    altHost = altFirstChapterHost,
+                    primarySourceName = primarySourceName,
+                    altSourceName = alt.book.source.sourceName
+                )
+            ) {
+                return@mapNotNull null
+            }
+            val normalizedAltChapKey = altFirstChapterHost.takeIf { it.isNotBlank() }
+                ?.let { V8CrossSourceVerifier.hostCoreStem(it).takeIf { st -> st.length >= 4 } ?: it }
+            if (normalizedAltChapKey != null && !seenAltChapterHosts.add(normalizedAltChapKey)) {
+                return@mapNotNull null
+            }
+            val bySubtitle = LinkedHashMap<String, MutableList<SourceChapter>>(flattened.size)
+            val byOrdinal = LinkedHashMap<Int, MutableList<SourceChapter>>(flattened.size)
+            val byIndex = LinkedHashMap<Int, SourceChapter>(flattened.size)
+            val seenChapterUrls = HashSet<String>(flattened.size)
+            var altCount = 0
+            flattened.forEach { (_, src) ->
+                if (!seenChapterUrls.add("${src.index}\u0000${src.chapterUrl}")) return@forEach
+                altCount += 1
                 val norm = chapterNormalizer.normalize(src.name)
-                val ord = canonical.ordinal ?: norm.ordinal
-                if (ord != null) byOrdinal.putIfAbsent(ord, src)
-                val key = canonical.key.ifBlank { norm.key }
-                if (key.length >= 2) byKey.putIfAbsent(key, src)
+                norm.ordinal?.let { ord ->
+                    byOrdinal.getOrPut(ord) { ArrayList(2) }.add(src)
+                }
+                val subKey = V8CrossSourceVerifier.extractSubtitleKey(src.name)
+                if (subKey.length >= 2) {
+                    bySubtitle.getOrPut(subKey) { ArrayList(2) }.add(src)
+                }
                 byIndex.putIfAbsent(src.index, src)
             }
-            Triple(alt, Triple(byOrdinal, byKey, byIndex), V8CrossSourceVerifier.normalizeHost(alt.book.source.sourceUrl))
+            AltChapterIndex(
+                alt = alt,
+                altHost = V8CrossSourceVerifier.normalizeHost(alt.book.source.sourceUrl),
+                altChapterHost = altFirstChapterHost.ifBlank { V8CrossSourceVerifier.normalizeHost(alt.book.source.sourceUrl) },
+                altSize = maxOf(1, altCount),
+                bySubtitle = bySubtitle,
+                byOrdinal = byOrdinal,
+                byIndex = byIndex
+            )
         }
+        if (altChapterLookups.isEmpty()) return stabilizedMarks
         val updatesByIndex = LinkedHashMap<Int, V8ChapterMarkResult>()
+        val probedVerdicts = LinkedHashMap<Int, Pair<V8CrossSourceVerdictResult, String>>()
         val sourceKey = sourceLabel(resolved.book)
 
-        for (targetMark in borderlineTargets) {
-            val targetNorm = chapterNormalizer.normalize(targetMark.chapterTitle)
-            val matchedAlts = altChapterLookups
-                .asSequence()
-                .mapNotNull { (altBook, maps, altHost) ->
-                    val (byOrdinal, byKey, byIndex) = maps
-                    val byNumMatch = targetNorm.ordinal?.let { ord -> byOrdinal[ord] }
-                    val byKeyMatch = if (byNumMatch == null && targetNorm.key.length >= 2) byKey[targetNorm.key] else null
-                    val matchPair = when {
-                        byNumMatch != null -> byNumMatch to true
-                        byKeyMatch != null -> byKeyMatch to true
-                        else -> {
-                            val rawMatch = byIndex[targetMark.chapterIndex] ?: return@mapNotNull null
-                            val altNorm = chapterNormalizer.normalize(rawMatch.name)
-                            val aligned = when {
-                                targetNorm.ordinal != null && altNorm.ordinal != null ->
-                                    targetNorm.ordinal == altNorm.ordinal
-                                targetNorm.key.length >= 2 && altNorm.key.length >= 2 ->
-                                    targetNorm.key == altNorm.key
-                                else -> false
+        fun pickClosestByRelativePosition(
+            candidates: List<SourceChapter>,
+            targetIndex: Int,
+            altSize: Int
+        ): SourceChapter {
+            if (candidates.size == 1) return candidates.first()
+            val targetRel = targetIndex.toDouble() / primarySize.toDouble()
+            return candidates.minBy { cand ->
+                abs((cand.index.toDouble() / altSize.toDouble()) - targetRel)
+            }
+        }
+
+        data class ProbeOutcome(
+            val targetMark: V8ChapterMarkResult,
+            val effectiveVerdict: V8CrossSourceVerdictResult,
+            val allowGenuineRescue: Boolean,
+            val allowWrongUpgrade: Boolean,
+            val primaryRaw: String
+        )
+
+        val probeOutcomes = coroutineScope {
+            val probeSemaphore = Semaphore(V8_CROSS_SOURCE_PROBE_CONCURRENCY)
+            probeTargets.map { targetMark ->
+                async {
+                    probeSemaphore.withPermit {
+                        val targetNorm = chapterNormalizer.normalize(targetMark.chapterTitle)
+                        val targetSub = V8CrossSourceVerifier.extractSubtitleKey(targetMark.chapterTitle)
+                        val targetRel = targetMark.chapterIndex.toDouble() / primarySize.toDouble()
+                        val seenPerTargetChHosts = HashSet<String>()
+                        val seenPerTargetChStems = HashSet<String>()
+                        val matchedAlts = altChapterLookups
+                            .asSequence()
+                            .mapNotNull { lookup ->
+                                val subtitleMatches = if (targetSub.length >= 2) lookup.bySubtitle[targetSub].orEmpty() else emptyList()
+                                val matchPair = when {
+                                    subtitleMatches.isNotEmpty() -> {
+                                        pickClosestByRelativePosition(subtitleMatches, targetMark.chapterIndex, lookup.altSize) to true
+                                    }
+                                    targetNorm.ordinal != null && !lookup.byOrdinal[targetNorm.ordinal].isNullOrEmpty() -> {
+                                        val ordMatches = lookup.byOrdinal.getValue(targetNorm.ordinal!!)
+                                        val sameSub = if (targetSub.length >= 2) {
+                                            ordMatches.filter { src ->
+                                                val altSub = V8CrossSourceVerifier.extractSubtitleKey(src.name)
+                                                altSub.length >= 2 && (altSub == targetSub || altSub.contains(targetSub) || targetSub.contains(altSub))
+                                            }
+                                        } else {
+                                            emptyList()
+                                        }
+                                        if (sameSub.isNotEmpty()) {
+                                            pickClosestByRelativePosition(sameSub, targetMark.chapterIndex, lookup.altSize) to true
+                                        } else {
+                                            val cand = pickClosestByRelativePosition(ordMatches, targetMark.chapterIndex, lookup.altSize)
+                                            val altSub = V8CrossSourceVerifier.extractSubtitleKey(cand.name)
+                                            val relDiff = abs((cand.index.toDouble() / lookup.altSize.toDouble()) - targetRel)
+                                            val subtitlesConflict = targetSub.length >= 2 &&
+                                                altSub.length >= 2 &&
+                                                altSub != targetSub &&
+                                                !altSub.contains(targetSub) &&
+                                                !targetSub.contains(altSub)
+                                            val aligned = if (ordMatches.size == 1) {
+                                                !subtitlesConflict || relDiff <= 0.12
+                                            } else {
+                                                !subtitlesConflict && relDiff <= 0.08
+                                            }
+                                            cand to aligned
+                                        }
+                                    }
+                                    else -> {
+                                        val rawMatch = lookup.byIndex[targetMark.chapterIndex] ?: return@mapNotNull null
+                                        val altNorm = chapterNormalizer.normalize(rawMatch.name)
+                                        val altSub = V8CrossSourceVerifier.extractSubtitleKey(rawMatch.name)
+                                        val subtitlesConflict = targetSub.length >= 2 &&
+                                            altSub.length >= 2 &&
+                                            altSub != targetSub &&
+                                            !altSub.contains(targetSub) &&
+                                            !targetSub.contains(altSub)
+                                        val aligned = when {
+                                            targetSub.length >= 2 && altSub.length >= 2 && altSub == targetSub -> true
+                                            !subtitlesConflict &&
+                                                targetNorm.ordinal != null &&
+                                                altNorm.ordinal != null &&
+                                                targetNorm.ordinal == altNorm.ordinal &&
+                                                lookup.byOrdinal[targetNorm.ordinal!!]?.size == 1 -> true
+                                            else -> false
+                                        }
+                                        rawMatch to aligned
+                                    }
+                                }
+                                val altChapterUrlNorm = matchPair.first.chapterUrl.substringBefore('#').trim().trimEnd('/')
+                                if (altChapterUrlNorm in primaryChapterUrlSet) return@mapNotNull null
+                                val altChHost = V8CrossSourceVerifier.normalizeHost(matchPair.first.chapterUrl)
+                                    .ifBlank { lookup.altChapterHost }
+                                if (primaryChapterHost != null && altChHost.isNotBlank() &&
+                                    V8CrossSourceVerifier.areLikelyMirrorSources(
+                                        primaryHost = primaryChapterHost,
+                                        altHost = altChHost,
+                                        primarySourceName = primarySourceName,
+                                        altSourceName = lookup.alt.book.source.sourceName
+                                    )
+                                ) {
+                                    return@mapNotNull null
+                                }
+                                Triple(lookup.altHost, lookup.alt, matchPair)
                             }
-                            rawMatch to aligned
-                        }
-                    }
-                    Triple(altHost, altBook, matchPair)
-                }
-                .sortedByDescending { (_, _, matchPair) -> if (matchPair.second) 1 else 0 }
-                .distinctBy { (host, _, _) -> host }
-                .take(V8_CROSS_SOURCE_MAX_ALTS_PER_CHAPTER)
-                .toList()
-            if (matchedAlts.isEmpty()) continue
+                            .sortedByDescending { (_, _, matchPair) -> if (matchPair.second) 1 else 0 }
+                            .distinctBy { (host, _, _) -> host }
+                            .filter { (_, altBook, matchPair) ->
+                                val altChHost = V8CrossSourceVerifier.normalizeHost(matchPair.first.chapterUrl)
+                                    .ifBlank { V8CrossSourceVerifier.normalizeHost(altBook.book.source.sourceUrl) }
+                                val altChStem = V8CrossSourceVerifier.hostCoreStem(altChHost)
+                                (altChHost.isBlank() || seenPerTargetChHosts.add(altChHost)) &&
+                                    (altChStem.length < 4 || seenPerTargetChStems.add(altChStem))
+                            }
+                            .take(V8_CROSS_SOURCE_MAX_ALTS_PER_CHAPTER)
+                            .toList()
+                        if (matchedAlts.isEmpty()) return@withPermit null
 
-            val verdictAndAlignment = try {
-                withTimeoutOrNull(V8_CROSS_SOURCE_TIMEOUT_MS) {
-                    val primaryRaw = cachedInputs.firstOrNull { it.index == targetMark.chapterIndex }
-                        ?.content?.takeIf { it.isNotBlank() }
-                        ?: cachedRawByIndex[targetMark.chapterIndex]?.rawContent?.takeIf { it.isNotBlank() }
-                        ?: run {
-                            val pos = sourceChapters.indexOfFirst { it.index == targetMark.chapterIndex }
-                            if (pos >= 0) fetchPrimaryRaw(pos) else ""
-                        }
-                    if (primaryRaw.isBlank()) return@withTimeoutOrNull null
+                        val isHighConfidenceWrong = targetMark.state == V8ChapterMarkState.WRONG &&
+                            targetMark.confidence >= V8_CROSS_SOURCE_BORDERLINE_CONFIDENCE
+                        val verdictAndAlignment = try {
+                            withTimeoutOrNull(V8_CROSS_SOURCE_TIMEOUT_MS) {
+                                val primaryRaw = rawTextForIndex(targetMark.chapterIndex)
+                                    ?: run {
+                                        val pos = sourceChapters.indexOfFirst { it.index == targetMark.chapterIndex }
+                                        if (pos >= 0) fetchPrimaryRaw(pos) else ""
+                                    }
+                                if (primaryRaw.isBlank()) return@withTimeoutOrNull null
 
-                    val allCandidates = ArrayList<V8CrossSourceCandidate>(matchedAlts.size)
-                    val alignedCandidates = ArrayList<V8CrossSourceCandidate>(matchedAlts.size)
-                    for ((_, altBook, matchPair) in matchedAlts) {
-                        val (altChapter, titleOrNumberAligned) = matchPair
-                        val altRaw = try {
-                            loadCleanContentWithTimeout(
-                                altChapter,
-                                V8_CROSS_SOURCE_PER_ALT_TIMEOUT_MS,
-                                fingerprint = null,
-                                purpose = "v8_cross_source",
-                                expectedChapterTitle = altChapter.name
-                            )?.rawContent.orEmpty()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Throwable) {
-                            ""
-                        }
-                        if (altRaw.isNotBlank()) {
-                            val candidate = V8CrossSourceCandidate(
-                                sourceHost = altBook.book.source.sourceUrl,
-                                chapterTitle = altChapter.name,
-                                content = altRaw
-                            )
-                            allCandidates.add(candidate)
-                            if (titleOrNumberAligned) alignedCandidates.add(candidate)
-                        }
-                    }
-                    if (allCandidates.isEmpty()) return@withTimeoutOrNull null
+                                val fetchedPairs = coroutineScope {
+                                    matchedAlts.map { (_, altBook, matchPair) ->
+                                        async {
+                                            val (altChapter, titleOrNumberAligned) = matchPair
+                                            val altRaw = try {
+                                                loadCleanContentWithTimeout(
+                                                    altChapter,
+                                                    V8_CROSS_SOURCE_PER_ALT_TIMEOUT_MS,
+                                                    fingerprint = null,
+                                                    purpose = "v8_cross_source",
+                                                    expectedChapterTitle = altChapter.name
+                                                )?.rawContent.orEmpty()
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (_: Throwable) {
+                                                ""
+                                            }
+                                            if (altRaw.isBlank()) {
+                                                null
+                                            } else {
+                                                V8CrossSourceCandidate(
+                                                    sourceHost = altBook.book.source.sourceUrl,
+                                                    chapterTitle = altChapter.name,
+                                                    content = altRaw,
+                                                    sourceName = altBook.book.source.sourceName
+                                                ) to titleOrNumberAligned
+                                            }
+                                        }
+                                    }.awaitAll().filterNotNull()
+                                }
+                                if (fetchedPairs.isEmpty()) return@withTimeoutOrNull null
 
-                    val spliceOffset = targetMark.reasons.firstNotNullOfOrNull { line ->
-                        V8_CROSS_SOURCE_OFFSET_REGEX.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    }
-                    val allVerdict = V8CrossSourceVerifier.verify(
-                        primaryHost = resolved.book.source.sourceUrl,
-                        primaryTitle = targetMark.chapterTitle,
-                        primaryContent = primaryRaw,
-                        alternateCandidates = allCandidates,
-                        bookCastProfile = bookCastProfile,
-                        bookSalientProfile = bookSalientProfile,
-                        suspectSpliceOffset = spliceOffset
-                    )
-                    val allowWrongUpgrade = if (allVerdict.verdict == V8CrossSourceVerdict.CONFIRMED_WRONG) {
-                        alignedCandidates.isNotEmpty() && (
-                            alignedCandidates.size == allCandidates.size ||
-                                V8CrossSourceVerifier.verify(
+                                val allCandidates = fetchedPairs.map { it.first }
+                                val alignedCandidates = fetchedPairs.filter { it.second }.map { it.first }
+                                val spliceOffset = targetMark.reasons.firstNotNullOfOrNull { line ->
+                                    V8_CROSS_SOURCE_OFFSET_REGEX.find(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                                }
+                                val primaryFragmentRisk = targetMark.reasons.any { it.contains("fragmentSoup") }
+                                val allVerdict = V8CrossSourceVerifier.verify(
                                     primaryHost = resolved.book.source.sourceUrl,
                                     primaryTitle = targetMark.chapterTitle,
                                     primaryContent = primaryRaw,
-                                    alternateCandidates = alignedCandidates,
+                                    alternateCandidates = allCandidates,
                                     bookCastProfile = bookCastProfile,
                                     bookSalientProfile = bookSalientProfile,
-                                    suspectSpliceOffset = spliceOffset
-                                ).verdict == V8CrossSourceVerdict.CONFIRMED_WRONG
-                            )
-                    } else {
-                        false
+                                    suspectSpliceOffset = spliceOffset,
+                                    peerMedianLength = peerMedianLength,
+                                    primaryFragmentRisk = primaryFragmentRisk,
+                                    primarySourceName = primarySourceName
+                                )
+                                val alignedVerdict = if (alignedCandidates.isEmpty()) {
+                                    null
+                                } else if (alignedCandidates.size == allCandidates.size) {
+                                    allVerdict
+                                } else {
+                                    V8CrossSourceVerifier.verify(
+                                        primaryHost = resolved.book.source.sourceUrl,
+                                        primaryTitle = targetMark.chapterTitle,
+                                        primaryContent = primaryRaw,
+                                        alternateCandidates = alignedCandidates,
+                                        bookCastProfile = bookCastProfile,
+                                        bookSalientProfile = bookSalientProfile,
+                                        suspectSpliceOffset = spliceOffset,
+                                        peerMedianLength = peerMedianLength,
+                                        primaryFragmentRisk = primaryFragmentRisk,
+                                        primarySourceName = primarySourceName
+                                    )
+                                }
+                                val allowGenuineRescue = if (isHighConfidenceWrong) {
+                                    targetMark.chapterIndex in coherentNonSoupWrongSet &&
+                                        alignedVerdict?.verdict == V8CrossSourceVerdict.CONFIRMED_GENUINE
+                                } else {
+                                    allVerdict.verdict == V8CrossSourceVerdict.CONFIRMED_GENUINE
+                                }
+                                val allowWrongUpgrade = allVerdict.verdict == V8CrossSourceVerdict.CONFIRMED_WRONG &&
+                                    alignedVerdict?.verdict == V8CrossSourceVerdict.CONFIRMED_WRONG
+                                val effectiveVerdict = if (isHighConfidenceWrong && alignedVerdict != null) alignedVerdict else allVerdict
+                                Triple(effectiveVerdict, Pair(allowGenuineRescue, allowWrongUpgrade), primaryRaw)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return@withPermit null
+                        ProbeOutcome(
+                            targetMark = targetMark,
+                            effectiveVerdict = verdictAndAlignment.first,
+                            allowGenuineRescue = verdictAndAlignment.second.first,
+                            allowWrongUpgrade = verdictAndAlignment.second.second,
+                            primaryRaw = verdictAndAlignment.third
+                        )
                     }
-                    allVerdict to allowWrongUpgrade
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            val verdictResult = verdictAndAlignment.first
-            val allowWrongUpgrade = verdictAndAlignment.second
+            }.awaitAll().filterNotNull().sortedBy { it.targetMark.chapterIndex }
+        }
+
+        for (outcome in probeOutcomes) {
+            val targetMark = outcome.targetMark
+            val verdictResult = outcome.effectiveVerdict
+            val allowGenuineRescue = outcome.allowGenuineRescue
+            val allowWrongUpgrade = outcome.allowWrongUpgrade
+            val primaryRaw = outcome.primaryRaw
+            probedVerdicts[targetMark.chapterIndex] = verdictResult to primaryRaw
 
             AiBridgeTrace.event(
                 "source_catalog_v8_cross_source",
@@ -9352,6 +10100,7 @@ class SourceEngineReaderContentProvider internal constructor(
                     "chapterIndex" to targetMark.chapterIndex,
                     "fromState" to targetMark.state.name,
                     "verdict" to verdictResult.verdict.name,
+                    "alignedGenuine" to allowGenuineRescue,
                     "alignedWrong" to allowWrongUpgrade,
                     "alts" to verdictResult.pairedDifferentHostCount,
                     "wholeCos" to "%.3f".format(verdictResult.bestWholeSalientCos),
@@ -9362,13 +10111,13 @@ class SourceEngineReaderContentProvider internal constructor(
 
             when (verdictResult.verdict) {
                 V8CrossSourceVerdict.CONFIRMED_GENUINE -> {
-                    if (targetMark.state != V8ChapterMarkState.NORMAL) {
+                    if (allowGenuineRescue && targetMark.state != V8ChapterMarkState.NORMAL) {
                         updatesByIndex[targetMark.chapterIndex] = targetMark.copy(
                             state = V8ChapterMarkState.NORMAL,
                             confidence = maxOf(targetMark.confidence, 0.85),
                             suggestionState = V8NovelStateOutputType.NORMAL,
                             action = V8CleanAction.KEEP,
-                            reasons = (targetMark.reasons + "cross_source=CONFIRMED_GENUINE(${verdictResult.reason})").take(12)
+                            reasons = (targetMark.reasons.take(11) + "cross_source=CONFIRMED_GENUINE(${verdictResult.reason})")
                         )
                     }
                 }
@@ -9379,11 +10128,76 @@ class SourceEngineReaderContentProvider internal constructor(
                             confidence = maxOf(targetMark.confidence, 0.90),
                             suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
                             action = V8CleanAction.MARK_ONLY,
-                            reasons = (targetMark.reasons + "cross_source=CONFIRMED_WRONG(${verdictResult.reason})").take(12)
+                            reasons = (targetMark.reasons.take(11) + "cross_source=CONFIRMED_WRONG(${verdictResult.reason})")
                         )
                     }
                 }
                 V8CrossSourceVerdict.UNDECIDED -> Unit
+            }
+        }
+
+        // Propagate genuine consensus within uniform non-soup clusters (>=3 probed anchors, 100% CONFIRMED_GENUINE)
+        for (cluster in nonSoupClusters) {
+            if (cluster.size < V8_CROSS_SOURCE_CLUSTER_MIN_ANCHORS_FOR_PROPAGATION) continue
+            val clusterStart = cluster.first().chapterIndex
+            val clusterEnd = cluster.last().chapterIndex
+            val probedInSpan = probedVerdicts.entries.filter { (idx, _) -> idx in clusterStart..clusterEnd }
+            if (probedInSpan.size < V8_CROSS_SOURCE_CLUSTER_MIN_ANCHORS_FOR_PROPAGATION) continue
+            if (!probedInSpan.all { (idx, pair) ->
+                    pair.first.verdict == V8CrossSourceVerdict.CONFIRMED_GENUINE &&
+                        idx in updatesByIndex &&
+                        updatesByIndex[idx]?.state == V8ChapterMarkState.NORMAL
+                }
+            ) {
+                continue
+            }
+            val firstConfirmed = probedInSpan.minOf { it.key }
+            val lastConfirmed = probedInSpan.maxOf { it.key }
+            val anchors = ArrayList<V8CrossSourceClusterAnchor>(probedInSpan.size)
+            for ((idx, pair) in probedInSpan) {
+                val mark = stabilizedMarks.firstOrNull { it.chapterIndex == idx } ?: continue
+                anchors.add(V8CrossSourceVerifier.buildClusterAnchor(mark.chapterTitle, pair.second))
+            }
+            if (anchors.isEmpty()) continue
+            val expandedAnchors = anchors.toMutableList()
+            repeat(2) {
+                var addedInPass = 0
+                for (mark in stabilizedMarks) {
+                    if (mark.chapterIndex !in firstConfirmed..lastConfirmed) continue
+                    if (mark.chapterIndex in updatesByIndex) continue
+                    val eligible = (mark.state == V8ChapterMarkState.WRONG &&
+                        mark.chapterIndex in coherentNonSoupWrongSet) ||
+                        (isSuspectMark(mark) &&
+                            rawTextForIndex(mark.chapterIndex)?.let { raw ->
+                                V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                                    chapterTitle = mark.chapterTitle,
+                                    rawContent = raw,
+                                    reasons = mark.reasons,
+                                    bookCastProfile = bookCastProfile,
+                                    peerMedianLength = peerMedianLength
+                                )
+                            } == true)
+                    if (!eligible) continue
+                    val raw = rawTextForIndex(mark.chapterIndex) ?: continue
+                    if (V8CrossSourceVerifier.matchesConfirmedCluster(
+                            chapterTitle = mark.chapterTitle,
+                            rawContent = raw,
+                            anchors = expandedAnchors,
+                            peerMedianLength = peerMedianLength
+                        )
+                    ) {
+                        updatesByIndex[mark.chapterIndex] = mark.copy(
+                            state = V8ChapterMarkState.NORMAL,
+                            confidence = maxOf(mark.confidence, 0.82),
+                            suggestionState = V8NovelStateOutputType.NORMAL,
+                            action = V8CleanAction.KEEP,
+                            reasons = (mark.reasons.take(11) + "cross_source=CLUSTER_COHERENT_GENUINE")
+                        )
+                        expandedAnchors.add(V8CrossSourceVerifier.buildClusterAnchor(mark.chapterTitle, raw))
+                        addedInPass += 1
+                    }
+                }
+                if (addedInPass == 0) return@repeat
             }
         }
 
@@ -9442,7 +10256,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private fun v8ValidationAnalysisPositions(
         plan: V8ValidationPlan,
         sourceChapters: List<SourceChapter>,
-        targetIndexes: Set<Int>
+        targetIndexes: Set<Int>,
+        futureNeighborCount: Int = V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS
     ): List<Int> {
         if (sourceChapters.isEmpty() || targetIndexes.isEmpty()) return emptyList()
         val selected = LinkedHashSet<Int>()
@@ -9452,9 +10267,11 @@ class SourceEngineReaderContentProvider internal constructor(
             val previousStart = (position - V8_VALIDATION_REFERENCE_NEIGHBOR_CHAPTERS).coerceAtLeast(0)
             for (previous in previousStart until position) selected.add(previous)
             selected.add(position)
-            for (future in 1..V8_VALIDATION_FUTURE_NEIGHBOR_CHAPTERS) {
-                val futurePosition = position + future
-                if (futurePosition in sourceChapters.indices) selected.add(futurePosition)
+            if (futureNeighborCount > 0) {
+                for (future in 1..futureNeighborCount) {
+                    val futurePosition = position + future
+                    if (futurePosition in sourceChapters.indices) selected.add(futurePosition)
+                }
             }
         }
         return selected.filter { position -> position in sourceChapters.indices }.sorted()
@@ -12109,11 +12926,13 @@ class SourceEngineReaderContentProvider internal constructor(
                     chapters.map { chapter ->
                         async {
                             semaphore.withPermit {
-                                loadCleanContentWithTimeout(
-                                    chapter,
-                                    FINGERPRINT_CONTENT_TIMEOUT_MS,
-                                    fingerprint = null
-                                )?.takeIf { content -> isReadableContent(content) }?.cleanedContent
+                                loadSharedV8ProbeContentWithTimeout(
+                                    chapter = chapter,
+                                    resolved = resolved,
+                                    fingerprint = null,
+                                    timeoutMs = FINGERPRINT_CONTENT_TIMEOUT_MS,
+                                    purpose = "fingerprint"
+                                ).readableCleanedContent
                             }
                         }
                     }.awaitAll().filterNotNull()
@@ -13029,7 +13848,15 @@ class SourceEngineReaderContentProvider internal constructor(
 
     private data class V8ProbeContent(
         val rawContent: String = "",
-        val qualitySignal: V8ContentQualitySignal? = null
+        val qualitySignal: V8ContentQualitySignal? = null,
+        val readableCleanedContent: String? = null
+    ) {
+        fun estimatedChars(): Int = rawContent.length + (readableCleanedContent?.length ?: 0)
+    }
+
+    private data class V8CachedProbeEntry(
+        val probe: V8ProbeContent,
+        val cachedAtMs: Long
     )
 
     private data class V8ValidationEpoch(
@@ -13233,12 +14060,24 @@ class SourceEngineReaderContentProvider internal constructor(
         private const val V8_FULL_CATALOG_BATCH_SIZE = 16
         private const val V8_VALIDATION_CONTENT_TIMEOUT_MS = 15_000L
         private const val V8_VALIDATION_TOTAL_TIMEOUT_MS = 1_800_000L
-        private const val V8_CROSS_SOURCE_MAX_BORDERLINE_CHAPTERS = 2
+        private const val V8_CROSS_SOURCE_MAX_BORDERLINE_CHAPTERS = 4
+        private const val V8_CROSS_SOURCE_MAX_NON_SOUP_CLUSTER_PROBES = 12
+        private const val V8_CROSS_SOURCE_PROBE_CONCURRENCY = 3
+        private const val V8_CROSS_SOURCE_CLUSTER_GAP_CHAPTERS = 80
+        private const val V8_CROSS_SOURCE_CLUSTER_MIN_ANCHORS_FOR_PROPAGATION = 3
         private const val V8_CROSS_SOURCE_MAX_ALTS_PER_CHAPTER = 2
-        private const val V8_CROSS_SOURCE_TIMEOUT_MS = 5_500L
-        private const val V8_CROSS_SOURCE_PER_ALT_TIMEOUT_MS = 2_500L
+        private const val V8_CROSS_SOURCE_TIMEOUT_MS = 6_500L
+        private const val V8_CROSS_SOURCE_PER_ALT_TIMEOUT_MS = 3_000L
+        private const val V8_CROSS_SOURCE_ALT_SEARCH_SOURCES = 8
+        private const val V8_CROSS_SOURCE_ALT_SEARCH_TIMEOUT_MS = 5_000L
+        private const val V8_CROSS_SOURCE_ALT_RESOLVE_MAX = 2
+        private const val V8_CROSS_SOURCE_ALT_RESOLVE_TIMEOUT_MS = 10_000L
         private const val V8_CROSS_SOURCE_BOUNDARY_RADIUS = 3
         private const val V8_CROSS_SOURCE_BORDERLINE_CONFIDENCE = 0.90
+        private const val V8_PROBE_CACHE_MAX_ENTRIES = 192
+        private const val V8_PROBE_CACHE_MAX_CHARS = 4 * 1024 * 1024
+        private const val V8_PROBE_CACHE_TTL_MS = 5 * 60_000L
+        private const val V8_PROBE_PREFETCH_CONCURRENCY = 10
         private val V8_CROSS_SOURCE_OFFSET_REGEX = Regex("""\boffset=(\d+)\b""")
         private const val V8_MAINTENANCE_INITIAL_DELAY_MS = 30_000L
         private const val V8_MAINTENANCE_INTERVAL_MS = 15 * 60_000L

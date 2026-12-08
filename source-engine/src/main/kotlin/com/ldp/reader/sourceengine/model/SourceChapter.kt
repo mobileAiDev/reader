@@ -6,5 +6,6 @@ data class SourceChapter(
     val index: Int,
     val name: String,
     val chapterUrl: String,
-    val runtimeVariables: Map<String, String> = emptyMap()
+    val runtimeVariables: Map<String, String> = emptyMap(),
+    val nextChapterUrl: String = ""
 )

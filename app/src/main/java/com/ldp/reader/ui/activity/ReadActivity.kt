@@ -91,6 +91,7 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
     private var wrongAnalysisTarget = 0
     private var wrongAnalysisWrong = 0
     private var wrongAnalysisPhase: SourceEngineV8ScanPhase? = null
+    private var wrongAnalysisPercent: Int? = null
 
     /*****************view */
     private var mSettingDialog: ReadSettingPanel? = null
@@ -348,6 +349,7 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
             wrongAnalysisTarget = status.target
             wrongAnalysisWrong = status.wrong
             wrongAnalysisPhase = status.phase
+            wrongAnalysisPercent = status.progressPercent
             updateWrongChapterControl()
         }
         SourceEngineCatalogMarkRegistry.updates.observe(this) { update ->
@@ -1181,11 +1183,15 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
             processed = wrongAnalysisProcessed,
             target = wrongAnalysisTarget,
             wrong = wrongAnalysisWrong,
-            phase = wrongAnalysisPhase
+            phase = wrongAnalysisPhase,
+            progressPercent = wrongAnalysisPercent
         )
         binding!!.readLlWrongAnalysisLoading.visibility = if (uiState.showStatus) View.VISIBLE else View.GONE
         binding!!.readPbWrongAnalysis.visibility = if (uiState.showLoading) View.VISIBLE else View.GONE
         binding!!.readTvWrongAnalysisStatus.text = when {
+            uiState.statusPercent != null -> {
+                getString(uiState.statusTextRes, uiState.statusPercent)
+            }
             uiState.statusProcessed != null && uiState.statusTarget != null -> {
                 getString(uiState.statusTextRes, uiState.statusProcessed, uiState.statusTarget)
             }

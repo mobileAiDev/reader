@@ -59,9 +59,11 @@ internal object SourceEngineV8BgeModelProvider {
             modelFile = File(modelDir, MODEL_FILE),
             vocabFile = File(modelDir, VOCAB_FILE),
             maxTokens = BGE_MAX_TOKENS,
-            maxEmbeddingCacheEntries = 512,
+            maxEmbeddingCacheEntries = 2048,
             diskCacheDir = File(context.cacheDir, EMBEDDING_CACHE_DIR_NAME),
-            cacheNamespace = EMBEDDING_CACHE_DIR_NAME
+            cacheNamespace = EMBEDDING_CACHE_DIR_NAME,
+            intraOpNumThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            asyncDiskWrites = true
         )
     }
 
