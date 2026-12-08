@@ -185,7 +185,6 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
                         mKeyWordAdapter!!.clear()
                         mSearchAdapter!!.clear()
                         mMediaSearchAdapter!!.clear()
-                        mRvSearch!!.removeAllViews()
                         stopSearchLoadingProgress()
                         hideBookSearchProgressBar()
                     }
@@ -1016,7 +1015,6 @@ class SearchActivity : BaseActivity<ActivitySearchBinding>() {
         mKeyWordAdapter?.clear()
         mSearchAdapter?.clear()
         mMediaSearchAdapter?.clear()
-        mRvSearch?.removeAllViews()
         mRlRefresh?.visibility = View.GONE
         setSearchPanelsVisible(mEtInput?.text.isNullOrBlank())
         if (restartQuery != null) {

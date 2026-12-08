@@ -111,8 +111,10 @@ abstract class BaseListAdapter<T> : RecyclerView.Adapter<RecyclerView.ViewHolder
         notifyDataSetChanged()
     }
 
-    fun clear() {
+    open fun clear() {
+        if (mList.isEmpty()) return
         mList.clear()
+        notifyDataSetChanged()
     }
 
     fun interface OnItemClickListener {

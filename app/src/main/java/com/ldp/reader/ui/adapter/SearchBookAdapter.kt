@@ -55,4 +55,16 @@ class SearchBookAdapter : BaseListAdapter<BookSearchResult>() {
         if (preparing == preparingKeys) return
         submitBooks(mList.toList(), preparing)
     }
+
+    override fun refreshItems(list: List<BookSearchResult>) {
+        if (list.isEmpty()) {
+            preparingKeys = emptySet()
+        }
+        super.refreshItems(list)
+    }
+
+    override fun clear() {
+        preparingKeys = emptySet()
+        super.clear()
+    }
 }
