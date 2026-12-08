@@ -115,8 +115,9 @@ class V8ChapterQualityGate {
             metaLines = metaLines
         )
 
+        val rawFirstLine = lines.firstOrNull().orEmpty()
         val type = signalQualityType(chapter.contentQualitySignal, reasons)
-            ?: classifyChapter(normalizedTitle, cleanText, metrics, reasons)
+            ?: classifyChapter(normalizedTitle, cleanText, rawFirstLine, metrics, reasons)
         if (metrics.removedChars > 0 && type == V8ChapterQualityType.CLEAN_WITH_TRIM) {
             reasons.add("trimmed shell chars=${metrics.removedChars} lines=${metrics.removedLines}")
         }
@@ -145,6 +146,7 @@ class V8ChapterQualityGate {
     private fun classifyChapter(
         title: String,
         cleanText: String,
+        rawFirstLine: String,
         metrics: V8QualityMetrics,
         reasons: MutableList<String>
     ): V8ChapterQualityType {
@@ -160,6 +162,16 @@ class V8ChapterQualityGate {
 
         if (explicitNumberedBonus) {
             reasons.add("numbered chapter carries explicit non-story marker")
+            return V8ChapterQualityType.NON_STORY
+        }
+        val firstBodyLine = cleanText.lineSequence().firstOrNull()?.trim().orEmpty()
+        val bodyOpeningExplicitBonus = listOf(rawFirstLine, firstBodyLine).any { line ->
+            line.length in 4..40 &&
+                isNumberedChapterTitle(line) &&
+                explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(line) }
+        }
+        if (bodyOpeningExplicitBonus && !V8FragmentCoherenceAnalyzer.quickSoupRisk(title, cleanText).confirmed) {
+            reasons.add("body opening heading carries explicit non-story marker")
             return V8ChapterQualityType.NON_STORY
         }
         if (!numberedTitle && strongTitleMeta) {
@@ -331,29 +343,29 @@ class V8ChapterQualityGate {
 
     private fun normalizeRaw(value: String): String {
         return value
-            .replace(Regex("""(?is)<script\b.*?</script>"""), "\n")
-            .replace(Regex("""(?is)<style\b.*?</style>"""), "\n")
-            .replace(Regex("""<[^>]+>"""), "\n")
-            .replace(Regex("""(?i)&nbsp;|&ensp;|&emsp;|&#160;"""), " ")
-            .replace(Regex("""(?i)&amp;"""), "&")
-            .replace(Regex("""(?i)&lt;"""), "<")
-            .replace(Regex("""(?i)&gt;"""), ">")
+            .replace(htmlScriptPattern, "\n")
+            .replace(htmlStylePattern, "\n")
+            .replace(htmlTagPattern, "\n")
+            .replace(htmlSpaceEntityPattern, " ")
+            .replace(htmlAmpEntityPattern, "&")
+            .replace(htmlLtEntityPattern, "<")
+            .replace(htmlGtEntityPattern, ">")
             .replace('\u3000', ' ')
-            .replace(Regex("""[ \t\r]+"""), " ")
-            .replace(Regex("""\n{3,}"""), "\n\n")
+            .replace(horizontalWhitespacePattern, " ")
+            .replace(multiNewlinePattern, "\n\n")
             .trim()
     }
 
     private fun normalizeParagraphs(value: String): String {
         return value
-            .replace(Regex("""[ \t\r]+"""), " ")
-            .replace(Regex(""" *\n *"""), "\n")
-            .replace(Regex("""\n{3,}"""), "\n\n")
+            .replace(horizontalWhitespacePattern, " ")
+            .replace(lineSurroundingSpacesPattern, "\n")
+            .replace(multiNewlinePattern, "\n\n")
             .trim()
     }
 
     private fun cleanTitle(value: String): String {
-        return value.replace(Regex("""\s+"""), " ").trim()
+        return value.replace(whitespacePattern, " ").trim()
     }
 
     private data class LineSignals(
@@ -411,8 +423,20 @@ class V8ChapterQualityGate {
             Regex("""(?:本章未完，?请翻页|点击下一页继续阅读|上一章|下一章|返回目录|加入书架)""")
         )
 
+        private val htmlScriptPattern = Regex("""(?is)<script\b.*?</script>""")
+        private val htmlStylePattern = Regex("""(?is)<style\b.*?</style>""")
+        private val htmlTagPattern = Regex("""<[^>]+>""")
+        private val htmlSpaceEntityPattern = Regex("""(?i)&nbsp;|&ensp;|&emsp;|&#160;""")
+        private val htmlAmpEntityPattern = Regex("""(?i)&amp;""")
+        private val htmlLtEntityPattern = Regex("""(?i)&lt;""")
+        private val htmlGtEntityPattern = Regex("""(?i)&gt;""")
+        private val horizontalWhitespacePattern = Regex("""[ \t\r]+""")
+        private val lineSurroundingSpacesPattern = Regex(""" *\n *""")
+        private val multiNewlinePattern = Regex("""\n{3,}""")
+        private val whitespacePattern = Regex("""\s+""")
+
         private val numberedChapterTitlePattern =
-            Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万]+[章节回篇话节]|^\s*[0-9０-９]{1,5}\s*[.、]""")
+            Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万]+[章节回篇话节]|^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|、)""")
 
         private val explicitNumberedBonusPatterns = listOf(
             Regex("""[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说)\s*[】)）]"""),
@@ -420,7 +444,7 @@ class V8ChapterQualityGate {
         )
 
         private val strongNonStoryTitlePatterns = listOf(
-            Regex("""(?:番外|外篇|外传|特别篇|彩蛋|小剧场|主角档案|人物档案|角色档案|人物介绍|角色介绍|人物设定|作品相关|行会相关|国器信息|世界观|境界划分|等级划分|势力划分|势力分布|装备介绍|功法介绍|背景介绍|内容简介|转贴|作者的话|作者说|作者有话要说|上架感言|完本感言|完结感言|请假|请假条|休息一天|停更|更新说明|更新调整|完结说明|通知|公告|卷末总结|新书|新书发布|新书预告|推书|推一本书|推荐一本书|番外说明|中奖|抽奖|求票|求月票|致谢|写在最后|后记|前言|序言|自序|代序|题外话|致读者|写作计划|完结|写给书友|书友的一封信|茶话会)"""),
+            Regex("""(?:番外|外篇|外传|特别篇|彩蛋|小剧场|主角档案|人物档案|角色档案|人物介绍|角色介绍|人物设定|作品相关|行会相关|国器信息|世界观|境界划分|等级划分|势力划分|势力分布|装备介绍|功法介绍|背景介绍|内容简介|转贴|作者的话|作者说|作者有话要说|上架感言|完本感言|完结感言|请假|请假条|休息一天|停更|更新说明|更新调整|修改进度|修改说明|修文进度|修文说明|修订进度|修订说明|完结说明|通知|公告|卷末总结|新书|新书发布|新书预告|推书|推一本书|推荐一本书|番外说明|中奖|抽奖|求票|求月票|致谢|写在最后|后记|前言|序言|自序|代序|题外话|致读者|写作计划|完结|写给书友|书友的一封信|茶话会)"""),
             Regex("""(?:^|[\s：:、，,.\-【(（])(?:简介|感言|单章|推书)(?:$|[\s：:、，,.\-】)）])""")
         )
 
@@ -442,7 +466,7 @@ class V8ChapterQualityGate {
         }
 
         fun isAuthorNoteOrMetaChapter(title: String, body: String): Boolean {
-            val normalizedTitle = title.replace(Regex("""\s+"""), " ").trim()
+            val normalizedTitle = title.replace(whitespacePattern, " ").trim()
             val cleanBody = body.trim()
             val numbered = isNumberedChapterTitle(normalizedTitle)
             if (numbered && explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(normalizedTitle) }) {

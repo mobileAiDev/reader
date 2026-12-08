@@ -2,6 +2,15 @@ package com.ldp.reader.sourceengine.catalog
 
 object ChapterTitleCanonicalizer {
     fun canonicalizeKnownUpdateDecoration(title: String): String {
+        var end = title.length - 1
+        while (end >= 0 && title[end].isWhitespace()) {
+            end -= 1
+        }
+        if (end < 0) return title
+        val lastChar = title[end]
+        if (lastChar != '】' && lastChar != '〗' && lastChar != ']' && lastChar != '）' && lastChar != ')') {
+            return title
+        }
         val decoration = TRAILING_UPDATE_DECORATION.find(title) ?: return title
         return title.removeRange(decoration.range).trimEnd()
     }

@@ -346,7 +346,7 @@ class ReadViewModel : ViewModel() {
         }
     }
 
-    private fun publishCachedReadingCatalog(
+    private suspend fun publishCachedReadingCatalog(
         bookId: String?,
         collBookBean: CollBookBean,
         startedAt: Long
@@ -364,13 +364,16 @@ class ReadViewModel : ViewModel() {
             )
             return true
         }
-        val rawCachedChapters = BookContentProviderRouter.getCachedReadingCatalog(bookId, collBookBean)
-        val cachedChapters = sanitizeSourceEngineCatalogBoundary(
-            bookId = bookId,
-            collBookBean = collBookBean,
-            chapters = rawCachedChapters,
-            boundary = "session-cache"
-        )
+        val cachedChapters = withContext(Dispatchers.Default) {
+            val rawCachedChapters = BookContentProviderRouter.getCachedReadingCatalog(bookId, collBookBean)
+            sanitizeSourceEngineCatalogBoundary(
+                bookId = bookId,
+                collBookBean = collBookBean,
+                chapters = rawCachedChapters,
+                boundary = "session-cache"
+            )
+        }
+        if (!collBookBean.getBookChapters().isNullOrEmpty()) return true
         if (cachedChapters.isEmpty()) return false
         collBookBean.bookChapters = cachedChapters
         collBookBean.chaptersCount = cachedChapters.size

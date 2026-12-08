@@ -428,7 +428,7 @@ class V8BookCastProfile(
             val rawChapterHitsByText = ArrayList<Set<String>>(n)
 
             cleanedRefs.forEach { text ->
-                val frames = extractChapterFrames(text)
+                val frames = extractChapterFrames(text, filterSingleTextCohesion = false)
                 frames.forEach { (candidate, count) ->
                     frameChapterCounts[candidate] = (frameChapterCounts[candidate] ?: 0) + 1
                     frameTotalHits[candidate] = (frameTotalHits[candidate] ?: 0) + count
@@ -477,6 +477,7 @@ class V8BookCastProfile(
             }
 
             val minChapters = if (n >= 3) 2 else 1
+            val corpusMinCohesiveHits = if (n >= 3) COHESIVE_MIDDLE_MIN_HITS_CORPUS else COHESIVE_MIDDLE_MIN_HITS_SINGLE
             val keptCandidates = rawChapterCounts.keys.filter { candidate ->
                 val chHits = rawChapterCounts[candidate] ?: 0
                 val fh = frameTotalHits[candidate] ?: 0
@@ -484,7 +485,9 @@ class V8BookCastProfile(
                 if (isAlnumHandle(candidate)) {
                     chHits >= minChapters && (fh >= 2 || (candidate[0] in 'A'..'Z' && rh >= ALNUM_STANDALONE_MIN_HITS))
                 } else {
-                    chHits >= minChapters && (fh >= 2 || rh >= 3)
+                    chHits >= minChapters &&
+                        (fh >= 2 || rh >= 3) &&
+                        hasMiddleFunctionCohesion(candidate, cleanedRefs, rh, corpusMinCohesiveHits)
                 }
             }.sortedWith(
                 compareByDescending<String> { candidate -> rawChapterCounts[candidate] ?: 0 }
@@ -745,7 +748,10 @@ class V8BookCastProfile(
             return s
         }
 
-        private fun extractChapterFrames(text: String): Map<String, Int> {
+        private fun extractChapterFrames(
+            text: String,
+            filterSingleTextCohesion: Boolean = true
+        ): Map<String, Int> {
             val counts = LinkedHashMap<String, Int>()
             SUBJ_PATTERN.findAll(text).forEach { match ->
                 val cand = cleanCandidate(match.groupValues[1]) ?: return@forEach
@@ -773,6 +779,22 @@ class V8BookCastProfile(
                     ALNUM_VOC_PATTERN.findAll(line).forEach { match ->
                         val cand = cleanAlnumCandidate(match.groupValues[1]) ?: return@forEach
                         counts[cand] = (counts[cand] ?: 0) + 1
+                    }
+                }
+            }
+            if (filterSingleTextCohesion && counts.isNotEmpty()) {
+                val iterator = counts.entries.iterator()
+                while (iterator.hasNext()) {
+                    val cand = iterator.next().key
+                    if (requiresMiddleFunctionCohesion(cand) &&
+                        !hasMiddleFunctionCohesion(
+                            candidate = cand,
+                            texts = listOf(text),
+                            totalHits = countOccurrences(text, cand),
+                            minHits = COHESIVE_MIDDLE_MIN_HITS_SINGLE
+                        )
+                    ) {
+                        iterator.remove()
                     }
                 }
             }
@@ -862,7 +884,7 @@ class V8BookCastProfile(
             if (s.any { ch -> ch in HARD_STOP_CHARS }) {
                 val allowedMiddleFunction = s.length == 3 &&
                     s[0] in SURNAMES &&
-                    s[1] in MIDDLE_FUNCTION_CHARS &&
+                    (s[1] in MIDDLE_FUNCTION_CHARS || s[1] in COHESIVE_MIDDLE_FUNCTION_CHARS) &&
                     s[2] !in HARD_STOP_CHARS
                 if (!allowedMiddleFunction) return null
             }
@@ -917,7 +939,7 @@ class V8BookCastProfile(
             return false
         }
 
-        private fun countOccurrences(text: String, needle: String): Int {
+        internal fun countOccurrences(text: String, needle: String): Int {
             if (needle.isEmpty() || text.length < needle.length) return 0
             val alnum = isAlnumHandle(needle)
             var count = 0
@@ -932,6 +954,74 @@ class V8BookCastProfile(
                 fromIndex = end
             }
             return count
+        }
+
+        private fun requiresMiddleFunctionCohesion(s: String): Boolean {
+            return s.length == 3 &&
+                s[0] in SURNAMES &&
+                s[1] in COHESIVE_MIDDLE_FUNCTION_CHARS &&
+                s[2] !in HARD_STOP_CHARS
+        }
+
+        private fun isCjkChar(ch: Char): Boolean {
+            return ch in '\u4e00'..'\u9fff'
+        }
+
+        private fun countCjkPreceded(text: String, needle: String): Int {
+            if (needle.isEmpty() || text.length <= needle.length) return 0
+            var count = 0
+            var fromIndex = 1
+            while (true) {
+                val found = text.indexOf(needle, fromIndex)
+                if (found < 0) break
+                if (isCjkChar(text[found - 1])) {
+                    count += 1
+                }
+                fromIndex = found + 1
+            }
+            return count
+        }
+
+        private fun countCjkFollowed(text: String, needle: String): Int {
+            if (needle.isEmpty() || text.length <= needle.length) return 0
+            val maxStart = text.length - needle.length - 1
+            if (maxStart < 0) return 0
+            var count = 0
+            var fromIndex = 0
+            while (fromIndex <= maxStart) {
+                val found = text.indexOf(needle, fromIndex)
+                if (found < 0 || found > maxStart) break
+                if (isCjkChar(text[found + needle.length])) {
+                    count += 1
+                }
+                fromIndex = found + 1
+            }
+            return count
+        }
+
+        /**
+         * Distinguishes real 3-char names containing a high-frequency function middle character
+         * (e.g. X不Y / X为Y) from free grammatical phrases (e.g. 王不敢 / 陈为何) via bound-morpheme cohesion.
+         */
+        private fun hasMiddleFunctionCohesion(
+            candidate: String,
+            texts: List<String>,
+            totalHits: Int,
+            minHits: Int
+        ): Boolean {
+            if (!requiresMiddleFunctionCohesion(candidate)) return true
+            if (totalHits < minHits) return false
+            val xy = candidate.substring(0, 2)
+            val yz = candidate.substring(1, 3)
+            var cjkBeforeYz = 0
+            var cjkAfterXy = 0
+            texts.forEach { text ->
+                cjkBeforeYz += countCjkPreceded(text, yz)
+                cjkAfterXy += countCjkFollowed(text, xy)
+            }
+            if (cjkBeforeYz < totalHits || cjkAfterXy < totalHits) return false
+            return (totalHits.toDouble() / cjkBeforeYz.toDouble()) >= COHESIVE_MIDDLE_MIN_RATIO &&
+                (totalHits.toDouble() / cjkAfterXy.toDouble()) >= COHESIVE_MIDDLE_MIN_RATIO
         }
 
         fun isEmbeddedChapterHeadingLine(line: String, currentTitleOrdinal: Int?): Boolean {
@@ -986,6 +1076,26 @@ class V8BookCastProfile(
 
         internal fun extractCandidateNamesForCrossSource(text: String): Set<String> {
             return extractStrongEntityNames(text, minRawHits = 1)
+        }
+
+        internal fun extractRecurringFramedEntities(text: String, minFrameHits: Int = 2): Set<String> {
+            if (text.isBlank()) return emptySet()
+            val normalized = normalizeForScan(text)
+            val frames = extractChapterFrames(normalized)
+            val out = LinkedHashSet<String>()
+            frames.forEach { (cand, count) ->
+                if (cand.length in 2..4 &&
+                    count >= minFrameHits &&
+                    cand !in STOP_WORDS &&
+                    cand !in GENERIC_WORLD_NOUNS &&
+                    !isGenericRealmNoun(cand) &&
+                    !isGenericRealmHonorific(cand) &&
+                    (looksLikeName(cand, frameChapters = 1, frameHits = count) || cand.length in 2..3)
+                ) {
+                    out.add(cand)
+                }
+            }
+            return out
         }
 
         private fun normalizeForScan(raw: String): String {
@@ -1116,7 +1226,7 @@ class V8BookCastProfile(
         private val HARD_STOP_CHARS = setOf(
             '的', '了', '着', '过', '是', '在', '有', '和', '与', '及', '或', '也', '都', '就', '还', '又',
             '很', '更', '最', '这', '那', '哪', '个', '些', '么', '吗', '呢', '啊', '吧', '把', '被', '从',
-            '对', '为', '以', '而', '但', '却', '所', '其', '谁', '不', '我', '也', '你', '他', '她', '它',
+            '对', '为', '以', '而', '但', '却', '所', '其', '谁', '不', '我', '你', '他', '她', '它',
             '两', '几', '半', '每', '各', '怎'
         )
         private val QUESTION_HE_WORDS = setOf(
@@ -1132,6 +1242,10 @@ class V8BookCastProfile(
             "刷刷", "呵呵", "嘿嘿", "嘻嘻", "彤彤", "溜溜", "滋滋"
         )
         private val MIDDLE_FUNCTION_CHARS = setOf('之', '以', '亦', '若', '如')
+        private val COHESIVE_MIDDLE_FUNCTION_CHARS = setOf('不', '为', '其', '从', '与', '和', '有')
+        private const val COHESIVE_MIDDLE_MIN_RATIO = 0.60
+        private const val COHESIVE_MIDDLE_MIN_HITS_SINGLE = 2
+        private const val COHESIVE_MIDDLE_MIN_HITS_CORPUS = 3
         private val NUMERAL_CHARS = setOf('零', '〇', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿')
         private val MEASURE_CHARS = setOf(
             '个', '人', '名', '位', '道', '声', '次', '步', '天', '年', '日', '月', '时', '分', '秒',
@@ -1295,7 +1409,8 @@ class V8BookCastProfile(
             "扭头", "石板", "如此", "元素", "传音", "风暴", "提醒", "势力",
             "凌厉", "储物袋", "储物镯", "张口", "强行", "斟酌", "时机", "轰隆", "闻声", "沙哑",
             "封印", "心路", "钱袋", "枯骨", "金身",
-            "女士", "房东", "上去", "大骂", "郑重"
+            "女士", "房东", "上去", "大骂", "郑重",
+            "冷不防", "冷不丁"
         ) + QUESTION_HE_WORDS
 
         internal val V5_STOP_WORDS: Set<String>

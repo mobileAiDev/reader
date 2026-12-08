@@ -303,6 +303,54 @@ class V8FragmentCoherenceAnalyzerTest {
         assertFalse("short trailing author blurb must remain clean: $blurbRes", blurbRes.confirmed)
     }
 
+    @Test
+    fun detectsCompactUltraLateTailMultiBookSoupOnExtraLongChapterWhilePreservingCoherentEndings() {
+        val refs = ownReferenceChapters()
+        val cast = V8BookCastProfile.build(refs, "青灯行")
+        val world = V8WorldFingerprint.build(refs)
+        val salient = V8SalientNgramProfile.build(refs)
+
+        val coherentPrefixLines = (1..108).map { i ->
+            "顾南衣与沈听澜沿着青石长街勘查三江盟旧档，沿途核对黑水寨灵气波动记录(${i})。"
+        }
+        val compactMultiBookSoupTail = listOf(
+            "程咬金挥舞宣花斧站在校场边哈哈大笑，望着远方烟尘说道这一战定要大获全胜，陛下自有厚赏赐下。",
+            "白童惜盯着桌上的咖啡杯微微走神，陆先生轻声问道今晚是否还要加班处理财务报表以及并购条款。",
+            "周然收起飞剑纵身掠入迷雾幽谷，韩长老提醒众人前方禁制危机四伏切勿轻举妄动以免触动杀阵。",
+            "赵无极冷哼一声震碎金色符箓，对王腾说道区区残阵也想困住我等神宗传人，简直自寻死路罢了。",
+            "叶知秋推开便利店玻璃门买了一瓶苏打水，转身看见林小婉正站在地铁站台前挥手示意快上末班车。",
+            "陈北玄负手立于云海之巅俯瞰万城灯火，苏仙子淡淡问道百年之约是否还算数，莫要忘了当日誓言。",
+            "陈大勇启动火星殖民地第三号反应堆，刘博士皱眉看着传感器屏幕上的红灯闪烁不断，准备紧急停机。",
+            "张少游把玩着黑色玉简嘴角露出一抹笑意，李掌门沉声道此事绝不可泄露给外宗之人，否则后果难料。",
+            "孙天宇踩着银色滑板穿过霓虹夜市街巷，周老板笑着递来两串刚烤好的鱿鱼须招呼熟客先坐一会儿。"
+        )
+        val extraLongWithCompactSoup = coherentPrefixLines + compactMultiBookSoupTail
+        assertTrue(extraLongWithCompactSoup.joinToString("").length >= 4_500)
+
+        val res = analyzeLines(
+            "第701章 长章尾汤",
+            extraLongWithCompactSoup,
+            cast,
+            world,
+            salient,
+            peerMedianLength = 4_800
+        )
+        assertTrue("5000+ char chapter ending in 9-paragraph disjoint multi-book soup must confirm: $res", res.confirmed)
+
+        val normalExtraLong = coherentPrefixLines + (96..104).map { i ->
+            "顾南衣收起手中青铜古灯，对沈听澜说道今日三江盟卷宗已经全部厘清(${i})。"
+        }
+        val normalRes = analyzeLines(
+            "第702章 长章善终",
+            normalExtraLong,
+            cast,
+            world,
+            salient,
+            peerMedianLength = 4_800
+        )
+        assertFalse("coherent extra-long ending must stay clean: $normalRes", normalRes.confirmed)
+    }
+
     private fun analyzeLines(
         title: String,
         lines: List<String>,

@@ -113,11 +113,13 @@ internal object V8FragmentCoherenceAnalyzer {
 
         // Candidate start line indices:
         // (1) immediately after hard break, (2) prefix-skipped starts (>= 220 / >= 360 chars) for VIP previews ending on '。',
-        // (3) start=0 for whole-chapter soup, (4) late-tail window (~1200 CJK chars) on long chapters so Poisson stats stay unsaturated.
+        // (3) start=0 for whole-chapter soup, (4) late-tail window (~1200 CJK chars) on long chapters so Poisson stats stay unsaturated,
+        // (5) ultra-late-tail window (8..10 paragraphs) on extra-long chapters (>= 3800 chars) ending in a short multi-book soup suffix.
         data class CandidateStartMeta(
             val splitOffset: Int?,
             val hardBreak: Boolean,
-            val isLateTailSlice: Boolean = false
+            val isLateTailSlice: Boolean = false,
+            val isUltraLateTailSlice: Boolean = false
         )
         val candidateStarts = LinkedHashMap<Int, CandidateStartMeta>()
         if (hardBreakIdx != null && hardBreakOffset != null) {
@@ -170,8 +172,39 @@ internal object V8FragmentCoherenceAnalyzer {
                 )
             }
         }
+        var ultraLateStartIdx: Int? = null
+        if (cleanedBody.length >= ULTRA_LATE_TAIL_MIN_BODY_CHARS) {
+            var ultraIdx = lines.size
+            var keptCount = 0
+            var cjkSum = 0
+            var substantiveCount = 0
+            while (ultraIdx > 0 &&
+                keptCount < ULTRA_LATE_TAIL_MAX_PARAGRAPHS &&
+                (keptCount < ULTRA_LATE_TAIL_MIN_PARAGRAPHS ||
+                    cjkSum < ULTRA_LATE_TAIL_MIN_CJK_CHARS ||
+                    substantiveCount < ULTRA_LATE_TAIL_MIN_SUBSTANTIVE_PARAS)
+            ) {
+                ultraIdx -= 1
+                if (lines[ultraIdx].length >= MIN_PARAGRAPH_CHARS) {
+                    keptCount += 1
+                    val cjk = countCjk(lines[ultraIdx])
+                    cjkSum += cjk
+                    if (cjk >= LATE_TAIL_SUBSTANTIVE_LINE_CJK) {
+                        substantiveCount += 1
+                    }
+                }
+            }
+            if (ultraIdx > 0 &&
+                offsets[ultraIdx] > MAX_HARD_BREAK_OFFSET &&
+                keptCount >= ULTRA_LATE_TAIL_MIN_PARAGRAPHS &&
+                cjkSum >= ULTRA_LATE_TAIL_MIN_CJK_CHARS &&
+                substantiveCount >= ULTRA_LATE_TAIL_MIN_SUBSTANTIVE_PARAS
+            ) {
+                ultraLateStartIdx = ultraIdx
+            }
+        }
 
-        val evaluations = ArrayList<Pair<Boolean, V8FragmentSoupResult>>(candidateStarts.size)
+        val evaluations = ArrayList<Pair<Boolean, V8FragmentSoupResult>>(candidateStarts.size + 1)
         for ((startIdx, meta) in candidateStarts) {
             evaluateSlice(
                 lines = lines,
@@ -179,6 +212,7 @@ internal object V8FragmentCoherenceAnalyzer {
                 splitOffset = meta.splitOffset,
                 hardBreak = meta.hardBreak,
                 isLateTailSlice = meta.isLateTailSlice,
+                isUltraLateTailSlice = false,
                 hardBreakOffset = hardBreakOffset,
                 isPaginated = isPaginated,
                 castProfile = castProfile,
@@ -188,6 +222,24 @@ internal object V8FragmentCoherenceAnalyzer {
                 semanticSpace = semanticSpace,
                 lengthCliffRatio = lengthCliffRatio
             )?.let { res -> evaluations.add(meta.isLateTailSlice to res) }
+        }
+        if (ultraLateStartIdx != null) {
+            evaluateSlice(
+                lines = lines,
+                startLineIndex = ultraLateStartIdx,
+                splitOffset = offsets[ultraLateStartIdx],
+                hardBreak = false,
+                isLateTailSlice = false,
+                isUltraLateTailSlice = true,
+                hardBreakOffset = hardBreakOffset,
+                isPaginated = isPaginated,
+                castProfile = castProfile,
+                ownCastNames = ownCastNames,
+                worldFingerprint = worldFingerprint,
+                salientProfile = salientProfile,
+                semanticSpace = semanticSpace,
+                lengthCliffRatio = lengthCliffRatio
+            )?.let { res -> evaluations.add(true to res) }
         }
 
         if (evaluations.isEmpty()) {
@@ -394,6 +446,7 @@ internal object V8FragmentCoherenceAnalyzer {
         splitOffset: Int?,
         hardBreak: Boolean,
         isLateTailSlice: Boolean,
+        isUltraLateTailSlice: Boolean,
         hardBreakOffset: Int?,
         isPaginated: Boolean,
         castProfile: V8BookCastProfile?,
@@ -405,10 +458,12 @@ internal object V8FragmentCoherenceAnalyzer {
     ): V8FragmentSoupResult? {
         if (startLineIndex !in lines.indices) return null
         val tailLines = lines.subList(startLineIndex, lines.size).filter { line -> line.length >= MIN_PARAGRAPH_CHARS }
-        if (tailLines.size < MIN_TAIL_PARAGRAPHS) return null
+        val minRequiredParas = if (isUltraLateTailSlice) ULTRA_LATE_TAIL_MIN_PARAGRAPHS else MIN_TAIL_PARAGRAPHS
+        val minRequiredChars = if (isUltraLateTailSlice) ULTRA_LATE_TAIL_MIN_CJK_CHARS else MIN_TAIL_CHARS
+        if (tailLines.size < minRequiredParas) return null
 
         val tailText = tailLines.joinToString("")
-        if (tailText.length < MIN_TAIL_CHARS) return null
+        if (tailText.length < minRequiredChars) return null
 
         val statLines = if (isLateTailSlice) {
             selectStatLines(
@@ -649,6 +704,44 @@ internal object V8FragmentCoherenceAnalyzer {
             0.0
         }
 
+        if (isUltraLateTailSlice) {
+            val ultraLateConfirmed = statLines.size >= ULTRA_LATE_TAIL_MIN_PARAGRAPHS &&
+                adjPairs >= ULTRA_LATE_TAIL_MIN_ADJ_PAIRS &&
+                m.tailCjkChars >= ULTRA_LATE_TAIL_MIN_CJK_CHARS &&
+                ownCastParaCount == 0 &&
+                tailOwnCastScore == 0.0 &&
+                tailOwnWorldHits == 0 &&
+                multiParaForeignNames == 0 &&
+                distinctForeignNames >= ULTRA_LATE_TAIL_MIN_FOREIGN_NAMES &&
+                singletonNameRatio >= 0.85 &&
+                tailRepeatRatio <= 0.045 &&
+                tailRepeat3Ratio <= 0.008 &&
+                maxBigramParaRatio <= 0.25 &&
+                adjJumpRatio >= 0.78 &&
+                (tailSalient.rawCos < 0.14 || tailSalient.ratio < 0.45)
+            return V8FragmentSoupResult(
+                confirmed = ultraLateConfirmed,
+                suspect = false,
+                splitOffset = splitOffset,
+                hardBreak = false,
+                hardBreakOffset = hardBreakOffset,
+                tailRepeatRatio = tailRepeatRatio,
+                tailRepeat3Ratio = tailRepeat3Ratio,
+                maxBigramParaRatio = maxBigramParaRatio,
+                adjJumpRatio = adjJumpRatio,
+                distinctForeignNames = distinctForeignNames,
+                foreignNamesPer1k = foreignNamesPer1k,
+                singletonNameRatio = singletonNameRatio,
+                tailOwnCastScore = tailOwnCastScore,
+                tailOwnWorldHits = tailOwnWorldHits,
+                lengthCliffRatio = lengthCliffRatio,
+                intraWindowRefDrop = intraWindowRefDrop,
+                abruptEnding = abruptEnding,
+                maxForeignNameParaCount = maxForeignNameParaCount,
+                reasonSummary = if (ultraLateConfirmed) "soup_ultra_late_tail_incoherent" else "clean"
+            )
+        }
+
         if (isLateTailSlice) {
             val lateTailConfirmed = statLines.size >= LATE_TAIL_MIN_PARAGRAPHS &&
                 adjPairs >= 10 &&
@@ -848,4 +941,11 @@ internal object V8FragmentCoherenceAnalyzer {
     private const val LATE_TAIL_MIN_SUBSTANTIVE_PARAS = 13
     private const val LATE_TAIL_SUBSTANTIVE_LINE_CJK = 18
     private const val LATE_TAIL_MIN_PARAGRAPHS = 14
+    private const val ULTRA_LATE_TAIL_MIN_BODY_CHARS = 3_800
+    private const val ULTRA_LATE_TAIL_MIN_PARAGRAPHS = 8
+    private const val ULTRA_LATE_TAIL_MAX_PARAGRAPHS = 10
+    private const val ULTRA_LATE_TAIL_MIN_CJK_CHARS = 320
+    private const val ULTRA_LATE_TAIL_MIN_SUBSTANTIVE_PARAS = 6
+    private const val ULTRA_LATE_TAIL_MIN_ADJ_PAIRS = 6
+    private const val ULTRA_LATE_TAIL_MIN_FOREIGN_NAMES = 4
 }

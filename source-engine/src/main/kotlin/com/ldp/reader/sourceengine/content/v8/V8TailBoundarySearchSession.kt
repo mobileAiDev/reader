@@ -452,8 +452,8 @@ class V8TailBoundarySearchSession(
     private fun scheduleEarlierBlockExpansion(tailBracket: Bracket?): Boolean {
         updateEffectiveBudgetForPatchy()
         val tailLo = tailBracket?.verifiedLo ?: Int.MAX_VALUE
-        val earlierBad = marksByPos.entries
-            .filter { (pos, mark) -> pos < tailLo && isBadPos(pos) && !isTransparentNonStoryPos(pos) }
+        val allBad = marksByPos.entries
+            .filter { (pos, _) -> isBadPos(pos) && !isTransparentNonStoryPos(pos) }
             .map { (pos, _) -> pos }
             .sorted()
 
@@ -463,26 +463,33 @@ class V8TailBoundarySearchSession(
             .sorted()
 
         val additions = LinkedHashSet<Int>()
-        // Group disjoint earlier bad marks below tailLo (split by any intervening NORMAL mark or huge gap > 160)
+        // Group disjoint bad runs (split by any intervening NORMAL mark, or gap > 160 strictly before tailLo)
         val runs = ArrayList<MutableList<Int>>()
-        earlierBad.forEach { badPos ->
+        allBad.forEach { badPos ->
             val prevRun = runs.lastOrNull()
             val prevBad = prevRun?.lastOrNull()
             val interveningNormal = prevBad != null && sortedStoryNormal.any { it in (prevBad + 1) until badPos }
-            if (prevBad != null && !interveningNormal && badPos - prevBad <= 160) {
+            val gapAllowed = prevBad != null && (badPos >= tailLo || badPos - prevBad <= 160)
+            if (prevBad != null && !interveningNormal && gapAllowed) {
                 prevRun.add(badPos)
             } else {
                 runs.add(mutableListOf(badPos))
             }
         }
 
-        // Process most recent earlier block first
+        // Process most recent runs first; bounded interior runs refine both edges + narrow gaps,
+        // while runs at or above tailLo require a multi-chapter clean island so single interior holes do not blow probe budget.
+        val hasInternalCleanIslandAboveTailLo = sortedStoryNormal.any { n ->
+            n > tailLo && (isNormalPos(n - 1) || isNormalPos(n + 1))
+        }
         for (run in runs.asReversed()) {
             val leftBad = run.first()
             val rightBad = run.last()
-
-            // 1. Expand right edge of earlier block toward first NORMAL above rightBad
             val rightNormal = sortedStoryNormal.firstOrNull { it > rightBad }
+            if (leftBad >= tailLo && (rightNormal == null || !hasInternalCleanIslandAboveTailLo)) continue
+            val leftNormal = sortedStoryNormal.lastOrNull { it < leftBad }
+
+            // 1. Expand right edge of bad run toward first NORMAL above rightBad
             if (rightNormal != null) {
                 val gap = rightNormal - rightBad
                 if (gap > 1) {
@@ -502,8 +509,7 @@ class V8TailBoundarySearchSession(
                 }
             }
 
-            // 2. Expand left edge of earlier block toward highest NORMAL below leftBad (or backtrack)
-            val leftNormal = sortedStoryNormal.lastOrNull { it < leftBad }
+            // 2. Expand left edge of bad run toward highest NORMAL below leftBad (or backtrack if strictly earlier)
             if (leftNormal != null) {
                 if (leftBad - leftNormal > 1) {
                     val gap = leftBad - leftNormal
@@ -519,7 +525,7 @@ class V8TailBoundarySearchSession(
                     val guardPrev = (leftNormal - 1).coerceAtLeast(0)
                     if (guardPrev !in probedPositions) additions.add(guardPrev)
                 }
-            } else if (leftBad > 0) {
+            } else if (leftBad < tailLo && leftBad > 0) {
                 val step = patchyBackStep.coerceAtMost(leftBad)
                 var target = (leftBad - step).coerceAtLeast(0)
                 while (target in probedPositions && target > 0) {
@@ -529,13 +535,27 @@ class V8TailBoundarySearchSession(
                 patchyBackStep = (patchyBackStep * 2).coerceAtMost(chapters.size)
             }
 
-            // 3. Fill wide interior gaps (> 26 chapters) inside this earlier bad block so extrapolation is dense
-            if (rightBad - leftBad > PATCHY_INTERIOR_GAP_MAX) {
-                for (k in 0 until run.lastIndex) {
-                    val a = run[k]
-                    val b = run[k + 1]
-                    if (b - a > PATCHY_INTERIOR_GAP_MAX) {
-                        nearestUnprobedInOpenRange(a, b)?.let(additions::add)
+            // 3. For bounded interior runs (below a NORMAL mark), fill narrow gaps (2..6) inside short runs
+            //    that extrapolateInteriorBadBlocks (< 4 bad anchors) will not fill, and wide interior gaps (> 26).
+            if (rightNormal != null) {
+                if (run.size in 2..3) {
+                    for (k in 0 until run.lastIndex) {
+                        val a = run[k]
+                        val b = run[k + 1]
+                        if (b - a in 2..6) {
+                            for (p in (a + 1) until b) {
+                                if (p !in probedPositions && !isTransparentNonStoryPos(p)) additions.add(p)
+                            }
+                        }
+                    }
+                }
+                if (rightBad < tailLo && rightBad - leftBad > PATCHY_INTERIOR_GAP_MAX) {
+                    for (k in 0 until run.lastIndex) {
+                        val a = run[k]
+                        val b = run[k + 1]
+                        if (b - a > PATCHY_INTERIOR_GAP_MAX) {
+                            nearestUnprobedInOpenRange(a, b)?.let(additions::add)
+                        }
                     }
                 }
             }

@@ -1,0 +1,65 @@
+package com.ldp.reader.sourceengine.content.v8
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class V8ChapterQualityGateTest {
+    private val gate = V8ChapterQualityGate()
+
+    @Test
+    fun treatsCalendarDateLogsAndAuthorRevisionNoticesAsNonStoryWhileKeepingDotNumberedChapters() {
+        val revisionBody = (
+            "今天修改进度是496-519章，修正几处人物背景与前期伏笔，明天继续调整下一卷节奏。\n" +
+                "这段剧情里之前写得过于仓促，大家明天见！"
+            ).repeat(4)
+
+        val dateLog = gate.inspect(V8ChapterInput(10, "9.22修改进度", revisionBody))
+        assertEquals(V8ChapterQualityType.NON_STORY, dateLog.type)
+        assertFalse(dateLog.usableForStory)
+
+        val dateNotice = gate.inspect(V8ChapterInput(11, "10.1请假", revisionBody))
+        assertEquals(V8ChapterQualityType.NON_STORY, dateNotice.type)
+
+        val storyProse = "林渊推开石门走入大殿，袖中长剑微颤，与沈墨交换眼神后沿着古阶缓缓前行。\n".repeat(12)
+        val dotNumberedStory = gate.inspect(V8ChapterInput(12, "9. 青山旧事", storyProse))
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, dotNumberedStory.type)
+        assertTrue(dotNumberedStory.usableForStory)
+
+        val pauseNumberedStory = gate.inspect(V8ChapterInput(13, "9、夜探古刹", storyProse))
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, pauseNumberedStory.type)
+        assertTrue(pauseNumberedStory.usableForStory)
+    }
+
+    @Test
+    fun classifiesCleanBonusExtraWithBodyOpeningMarkerAsNonStoryButLeavesSoupPollutedBonusUsable() {
+        val cleanBonusBody = buildString {
+            append("第四十九章番外一排行榜风波\n")
+            repeat(12) { idx ->
+                append("肖奈端起茶杯望向窗外，愚公拿着名单大呼小叫地凑过来问到底怎么回事(${idx + 1})。\n")
+            }
+        }
+        val bonusResult = gate.inspect(V8ChapterInput(48, "第49章 尾声 (2)", cleanBonusBody))
+        assertEquals(V8ChapterQualityType.NON_STORY, bonusResult.type)
+        assertFalse(bonusResult.usableForStory)
+
+        val soupBonusBody = buildString {
+            append("第四十九章番外一排行榜风波\n")
+            append("程咬金挥舞宣花斧站在校场边哈哈大笑，望着远方烟尘说道这一战定要大获全胜，陛下自有厚赏。\n")
+            append("白童惜盯着桌上的咖啡杯微微走神，陆先生轻声问道今晚是否还要加班处理财务报表。\n")
+            append("周然收起飞剑纵身掠入迷雾幽谷，韩长老提醒众人前方禁制危机四伏切勿轻举妄动。\n")
+            append("艾莉丝按下舰桥总控台上的红色警报按钮，星舰外围防御护盾在陨石撞击下剧烈闪烁。\n")
+            append("赵无极冷哼一声震碎了漫天金色符箓，对王腾说道区区残阵也想困住我等神宗传人。\n")
+            append("叶知秋推开便利店玻璃门买了一瓶苏打水，转身看见林小婉正站在地铁站台前挥手。\n")
+            append("韩厉在炼丹房外静候地火慢慢熄灭，随即取出一枚碧绿丹药仔仔细细地放进玉瓶中。\n")
+            append("苏婉儿挽着竹篮走过青石小桥望向远山，耳边传来早市摊贩热情招揽过往行人的声音。\n")
+            append("陈北玄负手立于云海之巅俯瞰万城灯火，苏仙子淡淡问道百年之约是否还算数。\n")
+            append("安德鲁启动了火星殖民地第三号反应堆，刘博士皱眉看着传感器屏幕上的红灯闪烁。\n")
+            append("陆少游把玩着黑色玉简嘴角露出一抹笑意，李掌门沉声道此事绝不可泄露给外宗之人。\n")
+            append("王腾踩着金色祥云大喝一声镇压四方来敌，城头守军顿时爆发出震耳欲聋的欢呼声。\n")
+        }
+        val soupResult = gate.inspect(V8ChapterInput(49, "第50章 尾声 (3)", soupBonusBody))
+        assertTrue("Soup-polluted bonus heading chapter must stay usable so V8 catches soup: $soupResult", soupResult.usableForStory)
+    }
+}

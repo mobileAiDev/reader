@@ -765,7 +765,30 @@ class V8SourceChapterValidator(
             }
         }
 
-        for (pass in 1..2) {
+        fun recurringEntitiesFor(chapterIndex: Int, fullText: String): Set<String> {
+            return entitiesCache.getOrPut("$chapterIndex#R") {
+                V8BookCastProfile.extractRecurringFramedEntities(fullText, minFrameHits = 2)
+            }
+        }
+
+        fun sliceEntitiesUnion(
+            chapterIndex: Int,
+            tag: String,
+            slice: String,
+            fullText: String,
+            strongNames: Set<String>
+        ): Set<String> {
+            val recurringInSlice = recurringEntitiesFor(chapterIndex, fullText).filter { name ->
+                name in strongNames || V8BookCastProfile.countOccurrences(slice, name) >= 1
+            }
+            if (recurringInSlice.isEmpty()) return strongNames
+            return LinkedHashSet<String>(strongNames.size + recurringInSlice.size).apply {
+                addAll(strongNames)
+                addAll(recurringInSlice)
+            }
+        }
+
+        for (pass in 1..4) {
             val snapshot = marks.toList()
             var changedInPass = false
             for (i in snapshot.indices) {
@@ -775,6 +798,7 @@ class V8SourceChapterValidator(
                 if (mark.state != V8ChapterMarkState.WRONG && !isSuspectInconclusive) continue
                 if (mark.reasons.any {
                         it.contains("fragmentSoup") ||
+                            it.contains("fragmentTail=true") ||
                             it.contains("extrapolated") ||
                             it.contains("embeddedHeading") ||
                             it.contains("duplicate")
@@ -801,36 +825,50 @@ class V8SourceChapterValidator(
 
                 val prevMark = prevIdx?.let { snapshot[it] }
                 val nextMark = nextIdx?.let { snapshot[it] }
-                val prevTail = prevMark?.let { pm -> cleanedBody(pm.chapterIndex)?.takeLast(ENTITY_CONTINUITY_SLICE_CHARS) }
-                val nextHead = nextMark?.let { nm -> cleanedBody(nm.chapterIndex)?.take(ENTITY_CONTINUITY_SLICE_CHARS) }
+                val prevFull = prevMark?.let { pm -> cleanedBody(pm.chapterIndex) }
+                val nextFull = nextMark?.let { nm -> cleanedBody(nm.chapterIndex) }
+                val prevTail = prevFull?.takeLast(ENTITY_CONTINUITY_SLICE_CHARS)
+                val nextHead = nextFull?.take(ENTITY_CONTINUITY_SLICE_CHARS)
 
                 val rescued = when (typeName) {
                     V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT.name,
                     V8PsbmtType.POSSIBLE_TAIL_CLUSTER.name -> {
                         val curHead = curText.take(ENTITY_CONTINUITY_SLICE_CHARS)
                         val curTail = curText.takeLast(ENTITY_CONTINUITY_SLICE_CHARS)
-                        val curHeadNames = entitiesFor(mark.chapterIndex, "H", curHead)
-                        val curTailNames = entitiesFor(mark.chapterIndex, "T", curTail)
+                        val curHeadStrong = entitiesFor(mark.chapterIndex, "H", curHead)
+                        val curTailStrong = entitiesFor(mark.chapterIndex, "T", curTail)
+                        val curHeadNames = sliceEntitiesUnion(mark.chapterIndex, "H", curHead, curText, curHeadStrong)
+                        val curTailNames = sliceEntitiesUnion(mark.chapterIndex, "T", curTail, curText, curTailStrong)
 
-                        val prevNames = prevTail?.let { pt -> entitiesFor(prevMark.chapterIndex, "T", pt) }.orEmpty()
-                        val nextNames = nextHead?.let { nh -> entitiesFor(nextMark.chapterIndex, "H", nh) }.orEmpty()
-
-                        val prevBridge = if (prevTail != null) {
-                            sharedStrongEntityCount(prevTail, prevNames, curHead, curHeadNames)
+                        val prevStrong = prevTail?.let { pt -> entitiesFor(prevMark.chapterIndex, "T", pt) }.orEmpty()
+                        val nextStrong = nextHead?.let { nh -> entitiesFor(nextMark.chapterIndex, "H", nh) }.orEmpty()
+                        val prevNames = if (prevTail != null) {
+                            sliceEntitiesUnion(prevMark.chapterIndex, "T", prevTail, prevFull, prevStrong)
                         } else {
-                            0
+                            emptySet()
+                        }
+                        val nextNames = if (nextHead != null) {
+                            sliceEntitiesUnion(nextMark.chapterIndex, "H", nextHead, nextFull, nextStrong)
+                        } else {
+                            emptySet()
+                        }
+
+                        val (prevBridge, prevQualified) = if (prevTail != null) {
+                            bridgedEntityMatch(prevTail, prevStrong, prevNames, curHead, curHeadStrong, curHeadNames)
+                        } else {
+                            0 to false
                         }
                         val prevTailContinues = prevTail != null &&
-                            sharedStrongEntityCount(prevTail, prevNames, curTail, curTailNames) >= 1
-                        val nextBridge = if (nextHead != null) {
-                            sharedStrongEntityCount(curTail, curTailNames, nextHead, nextNames)
+                            bridgedEntityMatch(prevTail, prevStrong, prevNames, curTail, curTailStrong, curTailNames).first >= 1
+                        val (nextBridge, nextQualified) = if (nextHead != null) {
+                            bridgedEntityMatch(curTail, curTailStrong, curTailNames, nextHead, nextStrong, nextNames)
                         } else {
-                            0
+                            0 to false
                         }
 
-                        (prevBridge >= 2 && prevTailContinues) ||
-                            nextBridge >= 2 ||
-                            (prevBridge >= 1 && nextBridge >= 1)
+                        (prevBridge >= 2 && prevQualified && prevTailContinues) ||
+                            (nextBridge >= 2 && nextQualified) ||
+                            (prevBridge >= 1 && nextBridge >= 1 && (prevQualified || nextQualified))
                     }
 
                     V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT.name -> {
@@ -849,7 +887,63 @@ class V8SourceChapterValidator(
                             } else {
                                 0
                             }
-                            nextBridge >= 2 || prevBridge >= 2
+                            if (nextBridge >= 2 || prevBridge >= 2) {
+                                true
+                            } else {
+                                val repeatOk = suffixText.length >= 250 &&
+                                    v8RepeatedNgramRatio(suffixText) >= config.fragmentRepeatRatio
+                                if (!repeatOk) {
+                                    false
+                                } else {
+                                    val foreignLead = mark.reasons.firstNotNullOfOrNull { line ->
+                                        line.substringAfter("v8 foreignLead=", "").takeIf { it.isNotEmpty() }
+                                    }
+                                    val prefixText = curText.substring(0, offset)
+                                    val rescuedByPrevLead = if (
+                                        prevMark != null &&
+                                        prevFull != null &&
+                                        prevMark.reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }
+                                    ) {
+                                        val prevTitle = prevMark.chapterTitle
+                                        val candidateEntities = LinkedHashSet<String>().apply {
+                                            addAll(suffixNames)
+                                            addAll(entitiesFor(mark.chapterIndex, "F", curText))
+                                            addAll(entitiesFor(prevMark.chapterIndex, "F", prevFull))
+                                        }
+                                        val foreignLeadMatchedInPrev = foreignLead.isNullOrBlank() ||
+                                            V8BookCastProfile.countOccurrences(prevFull, foreignLead) >= 2 ||
+                                            prevTitle.contains(foreignLead)
+                                        candidateEntities.any { entity ->
+                                            entity.length >= 2 &&
+                                                V8BookCastProfile.countOccurrences(prefixText, entity) >= 2 &&
+                                                V8BookCastProfile.countOccurrences(suffixText, entity) >= 2 &&
+                                                (V8BookCastProfile.countOccurrences(prevFull, entity) >= 2 ||
+                                                    prevTitle.contains(entity)) &&
+                                                (foreignLeadMatchedInPrev || foreignLead == entity)
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    rescuedByPrevLead || (
+                                        nextMark != null &&
+                                            nextFull != null &&
+                                            !foreignLead.isNullOrBlank() &&
+                                            foreignLead.length >= 2 &&
+                                            nextMark.reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON } &&
+                                            V8BookCastProfile.countOccurrences(suffixText, foreignLead) >= 3 &&
+                                            V8BookCastProfile.countOccurrences(nextFull, foreignLead) >= 3 &&
+                                            (
+                                                V8BookCastProfile.countOccurrences(prefixText, foreignLead) >= 1 ||
+                                                    sharedStrongEntityCount(
+                                                        suffixText,
+                                                        suffixNames,
+                                                        nextFull,
+                                                        entitiesFor(nextMark.chapterIndex, "F", nextFull)
+                                                    ) >= 2
+                                                )
+                                        )
+                                }
+                            }
                         } else {
                             false
                         }
@@ -903,7 +997,7 @@ class V8SourceChapterValidator(
         targetText: String,
         targetNames: Set<String>
     ): Int {
-        if (sourceNames.isEmpty() || targetNames.isEmpty()) return 0
+        if (sourceNames.isEmpty() && targetNames.isEmpty()) return 0
         val union = LinkedHashSet<String>(sourceNames.size + targetNames.size)
         union.addAll(sourceNames)
         union.addAll(targetNames)
@@ -911,6 +1005,35 @@ class V8SourceChapterValidator(
             (name in sourceNames && (name in targetNames || targetText.contains(name))) ||
                 (name in targetNames && sourceText.contains(name))
         }
+    }
+
+    private fun bridgedEntityMatch(
+        sourceText: String,
+        sourceStrong: Set<String>,
+        sourceAll: Set<String>,
+        targetText: String,
+        targetStrong: Set<String>,
+        targetAll: Set<String>
+    ): Pair<Int, Boolean> {
+        if (sourceAll.isEmpty() && targetAll.isEmpty()) return 0 to false
+        val union = LinkedHashSet<String>(sourceAll.size + targetAll.size)
+        union.addAll(sourceAll)
+        union.addAll(targetAll)
+        var count = 0
+        var hasQualified = false
+        for (name in union) {
+            val bridged = (name in sourceAll && (name in targetAll || targetText.contains(name))) ||
+                (name in targetAll && sourceText.contains(name))
+            if (!bridged) continue
+            count += 1
+            if (!hasQualified) {
+                hasQualified = name in sourceStrong ||
+                    name in targetStrong ||
+                    (V8BookCastProfile.countOccurrences(sourceText, name) >= 2 &&
+                        V8BookCastProfile.countOccurrences(targetText, name) >= 2)
+            }
+        }
+        return count to hasQualified
     }
 
     private fun applyDualClusterTailRefinement(

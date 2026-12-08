@@ -1865,6 +1865,233 @@ class V8SourceChapterValidatorTest {
         )
     }
 
+    @Test
+    fun rescuesMultiChapterNonSurnameSidePovChainAndDominantCoLeadSplitWithoutRescuingRealSplice() {
+        val refs = (0..4).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章 主角主线", richCleanStory(idx))
+        }
+        val sidePovCh5 = buildString {
+            repeat(52) { idx ->
+                append("巴尔小镇机械厂内，弗兰克询问麦拓今日订单进展如何(${idx + 1})，麦拓笑着说道这批图纸正与巴勃罗核对。\n")
+            }
+        }
+        val sidePovCh6 = buildString {
+            repeat(52) { idx ->
+                append("石阳县车间外，弗兰克问道本地模具交期能赶上吗(${idx + 1})，麦拓叹道热处理排班紧张，弗兰克拍了拍麦拓笑着保证全力协调。\n")
+            }
+        }
+        // Ch7: clean chapter anchored to main cast whose opening exposition has NO dialogue verbs on 弗兰克/麦拓
+        val normalBridgeCh7 = buildString {
+            append("弗兰克和麦拓欢天喜地签完协议返程，这批定制夹具和机床零件成本比海外低了一大截，弗兰克与麦拓一路感叹产业链集聚效应。\n")
+            repeat(50) { idx ->
+                append("回到北境武馆后院，顾南衣与沈听澜对着三江盟账簿核对海外机床订单(${idx + 1})。\n")
+            }
+        }
+        // Ch8: real unrelated foreign chapter (zero shared entities) -> must stay WRONG
+        val foreignCh8 = buildString {
+            repeat(48) { idx ->
+                append("太空城指挥大厅内，克里斯汀娜激活跃迁引擎，机甲编队穿过陨石带前往猎户星域(${idx + 1})。\n")
+            }
+        }
+        // Ch9: clean own-cast chapter introducing secondary co-lead 赤霄将军 (2 occurrences in body + title, below bridge threshold 3)
+        // -> Ch10 has richCleanStory prefix + 赤霄将军 battle suffix -> PREFIX_SUFFIX_FOREIGN_TEXT rescued by entity continuity.
+        val ownCh9WithLead = richCleanStory(9) + "\n" +
+            "赤霄将军冷笑道今日必破三江盟山门。顾南衣对沈听澜说道此人不可小觑。赤霄将军沉声道明日再来讨教。\n"
+        val coLeadPrefix = richCleanStory(10).take(900) + "\n" +
+            "赤霄将军冷笑道今日谁敢出阵，顾南衣对沈听澜说道先守阵眼，赤霄将军盯着山门连挥战戟。\n"
+        val coLeadSuffix = buildString {
+            repeat(30) { idx ->
+                append("阵云裂开，赤霄将军沉声道今日必破孤城(${idx + 1})，守军将领冷笑道绝不后退半步，赤霄将军盯着城楼激战至天明。\n")
+            }
+        }
+        val genuineSplicePrefix = richCleanStory(11).take(900) + "\n" +
+            "顾南衣对沈听澜说道山门戒备不可松懈，赤霄将军沉声道暂且退兵整顿旧部。\n"
+        val genuineForeignSuffix = buildString {
+            repeat(30) { idx ->
+                append("艾莉丝推开摩天大楼落地窗，证券大盘一片飘红，华尔街投行经理凯文递来并购合同(${idx + 1})。\n")
+            }
+        }
+        val chapters = refs + listOf(
+            V8ChapterInput(5, "第6章 越洋订单", sidePovCh5),
+            V8ChapterInput(6, "第7章 前店后厂", sidePovCh6),
+            V8ChapterInput(7, "第8章 产业集群", normalBridgeCh7),
+            V8ChapterInput(8, "第9章 星海远航", foreignCh8),
+            V8ChapterInput(9, "第10章 赤霄将军", ownCh9WithLead),
+            V8ChapterInput(10, "第11章 困兽之斗", coLeadPrefix + coLeadSuffix),
+            V8ChapterInput(11, "第12章 异书拼接", genuineSplicePrefix + genuineForeignSuffix)
+        )
+        val semantic = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = referenceTexts.flatMap { txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+                fun vec(s: String): Map<String, Double> {
+                    return if (s.contains("顾南衣") || s.contains("沈听澜") || s.contains("三江盟")) {
+                        mapOf("own" to 0.96, "other" to 0.28)
+                    } else {
+                        mapOf("own" to 0.12, "other" to 0.992)
+                    }
+                }
+                val chIdx = windows.indices.map { 0 }.toIntArray()
+                val allWin = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = v8BuildIdf(allWin, config),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx
+                )
+            }
+        }
+        val result = V8SourceChapterValidator(semanticModel = semantic).validate(
+            V8SourceRunRequest(
+                title = "重工武馆",
+                author = "test",
+                sourceKey = "src-multi-pov",
+                chapters = chapters,
+                markableChapterIndexes = (5..11).toSet(),
+                contextChapterIndexes = (0..4).toSet()
+            )
+        )
+        val byIdx = result.marks.associateBy { it.chapterIndex }
+        assertEquals("Co-lead ch7 exposition bridge must be NORMAL: ${byIdx[7]}", V8ChapterMarkState.NORMAL, byIdx.getValue(7).state)
+        assertEquals("Hop 1 ch6 side-POV into ch7 must be NORMAL: ${byIdx[6]}", V8ChapterMarkState.NORMAL, byIdx.getValue(6).state)
+        assertEquals("Hop 2 ch5 side-POV chain into ch6 must be NORMAL: ${byIdx[5]}", V8ChapterMarkState.NORMAL, byIdx.getValue(5).state)
+        assertEquals("Real foreign chapter ch8 must stay WRONG: ${byIdx[8]}", V8ChapterMarkState.WRONG, byIdx.getValue(8).state)
+        assertEquals("ch9 must be NORMAL: ${byIdx[9]}", V8ChapterMarkState.NORMAL, byIdx.getValue(9).state)
+        assertEquals("Co-lead continuation ch10 across prefix/suffix must be NORMAL: ${byIdx[10]}", V8ChapterMarkState.NORMAL, byIdx.getValue(10).state)
+        assertEquals("Genuine foreign suffix splice ch11 must stay WRONG: ${byIdx[11]}", V8ChapterMarkState.WRONG, byIdx.getValue(11).state)
+    }
+
+    @Test
+    fun rescuesPrefixSuffixContinuationViaNextChapterDominantForeignLeadAndRejectsUnrelatedSplice() {
+        val refs = (0..4).map { idx -> V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(idx)) }
+
+        // Path 1: ch5 has clean prefix + 1 mention of 韩千绝, then long suffix starring 韩千绝.
+        // ch6 (OWN_CAST_CLEAN) has 0 mentions of 韩千绝 in first 900 chars, then >=3 mentions after char 950.
+        val ch5Prefix = richCleanStory(5).take(400) +
+            "\n探子急报黑水寨副首领韩千绝正率队赶往外城。\n" +
+            richCleanStory(5).drop(400).take(500)
+        val ch5Suffix = buildString {
+            repeat(28) { idx ->
+                append("青石巷伏击骤起，韩千绝沉声道休想走脱(${idx + 1})，刀光劈开雨幕逼得守卫节节败退。\n")
+            }
+        }
+        val ch6NextHeadNoLead = richCleanStory(6) + richCleanStory(6).take(250)
+        val ch6NextTailWithLead = "\n另一侧街道火光冲天，韩千绝皱眉盯着石墙，韩千绝低声喝令部众合围，韩千绝亲自压阵截断退路，顾南衣随后赶至。\n"
+
+        // Path 2: ch7 has 0 mentions of 慕容雪 in prefix, but >=2 shared entities (慕容雪 + 萧剑) with ch8 nextFull.
+        val ch7Prefix = richCleanStory(7).take(900)
+        val ch7Suffix = buildString {
+            repeat(28) { idx ->
+                append("北城驿馆外，慕容雪沉声道莫要多言(${idx + 1})，萧剑握紧剑柄站在台阶旁戒备四方。\n")
+            }
+        }
+        val ch8NextHeadNoLead = richCleanStory(8) + richCleanStory(8).take(250)
+        val ch8NextTailWithCorrob = "\n驿馆后院内，慕容雪沉声道局势已变，慕容雪与萧剑并肩退守长廊，慕容雪提醒萧剑，立刻发出暗号，顾南衣赶来接应。\n"
+
+        // Negative A: ch9 suffix has 段天涯, but ch10 (OWN_CAST_CLEAN) does NOT contain 段天涯 -> stays WRONG.
+        val ch9Prefix = richCleanStory(9).take(400) +
+            "\n段天涯的名字只在卷宗一角略过。\n" +
+            richCleanStory(9).drop(400).take(500)
+        val ch9Suffix = buildString {
+            repeat(28) { idx ->
+                append("摩天港湾霓虹闪烁，段天涯沉声道启动舱门(${idx + 1})，全息屏幕不断刷新星际航道坐标。\n")
+            }
+        }
+        val ch10OwnNoLead = richCleanStory(10)
+
+        // Negative B: ch11 suffix has 洛青云, and ch12 contains only 世界名词 三江盟 without protagonist (no OWN_CAST_CLEAN) -> stays WRONG.
+        val ch11Prefix = richCleanStory(11).take(400) +
+            "\n洛青云曾留下一封书信。\n" +
+            richCleanStory(11).drop(400).take(500)
+        val ch11Suffix = buildString {
+            repeat(28) { idx ->
+                append("海外码头风雪交加，洛青云沉声道准备登船(${idx + 1})，护卫连忙清点货箱数目。\n")
+            }
+        }
+        val ch12NoProtagOwnCast = buildString {
+            repeat(42) { idx ->
+                append("三江盟总舵议事厅内账册堆积(${idx + 1})，外门执事核对渡口货物往来记录后退出正厅，洛青云正站在门外等候消息。\n")
+            }
+        }
+
+        val chapters = refs + listOf(
+            V8ChapterInput(5, "第6章 巷战突袭", ch5Prefix + ch5Suffix),
+            V8ChapterInput(6, "第7章 后院合围", ch6NextHeadNoLead + ch6NextTailWithLead),
+            V8ChapterInput(7, "第8章 驿馆风云", ch7Prefix + ch7Suffix),
+            V8ChapterInput(8, "第9章 暗号相会", ch8NextHeadNoLead + ch8NextTailWithCorrob),
+            V8ChapterInput(9, "第10章 港湾幻境", ch9Prefix + ch9Suffix),
+            V8ChapterInput(10, "第11章 回归日常", ch10OwnNoLead),
+            V8ChapterInput(11, "第12章 码头夜行", ch11Prefix + ch11Suffix),
+            V8ChapterInput(12, "第13章 账册核对", ch12NoProtagOwnCast)
+        )
+
+        val semantic = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = referenceTexts.flatMap { txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+                fun vec(s: String): Map<String, Double> {
+                    return if (s.contains("顾南衣") || s.contains("沈听澜") || s.contains("三江盟")) {
+                        mapOf("own" to 0.96, "other" to 0.28)
+                    } else {
+                        mapOf("own" to 0.12, "other" to 0.992)
+                    }
+                }
+                val chIdx = windows.indices.map { 0 }.toIntArray()
+                val allWin = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = v8BuildIdf(allWin, config),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx
+                )
+            }
+        }
+
+        val result = V8SourceChapterValidator(semanticModel = semantic).validate(
+            V8SourceRunRequest(
+                title = "重工武馆",
+                author = "test",
+                sourceKey = "src-next-lead-rescue",
+                chapters = chapters,
+                markableChapterIndexes = (5..12).toSet(),
+                contextChapterIndexes = (0..4).toSet()
+            )
+        )
+        val byIdx = result.marks.associateBy { it.chapterIndex }
+        assertTrue(
+            "ch6 must carry OWN_CAST_CLEAN_REASON: ${byIdx.getValue(6).reasons}",
+            byIdx.getValue(6).reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }
+        )
+        assertEquals("ch5 rescued via next-chapter 韩千绝 + prefix>=1: ${byIdx[5]}", V8ChapterMarkState.NORMAL, byIdx.getValue(5).state)
+        assertTrue(
+            "ch8 must carry OWN_CAST_CLEAN_REASON: ${byIdx.getValue(8).reasons}",
+            byIdx.getValue(8).reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }
+        )
+        assertEquals("ch7 rescued via next-chapter 慕容雪 + 萧剑 shared>=2: ${byIdx[7]}", V8ChapterMarkState.NORMAL, byIdx.getValue(7).state)
+        assertEquals("ch9 unrelated 段天涯 must stay WRONG: ${byIdx[9]}", V8ChapterMarkState.WRONG, byIdx.getValue(9).state)
+        assertFalse(
+            "ch12 without protagonist must NOT carry OWN_CAST_CLEAN_REASON",
+            byIdx.getValue(12).reasons.any { it.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }
+        )
+        assertEquals("ch11 without OWN_CAST_CLEAN next chapter must stay WRONG: ${byIdx[11]}", V8ChapterMarkState.WRONG, byIdx.getValue(11).state)
+    }
+
     private fun richCleanStory(seed: Int): String {
         val locales = listOf("东廊石阶", "西厢茶案", "后圃井栏", "南轩竹榻", "前厅木桌", "偏屋药碾", "青砖天井", "松下石凳")
         val props = listOf("粗瓷碗", "铁算盘", "檀香盒", "朱漆匣", "绿萼梅", "竹青砚", "油纸帖", "麻绳捆")

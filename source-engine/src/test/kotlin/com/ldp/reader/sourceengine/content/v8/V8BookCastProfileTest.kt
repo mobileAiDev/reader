@@ -256,4 +256,38 @@ class V8BookCastProfileTest {
         assertTrue("expected realm title 元婴老祖 suppressed in $extracted", "元婴老祖" !in extracted)
         assertTrue("expected standalone realm 元婴 suppressed in $extracted", "元婴" !in extracted)
     }
+
+    @Test
+    fun cohesiveMiddleFunctionNamesAndRejectsFreePhrases() {
+        val noise = "众人心中都不敢大意，绝不能轻举妄动，只盼成为宗门栋梁，不知他为何迟疑，一身修为精纯无比。" +
+            "他们虽然不敢前行，却也不愿就此放弃，绝不能让对方成为隐患。"
+        val chapters = listOf(
+            "林为舟沉声道：「夜雾渐浓，诸位且随我巡视山门。」赵不疑点头说道，沈从安握紧长剑望向石阶。旁人冷不防问道：王不敢出手么？张不能独自离开？成为人杰难，陈为何苦笑？修为高又有何用。许不凡低声道了一句。$noise",
+            "林为舟笑道：「阵旗已稳，暂且歇息。」赵不疑微微一愣，沈从安起身拱手回应。有人冷不丁问道：王不敢再试？张不能留步？成为人上人太难，陈为何叹息？修为高便能肆意妄为？$noise",
+            "林为舟转身望着松林，赵不疑沉声道不可大意，沈从安随后赶到与林为舟并肩而立。张其明笑道此局可解。$noise",
+            "林为舟轻声道今夜风紧，赵不疑与沈从安仔细核对名录，张其明微微点头表示赞同。$noise"
+        ).map { it.repeat(2) }
+
+        val profile = V8BookCastProfile.build(chapters)
+        assertTrue(profile.reliable)
+        val extracted = profile.members.mapTo(HashSet()) { it.name }
+        assertTrue("expected cohesive 姓+为+X 林为舟 in $extracted", "林为舟" in extracted)
+        assertTrue("expected cohesive 姓+不+X 赵不疑 in $extracted", "赵不疑" in extracted)
+        assertTrue("expected cohesive 姓+从+X 沈从安 in $extracted", "沈从安" in extracted)
+        assertTrue("expected cohesive 姓+其+X 张其明 in $extracted", "张其明" in extracted)
+        assertFalse("expected non-cohesive phrase 王不敢 rejected in $extracted", "王不敢" in extracted)
+        assertFalse("expected non-cohesive phrase 张不能 rejected in $extracted", "张不能" in extracted)
+        assertFalse("expected non-cohesive phrase 成为人 rejected in $extracted", "成为人" in extracted)
+        assertFalse("expected non-cohesive phrase 陈为何 rejected in $extracted", "陈为何" in extracted)
+        assertFalse("expected non-cohesive phrase 修为高 rejected in $extracted", "修为高" in extracted)
+        assertFalse("expected bound adverb 冷不防 rejected in $extracted", "冷不防" in extracted)
+        assertFalse("expected bound adverb 冷不丁 rejected in $extracted", "冷不丁" in extracted)
+        assertFalse("expected single-occurrence 许不凡 rejected in $extracted", "许不凡" in extracted)
+
+        val singleText = "赵不疑冷笑道，赵不疑转身望向山门，许不凡低声道一句。王不敢上前，众人都不敢多言，谁也不敢轻举妄动。"
+        val singleNames = V8BookCastProfile.extractStrongEntityNames(singleText, minRawHits = 1)
+        assertTrue("expected cohesive single-text 赵不疑 in $singleNames", "赵不疑" in singleNames)
+        assertFalse("expected single-hit 许不凡 rejected in $singleNames", "许不凡" in singleNames)
+        assertFalse("expected non-cohesive 王不敢 rejected in $singleNames", "王不敢" in singleNames)
+    }
 }

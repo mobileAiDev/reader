@@ -74,12 +74,34 @@ object V8TailBoundarySelector {
     ): Boolean {
         val tailMarks = sorted.filter { mark -> mark.chapterIndex >= candidateIndex }
         if (tailMarks.isEmpty()) return false
+        val candidate = tailMarks.firstOrNull { mark -> mark.chapterIndex == candidateIndex }
+        if (candidate != null && candidate.isTailClusterSuspect()) {
+            val followingStory = tailMarks
+                .asSequence()
+                .drop(1)
+                .filter { mark -> mark.state != V8ChapterMarkState.NON_STORY }
+                .take(2)
+                .toList()
+            if (followingStory.size >= 2 &&
+                followingStory.all { mark -> mark.state == V8ChapterMarkState.NORMAL && !mark.hasDualTailHoleReason() }
+            ) {
+                return false
+            }
+        }
         val badCount = tailMarks.count { mark -> mark.isTailBoundaryRisk() }
         val markedBadRatio = badCount.toDouble() / tailMarks.size
         val nearObservedTail = lastIndex - candidateIndex + 1 <= NEAR_TAIL_CHAPTERS
         val minBadCount = if (nearObservedTail) MIN_NEAR_TAIL_BAD_MARKS else MIN_SUSTAINED_BAD_MARKS
         val minBadRatio = if (nearObservedTail) NEAR_TAIL_BAD_RATIO else SUSTAINED_BAD_RATIO
         return badCount >= minBadCount && markedBadRatio >= minBadRatio
+    }
+
+    private fun V8ChapterMarkResult.hasDualTailHoleReason(): Boolean {
+        return hasReason(DUAL_CAST_BAD_TAIL_REASON) ||
+            hasReason(DUAL_SEMANTIC_BAD_TAIL_REASON) ||
+            hasReason(DUAL_BIGRAM_BAD_TAIL_REASON) ||
+            hasReason(DUAL_SALIENT_BAD_TAIL_REASON) ||
+            hasReason(DUAL_CLIFF_SOUP_BAD_TAIL_REASON)
     }
 
     private fun V8ChapterMarkResult.downgradeIsolatedWrong(): V8ChapterMarkResult {

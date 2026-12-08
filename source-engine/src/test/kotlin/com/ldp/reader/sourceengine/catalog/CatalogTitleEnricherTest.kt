@@ -251,6 +251,54 @@ class CatalogTitleEnricherTest {
         assertEquals(0, result.upgradedCount)
     }
 
+    @Test
+    fun enrichesMegaCatalogAcrossSixSourcesFastAndMatchesTruncatedOrdinals() {
+        val fusion = ChapterListFusion()
+        val primaryChapters = (1..5_000).map { ordinal ->
+            val title = when (ordinal) {
+                420 -> "第四百二十章 融合..."
+                1888 -> "第一千八百八十八章 破境！【第三更！】"
+                else -> "第${ordinal}章 正常章节标题$ordinal"
+            }
+            chapter(sourceName = "primary", ordinal = ordinal, title = title)
+        }
+        val primaryCatalog = fusion.fuse(listOf(listOf(primaryChapters).flatten()))
+        val candidateCatalogs = (1..6).map { sourceIdx ->
+            val chapters = (1..5_000).map { ordinal ->
+                val title = when {
+                    ordinal == 420 -> "第四百二十章 融合成功！"
+                    else -> "第${ordinal}章 正常章节标题$ordinal"
+                }
+                chapter(sourceName = "cand-$sourceIdx", ordinal = ordinal, title = title)
+            }
+            fusion.fuse(listOf(chapters))
+        }
+
+        val enricher = CatalogTitleEnricher()
+        val startedAt = System.currentTimeMillis()
+        val result = enricher.enrich(primaryCatalog, candidateCatalogs)
+        val elapsedMs = System.currentTimeMillis() - startedAt
+
+        assertTrue("Expected mega-catalog enrich under 1000ms but took ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertEquals("第四百二十章 融合成功！", result.catalog.chapters[419].displayTitle)
+        assertEquals("第一千八百八十八章 破境！", result.catalog.chapters[1887].displayTitle)
+        assertEquals(2, result.upgradedCount)
+
+        // Zero-ellipsis mega catalog must skip candidate grouping completely.
+        val plainPrimary = fusion.fuse(
+            listOf(
+                (1..5_000).map { ordinal ->
+                    chapter(sourceName = "plain", ordinal = ordinal, title = "第${ordinal}章 普通章节$ordinal")
+                }
+            )
+        )
+        val plainStart = System.currentTimeMillis()
+        val plainResult = enricher.enrich(plainPrimary, candidateCatalogs)
+        val plainElapsedMs = System.currentTimeMillis() - plainStart
+        assertTrue("Expected zero-ellipsis mega-catalog enrich under 400ms but took ${plainElapsedMs}ms", plainElapsedMs < 400L)
+        assertEquals(0, plainResult.upgradedCount)
+    }
+
     private fun chapter(
         sourceName: String,
         ordinal: Int,

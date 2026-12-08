@@ -7303,12 +7303,12 @@ class SourceEngineReaderContentProvider internal constructor(
     ): ResolvedSourceBook? {
         verifiedBooksSnapshot(waterfall)
             .firstOrNull { resolved ->
-                resolved.hasReadableCatalogHead() && displayAnchorCatalogChapters(resolved).isNotEmpty()
+                resolved.hasReadableCatalogHead() && readableAnchorCatalogChapters(resolved).isNotEmpty()
             }
             ?.let { return it }
         cachedResolvedBook(waterfall, sourceBook)
             ?.takeIf { resolved ->
-                resolved.hasReadableCatalogHead() && displayAnchorCatalogChapters(resolved).isNotEmpty()
+                resolved.hasReadableCatalogHead() && readableAnchorCatalogChapters(resolved).isNotEmpty()
             }
             ?.let { return it }
         return synchronized(waterfall.resolvedBooks) {
@@ -7318,7 +7318,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 .thenByDescending { it.catalog.chapters.size }
                 .thenBy { sourcePriorityIndex(it.book.source, it.book.name) }
         ).firstOrNull { resolved ->
-            resolved.hasReadableCatalogHead() && displayAnchorCatalogChapters(resolved).isNotEmpty()
+            resolved.hasReadableCatalogHead() && readableAnchorCatalogChapters(resolved).isNotEmpty()
         }
     }
 

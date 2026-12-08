@@ -452,6 +452,25 @@ class V8TailBoundarySelectorTest {
         assertEquals(V8ChapterMarkState.NORMAL, stableLonger.single { it.chapterIndex == 9 }.state)
     }
 
+    @Test
+    fun keepsPreTailIsolatedSuspectInconclusiveBeforeConsecutiveNormalsAndStartsTailAtRealWrongRun() {
+        val marks = (75..86).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            listOf(
+                tailClusterSuspect(87),
+                mark(88, V8ChapterMarkState.NORMAL),
+                mark(89, V8ChapterMarkState.NORMAL),
+                mark(90, V8ChapterMarkState.NORMAL),
+                mark(91, V8ChapterMarkState.NORMAL)
+            ) +
+            (100..115).map { idx -> mark(idx, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true")) }
+
+        val stable = V8TailBoundarySelector.stabilize(marks)
+
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, stable.single { it.chapterIndex == 87 }.state)
+        assertEquals(101, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+        assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 100 }.state)
+    }
+
     private fun genericInconclusive(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,

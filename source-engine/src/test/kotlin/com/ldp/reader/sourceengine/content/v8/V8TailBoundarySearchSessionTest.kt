@@ -279,6 +279,36 @@ class V8TailBoundarySearchSessionTest {
         assertTrue("expected trailing gap before 489(W) to be probed (487 or 488), probed=$probed", 487 in probed || 488 in probed)
     }
 
+    @Test
+    fun refinesAllDisjointRunsAndNarrowGapsAboveVerifiedLoWithinBoundedBudget() {
+        val total = 304
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(index = idx, title = "第${idx + 1}章") }
+        val cachedBad = setOf(274, 292, 295, 297, 299, 300, 301, 302, 303)
+        val cachedNormal = setOf(91, 156, 205, 225, 226, 238, 257, 258, 264, 265, 266, 267, 268, 269, 270, 271, 273, 276, 277, 278, 280, 288, 298)
+        val cachedMarks = cachedBad.map { idx -> mark(idx, V8ChapterMarkState.WRONG) } +
+            cachedNormal.map { idx -> mark(idx, V8ChapterMarkState.NORMAL) }
+        val session = V8TailBoundarySearchSession(
+            chapters = chapters,
+            cachedTargetIndexes = cachedBad + cachedNormal,
+            cachedMarks = cachedMarks,
+            batchSize = 16
+        )
+
+        val newlyProbed = LinkedHashSet<Int>()
+        var guard = 0
+        while (!session.isDone && guard++ < 20) {
+            val batch = session.nextBatch() ?: break
+            newlyProbed.addAll(batch.targetIndexes)
+            val batchMarks = batch.targetIndexes.map { idx ->
+                mark(idx, if (idx >= 290 && idx != 298) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL)
+            }
+            session.acceptBatch(batch.targetIndexes, batchMarks)
+        }
+
+        assertTrue("expected edge & interior gaps 289, 290, 291, 293, 294, 296 to be probed, got $newlyProbed",
+            newlyProbed.containsAll(listOf(289, 290, 291, 293, 294, 296)))
+    }
+
     private fun mark(
         index: Int,
         state: V8ChapterMarkState,
