@@ -788,7 +788,7 @@ class V8SourceChapterValidator(
             }
         }
 
-        for (pass in 1..4) {
+        for (pass in 1..5) {
             val snapshot = marks.toList()
             var changedInPass = false
             for (i in snapshot.indices) {
@@ -796,9 +796,10 @@ class V8SourceChapterValidator(
                 val isSuspectInconclusive = mark.state == V8ChapterMarkState.INCONCLUSIVE &&
                     mark.reasons.any { it.contains("status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}") }
                 if (mark.state != V8ChapterMarkState.WRONG && !isSuspectInconclusive) continue
+                val hasFragmentTail = mark.reasons.any { it.contains("fragmentTail=true") }
+                val hasDualStrongWrong = mark.reasons.any { it.contains("dualStrongWrong=true") }
                 if (mark.reasons.any {
                         it.contains("fragmentSoup") ||
-                            it.contains("fragmentTail=true") ||
                             it.contains("extrapolated") ||
                             it.contains("embeddedHeading") ||
                             it.contains("duplicate")
@@ -818,6 +819,9 @@ class V8SourceChapterValidator(
                 val header = mark.reasons.firstOrNull().orEmpty()
                 val typeName = V8_TYPE_REGEX.find(header)?.groupValues?.getOrNull(1)
                 val offset = OFFSET_REGEX.find(header)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (hasFragmentTail && (typeName != V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT.name || hasDualStrongWrong)) {
+                    continue
+                }
 
                 val prevIdx = findAdjacentNormalMarkIndex(snapshot, i, step = -1)
                 val nextIdx = findAdjacentNormalMarkIndex(snapshot, i, step = 1)
@@ -866,9 +870,53 @@ class V8SourceChapterValidator(
                             0 to false
                         }
 
-                        (prevBridge >= 2 && prevQualified && prevTailContinues) ||
+                        val directRescued = (prevBridge >= 2 && prevQualified && prevTailContinues) ||
                             (nextBridge >= 2 && nextQualified) ||
                             (prevBridge >= 1 && nextBridge >= 1 && (prevQualified || nextQualified))
+                        if (directRescued) {
+                            true
+                        } else if (!hasFragmentTail && !V8FragmentCoherenceAnalyzer.quickSoupRisk(mark.chapterTitle, curText).confirmed) {
+                            val prevCutIdx = prevIdx?.let { findCutawayNormalMarkIndex(snapshot, i, -1, it) }
+                            val nextCutIdx = nextIdx?.let { findCutawayNormalMarkIndex(snapshot, i, 1, it) }
+                            val curFullStrong = entitiesFor(mark.chapterIndex, "F", curText)
+                            val cutTailWindow = minOf(
+                                ENTITY_CONTINUITY_SLICE_CHARS,
+                                maxOf(600, (curText.length * 42) / 100)
+                            )
+                            val curCutTail = curText.takeLast(cutTailWindow)
+                            listOfNotNull(prevCutIdx, nextCutIdx).any { cutIdx ->
+                                val cutMark = snapshot[cutIdx]
+                                val cutFull = cleanedBody(cutMark.chapterIndex)
+                                if (cutFull == null) {
+                                    false
+                                } else {
+                                    val cutFullStrong = entitiesFor(cutMark.chapterIndex, "F", cutFull)
+                                    val union = LinkedHashSet<String>(curFullStrong.size + cutFullStrong.size).apply {
+                                        addAll(curFullStrong)
+                                        addAll(cutFullStrong)
+                                    }
+                                    var sharedCount = 0
+                                    var tailSharedCount = 0
+                                    var hasStrongDual = false
+                                    for (name in union) {
+                                        if (name.length < 2) continue
+                                        val curHits = V8BookCastProfile.countOccurrences(curText, name)
+                                        val cutHits = V8BookCastProfile.countOccurrences(cutFull, name)
+                                        if (curHits >= 2 && cutHits >= 1) {
+                                            sharedCount += 1
+                                            if (V8BookCastProfile.countOccurrences(curCutTail, name) >= 1) {
+                                                tailSharedCount += 1
+                                            }
+                                            if (cutHits >= 2) hasStrongDual = true
+                                        }
+                                    }
+                                    val minTailShared = if (cutIdx < i) 2 else 1
+                                    sharedCount >= 2 && hasStrongDual && tailSharedCount >= minTailShared
+                                }
+                            }
+                        } else {
+                            false
+                        }
                     }
 
                     V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT.name -> {
@@ -887,7 +935,11 @@ class V8SourceChapterValidator(
                             } else {
                                 0
                             }
-                            if (nextBridge >= 2 || prevBridge >= 2) {
+                            if (nextBridge >= 3 || prevBridge >= 3) {
+                                true
+                            } else if (hasFragmentTail) {
+                                false
+                            } else if (nextBridge >= 2 || prevBridge >= 2) {
                                 true
                             } else {
                                 val repeatOk = suffixText.length >= 250 &&
@@ -989,6 +1041,45 @@ class V8SourceChapterValidator(
             return if (candidate.state == V8ChapterMarkState.NORMAL) cursor else null
         }
         return null
+    }
+
+    private fun findCutawayNormalMarkIndex(
+        marks: List<V8ChapterMarkResult>,
+        originPos: Int,
+        step: Int,
+        firstNormalPos: Int
+    ): Int? {
+        val originChapterIndex = marks[originPos].chapterIndex
+        var cursor = firstNormalPos + step
+        var skippedNonStory = 0
+        while (cursor in marks.indices) {
+            val candidate = marks[cursor]
+            val gap = kotlin.math.abs(candidate.chapterIndex - originChapterIndex)
+            val maxGap = if (skippedNonStory > 0) 4 else 3
+            if (gap > maxGap) return null
+            if (candidate.state == V8ChapterMarkState.NON_STORY) {
+                if (skippedNonStory >= 1) return null
+                skippedNonStory += 1
+                cursor += step
+                continue
+            }
+            if (candidate.state != V8ChapterMarkState.NORMAL) return null
+            val castOwn = extractCastOwn(candidate)
+            val hasOwnCastClean = candidate.reasons.any { reason ->
+                val trimmed = reason.trim()
+                trimmed == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON ||
+                    trimmed == "v8 fastPathClean=true" ||
+                    trimmed == "v8 ownCastClean=true"
+            }
+            return if (hasOwnCastClean || (castOwn != null && castOwn >= 3.0)) cursor else null
+        }
+        return null
+    }
+
+    private fun extractCastOwn(mark: V8ChapterMarkResult): Double? {
+        return mark.reasons.firstNotNullOfOrNull { reason ->
+            CAST_OWN_REGEX.find(reason)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+        }
     }
 
     private fun sharedStrongEntityCount(
@@ -1357,6 +1448,7 @@ class V8SourceChapterValidator(
         private const val ENTITY_CONTINUITY_MIN_BODY_CHARS = 1200
         private val OFFSET_REGEX = Regex("""\boffset=(\d+)\b""")
         private val V8_TYPE_REGEX = Regex("""\btype=([A-Z0-9_]+)\b""")
+        private val CAST_OWN_REGEX = Regex("""\bv8 castOwn=([0-9.]+)\b""")
     }
 }
 

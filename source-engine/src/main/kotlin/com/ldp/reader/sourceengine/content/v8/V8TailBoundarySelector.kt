@@ -348,8 +348,22 @@ object V8TailBoundarySelector {
             val badRatio = storyInside.count { mark -> mark.state.isBadForTail }.toDouble() / storyInside.size.coerceAtLeast(1)
             if (badRatio < MIN_INTERIOR_BLOCK_BAD_RATIO) continue
 
+            val span = right - left
+            val hollowRanges = ArrayList<IntRange>()
+            for (k in 0 until run.lastIndex) {
+                val a = run[k].chapterIndex
+                val b = run[k + 1].chapterIndex
+                val gap = b - a
+                if (gap >= HOLLOW_INTERIOR_GAP_MIN && gap * 2 > span && a + 1 < b) {
+                    hollowRanges.add((a + 1) until b)
+                }
+            }
+
             allChapters.forEach { chapter ->
-                if (chapter.index in (left + 1) until right && chapter.index !in existingByIndex) {
+                if (chapter.index in (left + 1) until right &&
+                    chapter.index !in existingByIndex &&
+                    hollowRanges.none { range -> chapter.index in range }
+                ) {
                     additions.add(
                         V8ChapterMarkResult(
                             chapterIndex = chapter.index,
@@ -462,4 +476,5 @@ object V8TailBoundarySelector {
     private const val MIN_INTERIOR_BLOCK_BAD_MARKS = 4
     private const val MAX_INTERIOR_BLOCK_GAP = 32
     private const val MIN_INTERIOR_BLOCK_BAD_RATIO = 0.90
+    private const val HOLLOW_INTERIOR_GAP_MIN = 8
 }

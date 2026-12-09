@@ -164,21 +164,24 @@ class V8ChapterQualityGate {
             reasons.add("numbered chapter carries explicit non-story marker")
             return V8ChapterQualityType.NON_STORY
         }
+        val soupConfirmed by lazy(LazyThreadSafetyMode.NONE) {
+            V8FragmentCoherenceAnalyzer.quickSoupRisk(title, cleanText).confirmed
+        }
         val firstBodyLine = cleanText.lineSequence().firstOrNull()?.trim().orEmpty()
         val bodyOpeningExplicitBonus = listOf(rawFirstLine, firstBodyLine).any { line ->
             line.length in 4..40 &&
                 isNumberedChapterTitle(line) &&
                 explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(line) }
         }
-        if (bodyOpeningExplicitBonus && !V8FragmentCoherenceAnalyzer.quickSoupRisk(title, cleanText).confirmed) {
+        if (bodyOpeningExplicitBonus && !soupConfirmed) {
             reasons.add("body opening heading carries explicit non-story marker")
             return V8ChapterQualityType.NON_STORY
         }
-        if (!numberedTitle && strongTitleMeta) {
+        if (!numberedTitle && strongTitleMeta && !soupConfirmed) {
             reasons.add("title indicates non-story chapter")
             return V8ChapterQualityType.NON_STORY
         }
-        if (!numberedTitle && weakTitleMeta && (bodyMetaHits >= 1 || !hasStoryShape || metrics.cleanedChars <= 1_200)) {
+        if (!numberedTitle && weakTitleMeta && (bodyMetaHits >= 1 || !hasStoryShape || metrics.cleanedChars <= 1_200) && !soupConfirmed) {
             reasons.add("weak title meta indicates non-story chapter")
             return V8ChapterQualityType.NON_STORY
         }

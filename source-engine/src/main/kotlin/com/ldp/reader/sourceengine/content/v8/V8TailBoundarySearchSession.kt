@@ -549,6 +549,17 @@ class V8TailBoundarySearchSession(
                         }
                     }
                 }
+                if (run.size >= 4) {
+                    val runSpan = rightBad - leftBad
+                    for (k in 0 until run.lastIndex) {
+                        val a = run[k]
+                        val b = run[k + 1]
+                        val gap = b - a
+                        if (gap >= HOLLOW_INTERIOR_GAP_MIN && gap * 2 > runSpan) {
+                            nearestUnprobedInOpenRange(a, b)?.let(additions::add)
+                        }
+                    }
+                }
                 if (rightBad < tailLo && rightBad - leftBad > PATCHY_INTERIOR_GAP_MAX) {
                     for (k in 0 until run.lastIndex) {
                         val a = run[k]
@@ -881,6 +892,7 @@ class V8TailBoundarySearchSession(
         private val PATCHY_DEEP_SPARSE_OFFSETS = intArrayOf(96, 144, 208)
         private const val PATCHY_INITIAL_BACK_STEP = 32
         private const val PATCHY_INTERIOR_GAP_MAX = 26
+        private const val HOLLOW_INTERIOR_GAP_MIN = 8
         private const val PATCHY_MAX_BATCH_SIZE = 8
     }
 }

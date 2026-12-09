@@ -62,4 +62,32 @@ class V8ChapterQualityGateTest {
         val soupResult = gate.inspect(V8ChapterInput(49, "第50章 尾声 (3)", soupBonusBody))
         assertTrue("Soup-polluted bonus heading chapter must stay usable so V8 catches soup: $soupResult", soupResult.usableForStory)
     }
+
+    @Test
+    fun leavesSoupStuffedNoticeTitlesUsableWhileKeepingGenuineLeaveNoticeNonStory() {
+        val cleanLeave = "今天临时有些家事处理完再去医院复查一下，明天恢复两更，还望各位书友多担待些！\n".repeat(4)
+        val cleanResult = gate.inspect(V8ChapterInput(913, "9.19请假一天", cleanLeave))
+        assertEquals(V8ChapterQualityType.NON_STORY, cleanResult.type)
+        assertFalse(cleanResult.usableForStory)
+
+        val multiBookSoup = buildString {
+            append("程咬金挥舞宣花斧站在校场边哈哈大笑，望着远方烟尘说道这一战定要大获全胜，陛下自有厚赏。\n")
+            append("白童惜盯着桌上的咖啡杯微微走神，陆先生轻声问道今晚是否还要加班处理财务报表。\n")
+            append("周然收起飞剑纵身掠入迷雾幽谷，韩长老提醒众人前方禁制危机四伏切勿轻举妄动。\n")
+            append("艾莉丝按下舰桥总控台上的红色警报按钮，星舰外围防御护盾在陨石撞击下剧烈闪烁。\n")
+            append("赵无极冷哼一声震碎了漫天金色符箓，对王腾说道区区残阵也想困住我等神宗传人。\n")
+            append("叶知秋推开便利店玻璃门买了一瓶苏打水，转身看见林小婉正站在地铁站台前挥手。\n")
+            append("韩厉在炼丹房外静候地火慢慢熄灭，随即取出一枚碧绿丹药仔仔细细地放进玉瓶中。\n")
+            append("苏婉儿挽着竹篮走过青石小桥望向远山，耳边传来早市摊贩热情招揽过往行人的声音。\n")
+            append("陈北玄负手立于云海之巅俯瞰万城灯火，苏仙子淡淡问道百年之约是否还算数。\n")
+            append("安德鲁启动了火星殖民地第三号反应堆，刘博士皱眉看着传感器屏幕上的红灯闪烁。\n")
+            append("陆少游把玩着黑色玉简嘴角露出一抹笑意，李掌门沉声道此事绝不可泄露给外宗之人。\n")
+            append("王腾踩着金色祥云大喝一声镇压四方来敌，城头守军顿时爆发出震耳欲聋的欢呼声。\n")
+        }
+        val soupStrong = gate.inspect(V8ChapterInput(519, "1.5万字加更啦，求月票！", "明天保底万五更新，先睡啦！\n$multiBookSoup"))
+        assertTrue("Soup-stuffed 加更 chapter must stay usable so V8 catches soup: $soupStrong", soupStrong.usableForStory)
+
+        val soupWeak = gate.inspect(V8ChapterInput(1098, "请假一天！", multiBookSoup))
+        assertTrue("Soup-stuffed 请假 chapter must stay usable so V8 catches soup: $soupWeak", soupWeak.usableForStory)
+    }
 }

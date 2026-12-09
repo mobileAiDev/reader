@@ -309,6 +309,38 @@ class V8TailBoundarySearchSessionTest {
             newlyProbed.containsAll(listOf(289, 290, 291, 293, 294, 296)))
     }
 
+    @Test
+    fun schedulesMidpointProbeForHollowDumbbellInteriorRun() {
+        val total = 200
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(index = idx, title = "第${idx + 1}章") }
+        val cachedBad = setOf(20, 22, 37, 39) + (190 until total).toSet()
+        val cachedNormal = (10..19).toSet() + (40..49).toSet() + setOf(70, 100, 130, 160) + (180..189).toSet()
+        val cachedMarks = cachedBad.map { mark(it, V8ChapterMarkState.WRONG) } +
+            cachedNormal.map { mark(it, V8ChapterMarkState.NORMAL) }
+        val session = V8TailBoundarySearchSession(
+            chapters = chapters,
+            cachedTargetIndexes = cachedBad + cachedNormal,
+            cachedMarks = cachedMarks,
+            batchSize = 16
+        )
+
+        val newlyProbed = LinkedHashSet<Int>()
+        var guard = 0
+        while (!session.isDone && guard++ < 15) {
+            val batch = session.nextBatch() ?: break
+            newlyProbed.addAll(batch.targetIndexes)
+            val batchMarks = batch.targetIndexes.map { idx ->
+                mark(idx, V8ChapterMarkState.NORMAL)
+            }
+            session.acceptBatch(batch.targetIndexes, batchMarks)
+        }
+
+        assertTrue(
+            "expected hollow gap (22..37) midpoint 29 to be probed, got $newlyProbed",
+            29 in newlyProbed
+        )
+    }
+
     private fun mark(
         index: Int,
         state: V8ChapterMarkState,

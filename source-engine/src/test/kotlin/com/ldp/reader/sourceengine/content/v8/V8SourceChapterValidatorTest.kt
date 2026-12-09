@@ -2092,6 +2092,101 @@ class V8SourceChapterValidatorTest {
         assertEquals("ch11 without OWN_CAST_CLEAN next chapter must stay WRONG: ${byIdx[11]}", V8ChapterMarkState.WRONG, byIdx.getValue(11).state)
     }
 
+    @Test
+    fun rescuesAntagonistCutawayChainAcrossVerifiedNormalCutawayWhileBlockingSoupAndUnrelatedPastes() {
+        val refs = (0..4).map { idx -> V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(idx)) }
+
+        // ch6..ch8 form a coherent 3-chapter antagonist POV chain (萧莫言, 段青崖, 柳随风)
+        // followed by a 1-chapter unrelated protag cutaway ch9 (顾南衣/沈听澜),
+        // then ch10 (verified own-cast NORMAL, castOwn >= 3.0) where surviving scout 顾一帆 reports back on 段青崖.
+        val ch6Chain = buildString {
+            repeat(45) { idx ->
+                append("北岭密林夜雨未歇(${idx + 1})，萧莫言盯着俘虏冷笑道，段青崖皱眉问道山谷布防图，柳随风点头沉默片刻。\n")
+            }
+        }
+        val ch7Chain = buildString {
+            repeat(45) { idx ->
+                append("山洞石壁火把噼啪(${idx + 1})，萧莫言取出秘药沉声道，段青崖抬头看向洞口，柳随风转身握紧长刀。\n")
+            }
+        }
+        val ch8ChainTail = buildString {
+            repeat(45) { idx ->
+                append("晨雾散尽前(${idx + 1})，段青崖沉声道伪造图谱交给顾一帆，萧莫言点头看向柳随风。\n")
+            }
+            append("顾一帆点头转身离开山洞。\n".repeat(4))
+        }
+        val ch9Cutaway = richCleanStory(9)
+        val ch10ReportBack = richCleanStory(10) +
+            "\n营帐内，顾一帆低声道残破布防图已带回(${1})，顾一帆点头告知众人段青崖仍在山脊埋伏，顾南衣闻言立刻传令。\n" +
+            "顾一帆皱眉说道，段青崖皱眉盯着北岭暗哨，顾南衣与沈听澜对视一眼。\n"
+
+        // ch11..ch12 form an unrelated alien-scifi paste across ch13 cutaway (0 shared entities with ch14)
+        val ch11Unrelated = buildString {
+            repeat(45) { idx ->
+                append("星港三号船坞警报闪烁(${idx + 1})，卡尔文抬头盯着仪表说道，莉娜转身皱眉问道跃迁窗口。\n")
+            }
+        }
+        val ch12Cutaway = richCleanStory(12)
+        val ch13OwnEnd = richCleanStory(13)
+
+        val chapters = refs + listOf(
+            V8ChapterInput(6, "第7章 林间审讯", ch6Chain),
+            V8ChapterInput(7, "第8章 毒计逼供", ch7Chain),
+            V8ChapterInput(8, "第9章 纵虎归山", ch8ChainTail),
+            V8ChapterInput(9, "第10章 中途插曲", ch9Cutaway),
+            V8ChapterInput(10, "第11章 携图归营", ch10ReportBack),
+            V8ChapterInput(11, "第12章 曲率异常", ch11Unrelated),
+            V8ChapterInput(12, "第13章 营外风雪", ch12Cutaway),
+            V8ChapterInput(13, "第14章 清晨巡防", ch13OwnEnd)
+        )
+
+        val semantic = object : V8SemanticModel {
+            override fun build(
+                referenceTexts: List<String>,
+                currentText: String,
+                futureTexts: List<String>,
+                config: V8PsbmtConfig
+            ): V8SemanticSpace {
+                val windows = referenceTexts.flatMap { txt ->
+                    v8SlidingWindows(txt.take(5_000), config.windowSize, config.windowStride, config.minWindowChars)
+                }
+                fun vec(s: String): Map<String, Double> {
+                    return if (s.contains("顾南衣") || s.contains("沈听澜")) {
+                        mapOf("own" to 0.96, "other" to 0.28)
+                    } else {
+                        mapOf("own" to 0.12, "other" to 0.992)
+                    }
+                }
+                val chIdx = windows.indices.map { 0 }.toIntArray()
+                val allWin = windows + v8SlidingWindows(currentText, config.windowSize, config.windowStride, config.minWindowChars)
+                return V8SemanticSpace(
+                    referenceWindows = windows,
+                    referenceVectors = windows.map(::vec),
+                    idf = v8BuildIdf(allWin, config),
+                    vectorizer = ::vec,
+                    config = config,
+                    referenceWindowChapterIndexes = chIdx
+                )
+            }
+        }
+
+        val result = V8SourceChapterValidator(semanticModel = semantic).validate(
+            V8SourceRunRequest(
+                title = "重工武馆",
+                author = "test",
+                sourceKey = "src-cutaway-chain",
+                chapters = chapters,
+                markableChapterIndexes = (6..13).toSet(),
+                contextChapterIndexes = (0..4).toSet()
+            )
+        )
+        val byIdx = result.marks.associateBy { it.chapterIndex }
+        assertEquals("ch8 bridged across ch9 cutaway to ch10 must be NORMAL: ${byIdx[8]}", V8ChapterMarkState.NORMAL, byIdx.getValue(8).state)
+        assertEquals("ch7 bridged to ch8 must be NORMAL: ${byIdx[7]}", V8ChapterMarkState.NORMAL, byIdx.getValue(7).state)
+        assertEquals("ch6 chained to ch7 must be NORMAL: ${byIdx[6]}", V8ChapterMarkState.NORMAL, byIdx.getValue(6).state)
+        assertEquals("ch11 unrelated paste across ch12 cutaway must stay WRONG: ${byIdx[11]}", V8ChapterMarkState.WRONG, byIdx.getValue(11).state)
+    }
+
     private fun richCleanStory(seed: Int): String {
         val locales = listOf("东廊石阶", "西厢茶案", "后圃井栏", "南轩竹榻", "前厅木桌", "偏屋药碾", "青砖天井", "松下石凳")
         val props = listOf("粗瓷碗", "铁算盘", "檀香盒", "朱漆匣", "绿萼梅", "竹青砚", "油纸帖", "麻绳捆")

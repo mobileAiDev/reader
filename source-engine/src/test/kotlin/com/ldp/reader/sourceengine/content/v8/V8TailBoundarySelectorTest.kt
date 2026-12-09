@@ -471,6 +471,25 @@ class V8TailBoundarySelectorTest {
         assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == 100 }.state)
     }
 
+    @Test
+    fun skipsHollowDumbbellInteriorExtrapolationWhilePreservingDenseInteriorBlocks() {
+        val chapters = (0 until 50).map { V8ValidationChapter(it, "第${it + 1}章") }
+        val baseNormals = (0..5).map { mark(it, V8ChapterMarkState.NORMAL) }
+        val hollowMarks = baseNormals + listOf(10, 11, 26, 27).map { idx ->
+            mark(idx, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true"))
+        }
+        val hollowOut = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, hollowMarks)
+        val hollowIdxSet = hollowOut.filter { it.state == V8ChapterMarkState.WRONG }.map { it.chapterIndex }.toSet()
+        assertEquals(setOf(10, 11, 26, 27), hollowIdxSet)
+
+        val denseMarks = baseNormals + listOf(10, 11, 18, 26, 27).map { idx ->
+            mark(idx, V8ChapterMarkState.WRONG).copy(reasons = listOf("v8 dualStrongWrong=true"))
+        }
+        val denseOut = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, denseMarks)
+        val denseWrongSet = denseOut.filter { it.state == V8ChapterMarkState.WRONG }.map { it.chapterIndex }.toSet()
+        assertEquals((10..27).toSet(), denseWrongSet)
+    }
+
     private fun genericInconclusive(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,
