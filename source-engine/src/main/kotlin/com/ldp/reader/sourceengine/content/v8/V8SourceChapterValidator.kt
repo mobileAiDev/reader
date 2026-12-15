@@ -552,6 +552,22 @@ class V8SourceChapterValidator(
             .sortedBy { candidate -> candidate.index }
     }
 
+    /**
+     * Detects exact, suffix, or middle-slice duplicate chapters among [chapters].
+     * Returns a map of `duplicateChapterIndex -> earliestMatchingChapterIndex`.
+     */
+    fun findExactDuplicateMatches(
+        chapters: List<V8ChapterInput>,
+        targetChapterIndexes: Set<Int>? = null
+    ): Map<Int, Int> {
+        if (chapters.size < 2) return emptyMap()
+        val sorted = chapters.sortedBy { chapter -> chapter.index }
+        val qualityByIndex = sorted.associate { chapter -> chapter.index to inspectQualityCached(chapter) }
+        val markableIndexes = targetChapterIndexes ?: sorted.map { chapter -> chapter.index }.toSet()
+        return detectExactDuplicates(sorted, qualityByIndex, markableIndexes)
+            .mapValues { (_, match) -> match.earlierChapterIndex }
+    }
+
     private fun detectExactDuplicates(
         sorted: List<V8ChapterInput>,
         qualityByIndex: Map<Int, V8ChapterQualityResult>,
@@ -559,6 +575,9 @@ class V8SourceChapterValidator(
     ): Map<Int, DuplicateMatch> {
         val firstIndexByDigest = HashMap<String, Int>(sorted.size)
         val firstIndexBySuffixDigest = HashMap<String, Int>(sorted.size)
+        val compactByIndex = HashMap<Int, String>(sorted.size)
+        val midSliceByIndex = HashMap<Int, String>(sorted.size)
+        val indexByWinnowHash = HashMap<Long, MutableList<Int>>(sorted.size * 16)
         val duplicates = HashMap<Int, DuplicateMatch>()
         sorted.forEach { chapter ->
             if (!qualityByIndex.getValue(chapter.index).usableForStory) return@forEach
@@ -582,8 +601,116 @@ class V8SourceChapterValidator(
             ) {
                 duplicates[chapter.index] = DuplicateMatch(earlierSuffix, suffixOnly = true)
             }
+            if (compact.length >= MIN_MIDDLE_DUPLICATE_COMPACT_CHARS) {
+                val midStart = (compact.length - DUPLICATE_MIDDLE_COMPACT_CHARS) / 2
+                val midSlice = compact.substring(midStart, midStart + DUPLICATE_MIDDLE_COMPACT_CHARS)
+                val hashes = winnowedHashes(compact)
+                if (chapter.index in markableIndexes && chapter.index !in duplicates) {
+                    val matchedEarlier = findEarlierMiddleMatch(
+                        chapterIndex = chapter.index,
+                        compact = compact,
+                        midSlice = midSlice,
+                        hashes = hashes,
+                        compactByIndex = compactByIndex,
+                        midSliceByIndex = midSliceByIndex,
+                        indexByWinnowHash = indexByWinnowHash
+                    )
+                    if (matchedEarlier != null) {
+                        duplicates[chapter.index] = DuplicateMatch(matchedEarlier, suffixOnly = true)
+                    }
+                }
+                compactByIndex[chapter.index] = compact
+                midSliceByIndex[chapter.index] = midSlice
+                for (hash in hashes) {
+                    val bucket = indexByWinnowHash.getOrPut(hash) { ArrayList(2) }
+                    if (bucket.size < MAX_WINNOW_CANDIDATES_PER_HASH && bucket.lastOrNull() != chapter.index) {
+                        bucket.add(chapter.index)
+                    }
+                }
+            }
         }
         return duplicates
+    }
+
+    private fun findEarlierMiddleMatch(
+        chapterIndex: Int,
+        compact: String,
+        midSlice: String,
+        hashes: LongArray,
+        compactByIndex: Map<Int, String>,
+        midSliceByIndex: Map<Int, String>,
+        indexByWinnowHash: Map<Long, List<Int>>
+    ): Int? {
+        val checkedCandidates = HashSet<Int>()
+        var matchedEarlier: Int? = null
+        for (hash in hashes) {
+            val candidates = indexByWinnowHash[hash] ?: continue
+            for (earlierIdx in candidates) {
+                if (earlierIdx >= chapterIndex || !checkedCandidates.add(earlierIdx)) continue
+                val earlierCompact = compactByIndex[earlierIdx] ?: continue
+                val earlierMid = midSliceByIndex[earlierIdx]
+                if (earlierCompact.contains(midSlice) ||
+                    (earlierMid != null && compact.contains(earlierMid))
+                ) {
+                    if (matchedEarlier == null || earlierIdx < matchedEarlier) {
+                        matchedEarlier = earlierIdx
+                    }
+                }
+            }
+        }
+        return matchedEarlier
+    }
+
+    private fun winnowedHashes(compact: String): LongArray {
+        val k = DUPLICATE_WINNOW_K
+        val w = DUPLICATE_WINNOW_W
+        val n = compact.length
+        if (n < k) return LongArray(0)
+        val m = n - k + 1
+        var powK = 1L
+        repeat(k - 1) { powK *= ROLLING_BASE }
+
+        val hashes = LongArray(m)
+        var h = 0L
+        for (j in 0 until k) {
+            h = h * ROLLING_BASE + compact[j].code.toLong()
+        }
+        hashes[0] = h
+        for (pos in 1 until m) {
+            h = (h - compact[pos - 1].code.toLong() * powK) * ROLLING_BASE + compact[pos + k - 1].code.toLong()
+            hashes[pos] = h
+        }
+
+        if (m <= w) {
+            var minHash = hashes[0]
+            for (i in 1 until m) {
+                if (hashes[i] < minHash) minHash = hashes[i]
+            }
+            return longArrayOf(minHash)
+        }
+
+        val selected = ArrayList<Long>((m / (w / 2)) + 4)
+        val deque = IntArray(m)
+        var head = 0
+        var tail = 0
+        var lastChosenIdx = -1
+        for (i in 0 until m) {
+            while (tail > head && hashes[deque[tail - 1]] >= hashes[i]) {
+                tail -= 1
+            }
+            deque[tail++] = i
+            while (head < tail && deque[head] <= i - w) {
+                head += 1
+            }
+            if (i >= w - 1) {
+                val minIdx = deque[head]
+                if (minIdx != lastChosenIdx) {
+                    selected.add(hashes[minIdx])
+                    lastChosenIdx = minIdx
+                }
+            }
+        }
+        return selected.toLongArray()
     }
 
     private fun normalizeForDuplicateCheck(content: String): String {
@@ -1150,12 +1277,25 @@ class V8SourceChapterValidator(
             .toList()
         if (badStoryMarks.size < 2) return
 
+        val sortedStoryMarks = marks
+            .asSequence()
+            .filter { mark -> mark.state != V8ChapterMarkState.NON_STORY }
+            .sortedBy { mark -> mark.chapterIndex }
+            .toList()
         val clusterMarks = ArrayList<V8ChapterMarkResult>()
         clusterMarks.add(badStoryMarks.last())
         for (idx in badStoryMarks.lastIndex - 1 downTo 0) {
             val prevMark = badStoryMarks[idx]
             val earliestSoFar = clusterMarks.last()
-            if (earliestSoFar.chapterIndex - prevMark.chapterIndex <= TAIL_CLUSTER_MAX_GAP) {
+            val gap = earliestSoFar.chapterIndex - prevMark.chapterIndex
+            val canLink = gap <= TAIL_CLUSTER_MAX_GAP ||
+                (gap <= TAIL_CLUSTER_SPARSE_MAX_GAP &&
+                    !hasAdjacentNormalPairInOpenRange(
+                        sortedStoryMarks,
+                        prevMark.chapterIndex,
+                        earliestSoFar.chapterIndex
+                    ))
+            if (canLink) {
                 clusterMarks.add(prevMark)
             } else {
                 break
@@ -1206,9 +1346,10 @@ class V8SourceChapterValidator(
             emptyList()
         }
 
+        val lookbackStart = resolveTailClusterLookbackStart(sortedStoryMarks, earliestClusterIndex)
         for (i in marks.indices) {
             val mark = marks[i]
-            if (mark.chapterIndex < earliestClusterIndex - 2) continue
+            if (mark.chapterIndex < lookbackStart) continue
             if (mark.state != V8ChapterMarkState.NORMAL && mark.state != V8ChapterMarkState.INCONCLUSIVE) continue
             if (mark.reasons.any { reason -> reason.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }) continue
             if (qualityByIndex[mark.chapterIndex]?.usableForStory != true) continue
@@ -1300,12 +1441,61 @@ class V8SourceChapterValidator(
         return v8TopMeanBounded(DoubleArray(candidates.size) { index -> v8Cosine(vector, candidates[index]) }, limit)
     }
 
+    private fun hasAdjacentNormalPairInOpenRange(
+        sortedStoryMarks: List<V8ChapterMarkResult>,
+        leftExclusive: Int,
+        rightExclusive: Int
+    ): Boolean {
+        var prevNormalIndex: Int? = null
+        for (mark in sortedStoryMarks) {
+            val idx = mark.chapterIndex
+            if (idx <= leftExclusive) continue
+            if (idx >= rightExclusive) break
+            if (mark.state == V8ChapterMarkState.NORMAL) {
+                val prev = prevNormalIndex
+                if (prev != null && idx - prev <= 2) return true
+                prevNormalIndex = idx
+            } else {
+                prevNormalIndex = null
+            }
+        }
+        return false
+    }
+
+    private fun resolveTailClusterLookbackStart(
+        sortedStoryMarks: List<V8ChapterMarkResult>,
+        earliestClusterIndex: Int
+    ): Int {
+        val lookbackFloor = earliestClusterIndex - TAIL_CLUSTER_PRE_LOOKBACK
+        val preceding = sortedStoryMarks.filter { mark ->
+            mark.chapterIndex in (lookbackFloor - 2) until earliestClusterIndex
+        }
+        var nextNormalIndex: Int? = null
+        for (idx in preceding.lastIndex downTo 0) {
+            val mark = preceding[idx]
+            if (mark.state == V8ChapterMarkState.NORMAL) {
+                if (mark.reasons.any { reason -> reason.trim() == V8TailBoundarySelector.OWN_CAST_CLEAN_REASON }) {
+                    return mark.chapterIndex + 1
+                }
+                val higherNormal = nextNormalIndex
+                if (higherNormal != null && higherNormal - mark.chapterIndex <= 2) {
+                    return higherNormal + 1
+                }
+                nextNormalIndex = mark.chapterIndex
+            } else {
+                nextNormalIndex = null
+            }
+        }
+        return lookbackFloor
+    }
+
     private fun V8ChapterMarkResult.isTailClusterSuspectReason(): Boolean {
         return state == V8ChapterMarkState.INCONCLUSIVE &&
             reasons.any { reason ->
                 reason.contains("status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}") &&
                     (reason.contains("type=${V8PsbmtType.POSSIBLE_TAIL_CLUSTER}") ||
-                        reason.contains("type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT}"))
+                        reason.contains("type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT}") ||
+                        reason.contains("type=${V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT}"))
             }
     }
 
@@ -1432,8 +1622,16 @@ class V8SourceChapterValidator(
     private companion object {
         private const val MIN_DUPLICATE_COMPACT_CHARS = 600
         private const val DUPLICATE_SUFFIX_COMPACT_CHARS = 480
+        private const val MIN_MIDDLE_DUPLICATE_COMPACT_CHARS = 800
+        private const val DUPLICATE_MIDDLE_COMPACT_CHARS = 480
+        private const val DUPLICATE_WINNOW_K = 240
+        private const val DUPLICATE_WINNOW_W = 64
+        private const val ROLLING_BASE = 1315423911L
+        private const val MAX_WINNOW_CANDIDATES_PER_HASH = 8
         private const val MAX_DUPLICATE_SELF_REPEAT_RATIO = 0.35
         private const val TAIL_CLUSTER_MAX_GAP = 16
+        private const val TAIL_CLUSTER_SPARSE_MAX_GAP = 64
+        private const val TAIL_CLUSTER_PRE_LOOKBACK = 16
         private const val DUAL_CAST_MIN_SCORE = 2.2
         private const val DUAL_BIGRAM_MARGIN = 0.06
         private const val DUAL_SALIENT_RAW_MARGIN = 0.04

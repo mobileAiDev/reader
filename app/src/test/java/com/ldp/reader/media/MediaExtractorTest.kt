@@ -505,6 +505,24 @@ class MediaExtractorTest {
         )
     }
 
+    @Test
+    fun mediaDisplayCleanerPreservesKaomojiAndInequalitiesWhileStrippingStrictTags() {
+        val raw = """
+            <!DOCTYPE html>
+            <!-- 隐藏注释
+            多行内容 -->
+            <div class="meta" data-note="x>y">第1话 <p data-expr="a>b">主角写出 x < 5 且 y > 3 并露出 >_< 表情</p> 彩蛋 <3</div>
+        """.trimIndent()
+
+        val cleaned = MediaDisplayTextCleaner.clean(raw)
+
+        assertEquals("第1话 主角写出 x < 5 且 y > 3 并露出 >_< 表情 彩蛋 <3", cleaned)
+        assertEquals(
+            "a<b && c>d <3 >_<",
+            MediaDisplayTextCleaner.clean("a<b && c>d <3 >_<")
+        )
+    }
+
     private fun comicChapter(contentRule: String, chapterUrl: String): MediaSourceChapter {
         val source = MediaSourceDefinition(
             sourceName = "fixture comic",

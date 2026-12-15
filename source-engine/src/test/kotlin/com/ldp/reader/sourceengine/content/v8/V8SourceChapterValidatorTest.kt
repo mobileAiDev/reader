@@ -2187,6 +2187,143 @@ class V8SourceChapterValidatorTest {
         assertEquals("ch11 unrelated paste across ch12 cutaway must stay WRONG: ${byIdx[11]}", V8ChapterMarkState.WRONG, byIdx.getValue(11).state)
     }
 
+    @Test
+    fun detectsMiddleSliceDuplicatesWithLeadingNoteAndTrailingFooterAndExposesHelper() {
+        fun uniqueOwnChapter(seed: Int, sentences: Int = 38): String {
+            val prose = nonRepeatingProse(seed = seed, sentenceCount = sentences)
+            return prose + "\n顾南衣推开武馆后门，沈听澜抱着刀匣站在廊下。老掌柜检查三江盟伏虎劲残谱。\n"
+        }
+
+        val refs = (0 until 5).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(idx))
+        }
+        val ch5Original = uniqueOwnChapter(seed = 20, sentences = 38)
+        assertTrue(v8RepeatedNgramRatio(ch5Original.take(2_000)) < 0.35)
+
+        val ch8LeadingAndTrailing =
+            "各位读者好，今天更新稍微晚了一刻钟，还请大家多多包涵。\n" +
+                ch5Original +
+                "\n请记住本站最新地址每天更新不断档阅读愉快。"
+        val ch9MissingEnding =
+            ch5Original.substringBeforeLast("。\n") +
+                "。\n另外补上一句完全不同的收尾文字用于验证中间切片查重生效。"
+        val ch10Distinct = uniqueOwnChapter(seed = 80, sentences = 38)
+        // Short (< 800 compact chars) chapter sharing only a middle slice should NOT trigger middle-slice dup detection.
+        val shared480 = ch5Original.filter { it in '\u4e00'..'\u9fff' }.drop(250).take(480)
+        val ch11TooShortForMidDup =
+            nonRepeatingProse(seed = 120, sentenceCount = 3).trim() +
+                shared480 +
+                nonRepeatingProse(seed = 121, sentenceCount = 3).trim()
+
+        val allChapters = refs + listOf(
+            V8ChapterInput(5, "第6章 原章", ch5Original),
+            V8ChapterInput(8, "第9章 带前后注重复", ch8LeadingAndTrailing),
+            V8ChapterInput(9, "第10章 缺尾句重复", ch9MissingEnding),
+            V8ChapterInput(10, "第11章 全新正文", ch10Distinct),
+            V8ChapterInput(11, "第12章 短中段重合", ch11TooShortForMidDup)
+        )
+
+        val helperMatches = validator.findExactDuplicateMatches(
+            chapters = allChapters,
+            targetChapterIndexes = setOf(8, 9, 10, 11)
+        )
+        assertEquals(mapOf(8 to 5, 9 to 5), helperMatches)
+
+        val runResult = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-mid-dup",
+                chapters = allChapters,
+                markableChapterIndexes = setOf(8, 9, 10),
+                contextChapterIndexes = (0 until 5).toSet()
+            )
+        )
+        val byIdx = runResult.marks.associateBy { it.chapterIndex }
+        assertEquals(V8ChapterMarkState.WRONG, byIdx.getValue(8).state)
+        assertTrue(byIdx.getValue(8).reasons.any { it.contains("v8 duplicateSuffixOf=5") })
+        assertEquals(V8ChapterMarkState.WRONG, byIdx.getValue(9).state)
+        assertTrue(byIdx.getValue(9).reasons.any { it.contains("v8 duplicateSuffixOf=5") })
+        assertTrue(byIdx.getValue(10).reasons.none { it.contains("duplicate") })
+    }
+
+    @Test
+    fun sparseAwareDualClusterRefinementBridgesWideGapAndLookbackWithoutCrossingTwoChapterCleanIsland() {
+        val refs = (0 until 5).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(idx))
+        }
+        val cleanGuards = (5..10).map { idx ->
+            V8ChapterInput(idx, "第${idx + 1}章", richCleanStory(idx))
+        }
+        val foreignBase = richUniqueProse(offset = 1_200, count = 24, castLead = "韩砚", foreign = true)
+        val foreign20 = V8ChapterInput(
+            20,
+            "第21章",
+            foreignBase + richUniqueProse(offset = 1_400, count = 10, castLead = "阿诺", foreign = true)
+        )
+        val foreignTail = (50..52).map { idx ->
+            V8ChapterInput(
+                idx,
+                "第${idx + 1}章",
+                foreignBase + richUniqueProse(offset = 1_600 + idx * 20, count = 10, castLead = "阿诺", foreign = true)
+            )
+        }
+        // Own-cast prefix keeps chapter initially NORMAL/INCONCLUSIVE without OWN_CAST_CLEAN, while foreign suffix triggers DUAL_CAST.
+        val holeSuffixContent = richUniqueProse(offset = 2_100, count = 12, castLead = "老掌柜") +
+            richUniqueProse(offset = 2_300, count = 16, castLead = "韩砚", foreign = true)
+        val lookbackHole15 = V8ChapterInput(15, "第16章", holeSuffixContent)
+        val interiorHole35 = V8ChapterInput(35, "第36章", holeSuffixContent)
+
+        val sparseResult = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-sparse-dual",
+                chapters = refs + cleanGuards + listOf(lookbackHole15, foreign20, interiorHole35) + foreignTail,
+                markableChapterIndexes = (5..10).toSet() + setOf(15, 20, 35, 50, 51, 52),
+                contextChapterIndexes = (0 until 5).toSet()
+            )
+        )
+        val sparsePlanByIdx = sparseResult.planningMarks.associateBy { it.chapterIndex }
+        val sparseByIdx = sparseResult.marks.associateBy { it.chapterIndex }
+
+        assertEquals(V8ChapterMarkState.NORMAL, sparseByIdx.getValue(10).state)
+        assertTrue(
+            "expected lookback hole ch15 within 16-chapter lookback before ch20 to get dual tail tag, got=${sparsePlanByIdx[15]}",
+            sparsePlanByIdx.getValue(15).reasons.any {
+                it == V8TailBoundarySelector.DUAL_CAST_BAD_TAIL_REASON ||
+                    it == V8TailBoundarySelector.DUAL_BIGRAM_BAD_TAIL_REASON
+            }
+        )
+        assertEquals(
+            "expected ch35 between sparse ch20 and ch50 (gap=30) to be promoted WRONG, got=${sparseByIdx[35]}",
+            V8ChapterMarkState.WRONG,
+            sparseByIdx.getValue(35).state
+        )
+
+        // Adding 2 chapter-adjacent NORMALs (34, 35) strictly between 20 and 50 must prevent bridging 20 and 50.
+        val cleanIsland34 = V8ChapterInput(34, "第35章", richCleanStory(34))
+        val cleanIsland35 = V8ChapterInput(35, "第36章", richCleanStory(35))
+        val blockedResult = validator.validate(
+            V8SourceRunRequest(
+                title = "武馆旧案",
+                author = "test",
+                sourceKey = "source-sparse-dual-blocked",
+                chapters = refs + cleanGuards + listOf(lookbackHole15, foreign20, cleanIsland34, cleanIsland35) + foreignTail,
+                markableChapterIndexes = (5..10).toSet() + setOf(15, 20, 34, 35, 50, 51, 52),
+                contextChapterIndexes = (0 until 5).toSet()
+            )
+        )
+        val blockedPlanByIdx = blockedResult.planningMarks.associateBy { it.chapterIndex }
+        assertFalse(
+            "2-chapter clean island (34, 35) must stop ch20..ch50 cluster bridging so ch15 is not dual-tagged",
+            blockedPlanByIdx.getValue(15).reasons.any {
+                it == V8TailBoundarySelector.DUAL_CAST_BAD_TAIL_REASON ||
+                    it == V8TailBoundarySelector.DUAL_BIGRAM_BAD_TAIL_REASON
+            }
+        )
+    }
+
     private fun richCleanStory(seed: Int): String {
         val locales = listOf("东廊石阶", "西厢茶案", "后圃井栏", "南轩竹榻", "前厅木桌", "偏屋药碾", "青砖天井", "松下石凳")
         val props = listOf("粗瓷碗", "铁算盘", "檀香盒", "朱漆匣", "绿萼梅", "竹青砚", "油纸帖", "麻绳捆")

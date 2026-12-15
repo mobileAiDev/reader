@@ -1,5 +1,6 @@
 package com.ldp.reader.sourceengine.content.v8
 
+import com.ldp.reader.sourceengine.content.STRICT_HTML_TAG_REGEX
 import kotlin.math.max
 
 data class V8ChapterInput(
@@ -116,8 +117,14 @@ class V8ChapterQualityGate {
         )
 
         val rawFirstLine = lines.firstOrNull().orEmpty()
-        val type = signalQualityType(chapter.contentQualitySignal, reasons)
-            ?: classifyChapter(normalizedTitle, cleanText, rawFirstLine, metrics, reasons)
+        val type = resolveQualityType(
+            signal = chapter.contentQualitySignal,
+            title = normalizedTitle,
+            cleanText = cleanText,
+            rawFirstLine = rawFirstLine,
+            metrics = metrics,
+            reasons = reasons
+        )
         if (metrics.removedChars > 0 && type == V8ChapterQualityType.CLEAN_WITH_TRIM) {
             reasons.add("trimmed shell chars=${metrics.removedChars} lines=${metrics.removedLines}")
         }
@@ -155,17 +162,21 @@ class V8ChapterQualityGate {
             explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(title) }
         val strongTitleMeta = strongNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(title) }
         val weakTitleMeta = weakNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(title) }
-        val bodyMetaHits = nonStoryBodyPatterns.count { pattern -> pattern.containsMatchIn(cleanText) }
+        val bodyMetaHits = countNonStoryBodyMetaHits(cleanText)
+        val placeholderOnly = looksLikeSitePlaceholderOnly(cleanText)
         val hasStoryShape = metrics.cleanedChars >= 180 &&
             metrics.narrativeSentenceCount >= 2 &&
             metrics.chineseCharRatio >= 0.55
 
-        if (explicitNumberedBonus) {
+        val quickSoup by lazy(LazyThreadSafetyMode.NONE) {
+            V8FragmentCoherenceAnalyzer.quickSoupRisk(title, cleanText)
+        }
+        val proseSoupOverride by lazy(LazyThreadSafetyMode.NONE) {
+            isProseSoupOverride(cleanText, quickSoup)
+        }
+        if (explicitNumberedBonus && !placeholderOnly && !proseSoupOverride) {
             reasons.add("numbered chapter carries explicit non-story marker")
             return V8ChapterQualityType.NON_STORY
-        }
-        val soupConfirmed by lazy(LazyThreadSafetyMode.NONE) {
-            V8FragmentCoherenceAnalyzer.quickSoupRisk(title, cleanText).confirmed
         }
         val firstBodyLine = cleanText.lineSequence().firstOrNull()?.trim().orEmpty()
         val bodyOpeningExplicitBonus = listOf(rawFirstLine, firstBodyLine).any { line ->
@@ -173,19 +184,24 @@ class V8ChapterQualityGate {
                 isNumberedChapterTitle(line) &&
                 explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(line) }
         }
-        if (bodyOpeningExplicitBonus && !soupConfirmed) {
+        if (bodyOpeningExplicitBonus && !placeholderOnly && !proseSoupOverride) {
             reasons.add("body opening heading carries explicit non-story marker")
             return V8ChapterQualityType.NON_STORY
         }
-        if (!numberedTitle && strongTitleMeta && !soupConfirmed) {
+        if (!numberedTitle && strongTitleMeta && !placeholderOnly && !proseSoupOverride) {
             reasons.add("title indicates non-story chapter")
             return V8ChapterQualityType.NON_STORY
         }
-        if (!numberedTitle && weakTitleMeta && (bodyMetaHits >= 1 || !hasStoryShape || metrics.cleanedChars <= 1_200) && !soupConfirmed) {
+        if (!numberedTitle &&
+            weakTitleMeta &&
+            (!hasStoryShape || metrics.cleanedChars <= 1_200 || (metrics.cleanedChars <= 1_500 && bodyMetaHits >= 2)) &&
+            !placeholderOnly &&
+            !proseSoupOverride
+        ) {
             reasons.add("weak title meta indicates non-story chapter")
             return V8ChapterQualityType.NON_STORY
         }
-        if (!numberedTitle && nonStoryBodyStartPattern.containsMatchIn(cleanText.trimStart())) {
+        if (!numberedTitle && !placeholderOnly && !proseSoupOverride && nonStoryBodyStartPattern.containsMatchIn(cleanText.trimStart())) {
             reasons.add("body opening indicates author note or meta chapter")
             return V8ChapterQualityType.NON_STORY
         }
@@ -200,9 +216,23 @@ class V8ChapterQualityGate {
             reasons.add("page shell dominates and clean story is insufficient")
             return V8ChapterQualityType.BAD_EXTRACTION
         }
+        if (!hasStoryShape &&
+            metrics.cleanedChars in 1..240 &&
+            (strongTitleMeta || bodyMetaHits >= 1) &&
+            !proseSoupOverride &&
+            metrics.codeLines == 0 &&
+            !placeholderOnly
+        ) {
+            reasons.add("short non-story notice lacks narrative shape")
+            return V8ChapterQualityType.NON_STORY
+        }
         if (metrics.cleanedChars < 120) {
             reasons.add("clean text too short after shell removal")
-            return if (metrics.shellLines > 0) V8ChapterQualityType.BAD_EXTRACTION else V8ChapterQualityType.TOO_SHORT_UNCERTAIN
+            return if (metrics.shellLines > 0 || placeholderOnly) {
+                V8ChapterQualityType.BAD_EXTRACTION
+            } else {
+                V8ChapterQualityType.TOO_SHORT_UNCERTAIN
+            }
         }
         if (!hasStoryShape) {
             reasons.add("clean text lacks stable narrative shape")
@@ -215,17 +245,81 @@ class V8ChapterQualityGate {
         }
     }
 
-    private fun signalQualityType(
+    private fun resolveQualityType(
         signal: V8ContentQualitySignal?,
+        title: String,
+        cleanText: String,
+        rawFirstLine: String,
+        metrics: V8QualityMetrics,
         reasons: MutableList<String>
-    ): V8ChapterQualityType? {
-        if (signal == null) return null
-        val warnings = signal.warnings.toSet()
-        if ("content-unusable" in warnings || "cleanup-ratio-unusable" in warnings) {
+    ): V8ChapterQualityType {
+        val warnings = signal?.warnings?.toSet().orEmpty()
+        if ("cleanup-ratio-unusable" in warnings) {
             reasons.add("content quality signal reports unusable extraction")
             return V8ChapterQualityType.BAD_EXTRACTION
         }
-        return null
+        val candidateReasons = ArrayList<String>()
+        val classified = classifyChapter(title, cleanText, rawFirstLine, metrics, candidateReasons)
+        if ("content-unusable" in warnings) {
+            val isGenuineShortNonStory = classified == V8ChapterQualityType.NON_STORY &&
+                cleanText.isNotBlank() &&
+                !isShellOnlyExtraction(cleanText, metrics) &&
+                !looksLikeSitePlaceholderOnly(cleanText)
+            return if (isGenuineShortNonStory) {
+                reasons.addAll(candidateReasons)
+                classified
+            } else {
+                reasons.add("content quality signal reports unusable extraction")
+                V8ChapterQualityType.BAD_EXTRACTION
+            }
+        }
+        reasons.addAll(candidateReasons)
+        return classified
+    }
+
+    private fun isProseSoupOverride(
+        cleanText: String,
+        quickSoup: V8FragmentSoupResult
+    ): Boolean {
+        if (!quickSoup.confirmed) return false
+        if (quickSoup.distinctForeignNames < 3 || quickSoup.singletonNameRatio < 0.75) return false
+        return !isStructuredRevisionLog(cleanText)
+    }
+
+    private fun isStructuredRevisionLog(cleanText: String): Boolean {
+        val nonEmptyLines = cleanText.lineSequence()
+            .map { line -> line.trim() }
+            .filter { line -> line.isNotEmpty() }
+            .toList()
+        if (nonEmptyLines.isEmpty()) return false
+        val anyLineHasVerb = nonEmptyLines.any { line -> revisionVerbPattern.containsMatchIn(line) }
+        val editLines = nonEmptyLines.count { line ->
+            val hasVerb = revisionVerbPattern.containsMatchIn(line)
+            val hasOrdinal = revisionChapterOrdinalPattern.containsMatchIn(line)
+            val hasItemOrTime = revisionItemOrTimestampPattern.containsMatchIn(line)
+            (hasOrdinal && hasVerb) ||
+                (hasItemOrTime && hasVerb) ||
+                (anyLineHasVerb && revisionLeadingOrdinalLinePattern.containsMatchIn(line))
+        }
+        return editLines >= 3 || editLines * 4 >= nonEmptyLines.size
+    }
+
+    private fun isShellOnlyExtraction(cleanText: String, metrics: V8QualityMetrics): Boolean {
+        if (cleanText.isBlank()) return true
+        if (metrics.codeLines > 0 && metrics.narrativeSentenceCount == 0) return true
+        return metrics.totalLines > 0 && metrics.shellLineRatio >= 0.75 && metrics.narrativeSentenceCount == 0
+    }
+
+    private fun looksLikeSitePlaceholderOnly(cleanText: String): Boolean {
+        if (cleanText.isBlank()) return false
+        if (!sitePlaceholderPhrasePattern.containsMatchIn(cleanText)) return false
+        if (countNonStoryBodyMetaHits(cleanText) >= 1) return false
+        val stripped = cleanText
+            .replace(sitePlaceholderPhrasePattern, " ")
+            .replace(bookTitleWrapPattern, " ")
+            .replace(placeholderHeadingLinePattern, " ")
+            .replace(placeholderIgnorableCharsPattern, "")
+        return stripped.length < 6
     }
 
     private fun buildMetrics(
@@ -348,7 +442,7 @@ class V8ChapterQualityGate {
         return value
             .replace(htmlScriptPattern, "\n")
             .replace(htmlStylePattern, "\n")
-            .replace(htmlTagPattern, "\n")
+            .replace(STRICT_HTML_TAG_REGEX, "\n")
             .replace(htmlSpaceEntityPattern, " ")
             .replace(htmlAmpEntityPattern, "&")
             .replace(htmlLtEntityPattern, "<")
@@ -368,7 +462,7 @@ class V8ChapterQualityGate {
     }
 
     private fun cleanTitle(value: String): String {
-        return value.replace(whitespacePattern, " ").trim()
+        return normalizeTitle(value)
     }
 
     private data class LineSignals(
@@ -392,7 +486,8 @@ class V8ChapterQualityGate {
 
         private val codePatterns = listOf(
             Regex("""(?i)\b(?:script|document|window|function|var |let |const |return |ajax|xhr|XMLHttpRequest|JSON\.stringify|localStorage|sessionStorage|setTimeout|decodeURIComponent)\b"""),
-            Regex("""(?i)(?:</?\w+[^>]*>|class=|id=|href=|onclick=|src=|rel=|stylesheet)"""),
+            STRICT_HTML_TAG_REGEX,
+            Regex("""(?i)(?:class=|id=|href=|onclick=|src=|rel=|stylesheet)"""),
             Regex("""(?i)(?:\.appendChild|\.getElementById|\.querySelector|xhr\.send|fetch\(|eval\()"""),
             Regex("""^\s*[a-zA-Z_$][\w$]*\([^)]{0,80}\);\s*$""")
         )
@@ -428,7 +523,6 @@ class V8ChapterQualityGate {
 
         private val htmlScriptPattern = Regex("""(?is)<script\b.*?</script>""")
         private val htmlStylePattern = Regex("""(?is)<style\b.*?</style>""")
-        private val htmlTagPattern = Regex("""<[^>]+>""")
         private val htmlSpaceEntityPattern = Regex("""(?i)&nbsp;|&ensp;|&emsp;|&#160;""")
         private val htmlAmpEntityPattern = Regex("""(?i)&amp;""")
         private val htmlLtEntityPattern = Regex("""(?i)&lt;""")
@@ -438,12 +532,22 @@ class V8ChapterQualityGate {
         private val multiNewlinePattern = Regex("""\n{3,}""")
         private val whitespacePattern = Regex("""\s+""")
 
-        private val numberedChapterTitlePattern =
-            Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万]+[章节回篇话节]|^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|、)""")
+        private val numberedChapterTitlePatterns = listOf(
+            Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话节]"""),
+            Regex("""^[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节](?:$|[：:、，,.\-\s].*)"""),
+            Regex("""^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|、)"""),
+            Regex("""^\s*[0-9０-９]{1,5}\s+(?![年月日])\S+"""),
+            Regex("""^\s*[0-9０-９]{1,5}\s*[:：]\s*\S+"""),
+            Regex("""^\s*(?![0０]+\s*$)[0-9０-９]{1,5}\s*$"""),
+            Regex("""^(?:chapter|chap\.?|ch\.?)\s*[0-9０-９]+""", RegexOption.IGNORE_CASE),
+            Regex("""^【[^】]{1,80}】\s*[（(]\s*(?:第)?[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+(?:\s*[-~—–至到]\s*[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)?\s*(?:[章节回篇话卷部节])?\s*[）)](?:$|[：:、，,.\-\s].*)""")
+        )
 
         private val explicitNumberedBonusPatterns = listOf(
-            Regex("""[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说)\s*[】)）]"""),
-            Regex("""(?:第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^\s*[0-9０-９]{1,5}[.、\s])\s*(?:[：:\-—·]\s*)?(?:番外(?:[：:篇传一二两三四五六七八九十百0-9０-９（(【\s]|$)|请假(?:条|一天)?(?:[：:\s]|$)|单章(?:[：:\s]|$)|感言(?:[：:\s]|$)|求月票(?:[：:\s]|$)|上架感言|完本感言|完结感言|作者有话要说|作者的话)""")
+            Regex("""[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说|修改进度|修改说明|修文进度|修文说明|修订进度|修订说明|作品相关)\s*[】)）]"""),
+            Regex("""(?:第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|[、:：]|\s)|^(?:chapter|chap\.?|ch\.?)\s*[0-9０-９]+)\s*(?:[：:\-—·]\s*)?(?:番外(?:[：:篇传一二两三四五六七八九十百0-9０-９（(【\s]|$)|请假(?:条|一天)?(?:[：:\s]|$)|单章(?:[：:\s]|$)|感言(?:[：:\s]|$)|求月票(?:[：:\s]|$)|上架感言|完本感言|完结感言|作者有话要说|作者的话)"""),
+            Regex("""^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|[、:：]|\s)\s*(?:外篇|外传|简介|作者说|通知|公告|致谢|后记|前言|序言|自序|代序|停更|更新说明|修改进度|修改说明|修文进度|修文说明|修订进度|修订说明|完结说明|人物设定|主角档案|人物档案|角色档案|作品相关)(?:$|[：:、，,.\-\s])"""),
+            Regex("""(?:写不完|码不完|更不了|来不及|晚点|推迟|今天|今日|今晚|明天).{0,6}请假(?:一天|条)?(?:[：:\s]|$)|[，,、]\s*请假(?:一天|条)?$""")
         )
 
         private val strongNonStoryTitlePatterns = listOf(
@@ -460,16 +564,54 @@ class V8ChapterQualityGate {
         )
 
         private val nonStoryBodyPatterns = listOf(
-            Regex("""(?:今天请假|明天恢复|休息一天|身体不舒服|状态不好|更新会晚|更新推迟|卡文|整理大纲|请一天假)"""),
+            Regex("""(?:今天请假|明天恢复|休息一天|身体不舒服|状态不好|更新会晚|更新推迟|卡文|整理大纲|请一天假|请假(?:一天|条)|(?:写不完|码不完|肝不完|更不了|来不及|晚点|推迟).{0,6}请假)"""),
             Regex("""(?:新书已发|新书发布|新书起航|求收藏|求追读|求月票|求推荐票|月票抽奖|中奖名单|感谢大家|谢谢大家|书友群|QQ群|完本感言|完结感言|上架感言|写给书友|书友的一封信|茶话会)""")
         )
 
+        private val revisionChapterOrdinalPattern = Regex(
+            """第?[0-9０-９一二两三四五六七八九十百千万]+\s*(?:[-~—–至到]\s*[0-9０-９一二两三四五六七八九十百千万]+\s*)?[章节回]"""
+        )
+        private val revisionLeadingOrdinalLinePattern = Regex(
+            """^第?[0-9０-９一二两三四五六七八九十百千万]+\s*(?:[-~—–至到]\s*[0-9０-９一二两三四五六七八九十百千万]+\s*)?[章节回]\s*[：:、\-\s]"""
+        )
+        private val revisionItemOrTimestampPattern = Regex(
+            """^\s*(?:[0-9０-９]{1,4}[.、:：)\]]|[(\[（][0-9０-９]{1,4}[)\]）]|[-*•]|(?:\d{2,4}[-/.年])?\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}:\d{2})"""
+        )
+        private val revisionVerbPattern = Regex("""修改|修文|修订|错别字|删改|精修|调整|重写""")
+
+        private val sitePlaceholderPhrasePattern = Regex(
+            """(?i)(?:章节内容)?正在手打中[，,。.！!…]*|请稍等片刻[，,。.！!…]*|内容更新后[，,。.！!…]*|请(?:重新)?刷新页面[，,。.！!…]*|即可获取最新更新[，,。.！!…]*|正在加载(?:章节内容|中)?[，,。.！!…]*|请稍后刷新(?:重试)?[，,。.！!…]*|请(?:启用|开启)\s*javascript[^。\n]*|转码(?:失败|中)[，,。.！!…]*|内容未加载[，,。.！!…]*|404\s*not\s*found"""
+        )
+        private val bookTitleWrapPattern = Regex("""《[^》]{1,40}》""")
+        private val placeholderHeadingLinePattern = Regex(
+            """^\s*第[0-9０-９零〇一二两三四五六七八九十百千万]+[章节回篇话][^\n]{0,30}$""",
+            RegexOption.MULTILINE
+        )
+        private val placeholderIgnorableCharsPattern = Regex("""[\s\p{Punct}，。！？、；：“”‘’（）【】《》…—\-·]""")
+
+        private fun normalizeTitle(value: String): String {
+            return value
+                .replace('\u3000', ' ')
+                .replace('\u00a0', ' ')
+                .replace(whitespacePattern, " ")
+                .trim()
+        }
+
+        private fun countNonStoryBodyMetaHits(text: String): Int {
+            if (text.isBlank()) return 0
+            return nonStoryBodyPatterns.sumOf { pattern ->
+                pattern.findAll(text).map { match -> match.value }.distinct().count()
+            }
+        }
+
         fun isNumberedChapterTitle(title: String): Boolean {
-            return numberedChapterTitlePattern.containsMatchIn(title)
+            val normalized = normalizeTitle(title)
+            if (normalized.isEmpty()) return false
+            return numberedChapterTitlePatterns.any { pattern -> pattern.containsMatchIn(normalized) }
         }
 
         fun isAuthorNoteOrMetaChapter(title: String, body: String): Boolean {
-            val normalizedTitle = title.replace(whitespacePattern, " ").trim()
+            val normalizedTitle = normalizeTitle(title)
             val cleanBody = body.trim()
             val numbered = isNumberedChapterTitle(normalizedTitle)
             if (numbered && explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(normalizedTitle) }) {
@@ -483,7 +625,7 @@ class V8ChapterQualityGate {
             if (!numbered && nonStoryBodyStartPattern.containsMatchIn(cleanBody)) {
                 return true
             }
-            return !numbered && nonStoryBodyPatterns.count { pattern -> pattern.containsMatchIn(cleanBody) } >= 3
+            return !numbered && countNonStoryBodyMetaHits(cleanBody) >= 3
         }
     }
 }

@@ -535,6 +535,77 @@ class SourceQualityRouterTest {
     }
 
     @Test
+    fun nonStoryMarksDoNotPenalizeBookSourceAndAllowCleanV8Recovery() {
+        val router = SourceQualityRouter(
+            storage = InMemorySourceQualityStorage(),
+            seed = seed(sourceSeed("https://notice-clean.example", "作者通知clean源", 1, "general", 7_500))
+        )
+        val source = source("作者通知clean源", "https://notice-clean.example")
+        val targetBook = book(source, "Target Book")
+
+        repeat(6) { index ->
+            router.recordContentRejected(chapter(targetBook, "第${index + 1}章 历史坏章"))
+        }
+        assertTrue(router.bookSourceSnapshot(targetBook).score < 7_500)
+
+        router.recordV8ChapterMarks(
+            book = targetBook,
+            latestObservedOrdinal = 120,
+            latestNormalOrdinal = 120,
+            firstBadTailOrdinal = null,
+            normalCount = 12,
+            wrongCount = 0,
+            nonStoryCount = 4,
+            badExtractionCount = 0,
+            inconclusiveCount = 0
+        )
+
+        val snapshot = router.bookSourceSnapshot(targetBook)
+        assertTrue(snapshot.score >= 7_500)
+        assertEquals(120, snapshot.latestVerifiedGoodOrdinal)
+        assertEquals(0, snapshot.badTailStartOrdinal)
+        assertEquals(listOf(source), router.personalWaterfallSourcesForBook(listOf(source), "Target Book"))
+    }
+
+    @Test
+    fun nonStoryCountIncursZeroPenaltyComparedToZeroNonStoryRun() {
+        val router = SourceQualityRouter(
+            storage = InMemorySourceQualityStorage(),
+            seed = seed(
+                sourceSeed("https://with-notice.example", "含通知源", 1, "general", 7_500),
+                sourceSeed("https://without-notice.example", "无通知源", 1, "general", 7_500)
+            )
+        )
+        val withNotice = book(source("含通知源", "https://with-notice.example"), "Target Book")
+        val withoutNotice = book(source("无通知源", "https://without-notice.example"), "Target Book")
+
+        router.recordV8ChapterMarks(
+            book = withNotice,
+            latestObservedOrdinal = 50,
+            latestNormalOrdinal = 50,
+            firstBadTailOrdinal = null,
+            normalCount = 6,
+            wrongCount = 0,
+            nonStoryCount = 5,
+            badExtractionCount = 0,
+            inconclusiveCount = 0
+        )
+        router.recordV8ChapterMarks(
+            book = withoutNotice,
+            latestObservedOrdinal = 50,
+            latestNormalOrdinal = 50,
+            firstBadTailOrdinal = null,
+            normalCount = 6,
+            wrongCount = 0,
+            nonStoryCount = 0,
+            badExtractionCount = 0,
+            inconclusiveCount = 0
+        )
+
+        assertEquals(router.bookSourceScore(withoutNotice), router.bookSourceScore(withNotice))
+    }
+
+    @Test
     fun parsesSourceSeedTsv() {
         val router = SourceQualityRouter(
             storage = InMemorySourceQualityStorage(),

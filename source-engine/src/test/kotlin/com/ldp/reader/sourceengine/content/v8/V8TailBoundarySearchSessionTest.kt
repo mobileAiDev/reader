@@ -341,6 +341,220 @@ class V8TailBoundarySearchSessionTest {
         )
     }
 
+    @Test
+    fun disambiguatesSparseNormalsAndProbesBlindSpanStrictlyAboveTailLo() {
+        val total = 200
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(idx, "第${idx + 1}章") }
+        val cachedNormal = (10..19).toSet() + setOf(40, 80)
+        val cachedBad = (20..25).toSet() + (81..85).toSet() + setOf(115, 150) + (194 until total).toSet()
+        val cachedMarks = cachedNormal.map { mark(it, V8ChapterMarkState.NORMAL) } +
+            cachedBad.map { mark(it, V8ChapterMarkState.WRONG) }
+        val session = V8TailBoundarySearchSession(
+            chapters = chapters,
+            cachedTargetIndexes = cachedNormal + cachedBad,
+            cachedMarks = cachedMarks,
+            batchSize = 16
+        )
+
+        val newlyProbed = LinkedHashSet<Int>()
+        var guard = 0
+        while (!session.isDone && guard++ < 20) {
+            val batch = session.nextBatch() ?: break
+            newlyProbed.addAll(batch.targetIndexes)
+            session.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx -> mark(idx, V8ChapterMarkState.WRONG) }
+            )
+        }
+
+        assertTrue(
+            "expected isolated NORMAL 40 neighbors (39, 41), 80 neighbor (79), and blind span midpoint 60 to be probed, got $newlyProbed",
+            newlyProbed.containsAll(listOf(39, 41, 60, 79))
+        )
+    }
+
+    @Test
+    fun probesBoundedRightEdgeWhenRightNormalIsNullAboveBadRun() {
+        val total = 100
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(idx, "第${idx + 1}章") }
+        val cachedNormal = (60..69).toSet()
+        val cachedBad = (70..78).toSet()
+        val cachedInconclusive = (94..99).toSet()
+        val cachedMarks = cachedNormal.map { mark(it, V8ChapterMarkState.NORMAL) } +
+            cachedBad.map { mark(it, V8ChapterMarkState.WRONG) } +
+            cachedInconclusive.map { mark(it, V8ChapterMarkState.INCONCLUSIVE) }
+        val session = V8TailBoundarySearchSession(
+            chapters = chapters,
+            cachedTargetIndexes = cachedNormal + cachedBad + cachedInconclusive,
+            cachedMarks = cachedMarks,
+            batchSize = 16
+        )
+
+        val patchyProbed = LinkedHashSet<Int>()
+        var guard = 0
+        while (!session.isDone && guard++ < 10) {
+            val batch = session.nextBatch() ?: break
+            if (batch.phase == V8TailBoundarySearchSession.Phase.PATCHY_EXPAND) {
+                patchyProbed.addAll(batch.targetIndexes)
+            }
+            session.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx -> mark(idx, V8ChapterMarkState.INCONCLUSIVE) }
+            )
+        }
+
+        assertTrue(
+            "expected bounded right edge 79..82 probed in PATCHY_EXPAND when rightNormal == null, got $patchyProbed",
+            patchyProbed.containsAll(listOf(79, 80, 81, 82))
+        )
+    }
+
+    @Test
+    fun gapVerifyRunsTwoRoundsOnLargeSpan() {
+        val total = 1_000
+        val boundary = 600
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(idx, "第${idx + 1}章") }
+        val session = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+
+        var gapVerifyRounds = 0
+        while (true) {
+            val batch = session.nextBatch() ?: break
+            if (batch.phase == V8TailBoundarySearchSession.Phase.GAP_VERIFY) {
+                gapVerifyRounds += 1
+            }
+            session.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx ->
+                    mark(idx, if (idx >= boundary) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL)
+                }
+            )
+        }
+
+        assertEquals(2, gapVerifyRounds)
+        val stabilized = V8TailBoundarySelector.stabilize(session.mergedPlanningMarks)
+        assertEquals(boundary, V8TailBoundarySelector.firstCredibleBadTailIndex(stabilized))
+    }
+
+    @Test
+    fun isolatedCheckDoesNotConfirmIsolationOnInconclusiveNeighbors() {
+        val total = 500
+        val glitchIndex = total - 32
+        val inconclusiveNeighbors = setOf(glitchIndex - 2, glitchIndex - 1, glitchIndex + 1, glitchIndex + 2)
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(idx, "第${idx + 1}章") }
+        val session = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+
+        val phases = ArrayList<V8TailBoundarySearchSession.Phase>()
+        while (true) {
+            val batch = session.nextBatch() ?: break
+            phases.add(batch.phase)
+            session.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx ->
+                    val state = when {
+                        idx == glitchIndex -> V8ChapterMarkState.WRONG
+                        idx in inconclusiveNeighbors -> V8ChapterMarkState.INCONCLUSIVE
+                        else -> V8ChapterMarkState.NORMAL
+                    }
+                    mark(idx, state)
+                }
+            )
+        }
+
+        assertTrue(V8TailBoundarySearchSession.Phase.ISOLATED_CHECK in phases)
+        val isolatedIdx = phases.indexOf(V8TailBoundarySearchSession.Phase.ISOLATED_CHECK)
+        assertTrue(
+            "expected further verification phases after INCONCLUSIVE ISOLATED_CHECK neighbors, phases=$phases",
+            phases.size > isolatedIdx + 1
+        )
+    }
+
+    @Test
+    fun binarySearchDoesNotStallOnInconclusiveMidpoint() {
+        val total = 500
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(idx, "第${idx + 1}章") }
+        val session = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+
+        val binaryBatchSizes = ArrayList<Int>()
+        while (true) {
+            val batch = session.nextBatch() ?: break
+            if (batch.phase == V8TailBoundarySearchSession.Phase.BINARY_SEARCH) {
+                binaryBatchSizes.add(batch.targetIndexes.size)
+            }
+            session.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx ->
+                    val state = when {
+                        idx < 200 -> V8ChapterMarkState.NORMAL
+                        idx <= 300 -> V8ChapterMarkState.INCONCLUSIVE
+                        else -> V8ChapterMarkState.WRONG
+                    }
+                    mark(idx, state)
+                }
+            )
+        }
+
+        assertTrue(
+            "expected strided multi-probe BINARY_SEARCH batches when mid lands on INCONCLUSIVE, sizes=$binaryBatchSizes",
+            binaryBatchSizes.any { it >= 3 }
+        )
+        assertTrue("probed=${session.probedTargetIndexes.size}", session.probedTargetIndexes.size <= 64)
+        assertTrue(301 in session.probedTargetIndexes)
+    }
+
+    @Test
+    fun inconclusiveTailTriggersOneShotAlternativeOffsetsWhileCleanStopsInOneBatch() {
+        val total = 500
+        val chapters = (0 until total).map { idx -> V8ValidationChapter(idx, "第${idx + 1}章") }
+
+        // All INCONCLUSIVE -> 1 TAIL_PROBE + 1 one-shot PATCHY_EXPAND (8 alternative offsets), then DONE.
+        val allInconclusiveSession = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        val allIncBatches = ArrayList<V8TailBoundarySearchSession.Batch>()
+        while (true) {
+            val batch = allInconclusiveSession.nextBatch() ?: break
+            allIncBatches.add(batch)
+            allInconclusiveSession.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx -> mark(idx, V8ChapterMarkState.INCONCLUSIVE) }
+            )
+        }
+        assertEquals(2, allIncBatches.size)
+        assertEquals(V8TailBoundarySearchSession.Phase.TAIL_PROBE, allIncBatches[0].phase)
+        assertEquals(V8TailBoundarySearchSession.Phase.PATCHY_EXPAND, allIncBatches[1].phase)
+        assertFalse(allInconclusiveSession.earlyStoppedClean)
+        assertTrue(allIncBatches[1].targetIndexes.containsAll(listOf(493, 492, 490, 489, 486, 482, 480, 460)))
+
+        // Alternative offset 460 (offset 40) discovers WRONG -> continues backtrack/refine to find clean guard < 460.
+        val hiddenWrongSession = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        val hiddenPhases = ArrayList<V8TailBoundarySearchSession.Phase>()
+        while (true) {
+            val batch = hiddenWrongSession.nextBatch() ?: break
+            hiddenPhases.add(batch.phase)
+            hiddenWrongSession.acceptBatch(
+                batch.targetIndexes,
+                batch.targetIndexes.map { idx ->
+                    val state = when {
+                        idx < 450 -> V8ChapterMarkState.NORMAL
+                        idx == 460 -> V8ChapterMarkState.WRONG
+                        else -> V8ChapterMarkState.INCONCLUSIVE
+                    }
+                    mark(idx, state)
+                }
+            )
+        }
+        assertTrue(V8TailBoundarySearchSession.Phase.PATCHY_EXPAND in hiddenPhases)
+        assertTrue(
+            "expected search to backtrack into clean < 450 after offset 40 found WRONG, probed=${hiddenWrongSession.probedTargetIndexes}",
+            hiddenWrongSession.probedTargetIndexes.any { it < 450 }
+        )
+
+        // Clean book still early-stops in 1 batch with 0 extra requests.
+        val cleanSession = V8TailBoundarySearchSession(chapters = chapters, batchSize = 16)
+        val first = cleanSession.nextBatch()!!
+        cleanSession.acceptBatch(first.targetIndexes, first.targetIndexes.map { mark(it, V8ChapterMarkState.NORMAL) })
+        assertNull(cleanSession.nextBatch())
+        assertTrue(cleanSession.earlyStoppedClean)
+    }
+
     private fun mark(
         index: Int,
         state: V8ChapterMarkState,

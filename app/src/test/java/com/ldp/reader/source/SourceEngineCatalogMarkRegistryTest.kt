@@ -714,6 +714,83 @@ class SourceEngineCatalogMarkRegistryTest {
     }
 
     @Test
+    fun nonStoryMarkIsPersistedInStateButNotCountedAsHidden() {
+        val source = source("https://non-story-persisted.example")
+        val book = book(source, "https://non-story-persisted.example/book/1")
+        val txtChapter = txtChapter(chapter(book, 10, "作者感言"))
+        val bean = chapterBean(chapter(book, 10, "作者感言"))
+
+        SourceEngineCatalogMarkRegistry.record(
+            SourceEngineCatalogMarkRegistry.sourceBookKey(source.sourceUrl, book.bookUrl),
+            "non-story",
+            source.sourceUrl,
+            book.name,
+            book.author,
+            listOf(mark(10, "作者感言", V8ChapterMarkState.NON_STORY))
+        )
+
+        val txtStats = SourceEngineCatalogMarkRegistry.applyToWithStats(listOf(txtChapter))
+        val beanStats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(listOf(bean))
+
+        assertEquals(V8ChapterMarkState.NON_STORY.name, txtChapter.sourceIntegrityState)
+        assertEquals(V8ChapterMarkState.NON_STORY.name, bean.sourceIntegrityState)
+        assertTrue(txtChapter.hasSourceIntegrityAnalysisMark())
+        assertTrue(bean.hasSourceIntegrityAnalysisMark())
+        assertFalse(txtChapter.hasHiddenSourceIntegrityMark())
+        assertFalse(SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(txtChapter))
+        assertFalse(bean.hasHiddenSourceIntegrityMark())
+        assertEquals(0, txtStats.hidden)
+        assertEquals(0, beanStats.hidden)
+    }
+
+    @Test
+    fun nonStoryDoesNotOverrideNormalOrInconclusiveOrPropagateAcrossSources() {
+        val catalogSource = source("https://catalog-story.example")
+        val noticeSource = source("https://notice-other.example")
+        val unanalyzedSource = source("https://unanalyzed-story.example")
+        val catalogBook = book(catalogSource, "https://catalog-story.example/book/1")
+        val noticeBook = book(noticeSource, "https://notice-other.example/book/1")
+        val unanalyzedBook = book(unanalyzedSource, "https://unanalyzed-story.example/book/1")
+        val catalogIdentity = SourceEngineCatalogMarkRegistry.catalogIdentity(
+            (1..12).map { index -> if (index == 8) "Shared Notice Chapter" else "Chapter $index" }
+        )
+        val displayedChapters = (1..12).map { index ->
+            val title = if (index == 8) "Shared Notice Chapter" else "Chapter $index"
+            chapterBean(chapter(catalogBook, index, title))
+        }
+        val unanalyzedBean = chapterBean(chapter(unanalyzedBook, 8, "Shared Notice Chapter"))
+
+        SourceEngineCatalogMarkRegistry.record(
+            SourceEngineCatalogMarkRegistry.sourceBookKey(noticeSource.sourceUrl, noticeBook.bookUrl),
+            "notice",
+            noticeSource.sourceUrl,
+            noticeBook.name,
+            noticeBook.author,
+            listOf(mark(8, "Shared Notice Chapter", V8ChapterMarkState.NON_STORY)),
+            catalogIdentity = catalogIdentity
+        )
+        SourceEngineCatalogMarkRegistry.record(
+            SourceEngineCatalogMarkRegistry.sourceBookKey(catalogSource.sourceUrl, catalogBook.bookUrl),
+            "catalog",
+            catalogSource.sourceUrl,
+            catalogBook.name,
+            catalogBook.author,
+            listOf(
+                mark(8, "Shared Notice Chapter", V8ChapterMarkState.INCONCLUSIVE),
+                mark(10, "Chapter 10", V8ChapterMarkState.WRONG)
+            ),
+            catalogIdentity = catalogIdentity
+        )
+
+        val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayedChapters)
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE.name, displayedChapters[7].sourceIntegrityState)
+        assertEquals(1, stats.hidden)
+
+        SourceEngineCatalogMarkRegistry.applyToBookChapters(listOf(unanalyzedBean))
+        assertEquals(null, unanalyzedBean.sourceIntegrityState)
+    }
+
+    @Test
     fun updateTargetsOnlyMatchingDisplayedTxtChapters() {
         val displayedSource = source("https://displayed-target.example")
         val displayedBook = book(displayedSource, "https://displayed-target.example/book/1")

@@ -490,6 +490,148 @@ class V8TailBoundarySelectorTest {
         assertEquals((10..27).toSet(), denseWrongSet)
     }
 
+    @Test
+    fun sparseNormalsDoNotFormCleanIslandWhileAdjacentNormalsWithinTwoDo() {
+        val chapters = (0 until 120).map { V8ValidationChapter(it, "第${it + 1}章") }
+        // Sparse NORMALs at 61 and 111 (gap 50) inside bad tail 50..119 must NOT block tail extrapolation.
+        val sparseMarks = (40..49).map { mark(it, V8ChapterMarkState.NORMAL) } +
+            (50..55).map { mark(it, V8ChapterMarkState.WRONG) } +
+            listOf(
+                mark(61, V8ChapterMarkState.NORMAL),
+                mark(111, V8ChapterMarkState.NORMAL)
+            ) +
+            (112..119).map { mark(it, V8ChapterMarkState.WRONG) }
+        val sparseOut = V8TailBoundarySelector.extrapolateBadTailSuffix(chapters, sparseMarks, boundaryIndex = 50)
+        assertEquals(V8ChapterMarkState.NORMAL, sparseOut.single { it.chapterIndex == 61 }.state)
+        assertEquals(V8ChapterMarkState.NORMAL, sparseOut.single { it.chapterIndex == 111 }.state)
+        assertTrue(
+            "expected unprobed chapters 56..110 to be extrapolated around sparse holes",
+            (56..110).filter { it != 61 }.all { idx ->
+                sparseOut.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG
+            }
+        )
+
+        // Real clean island (61 NORMAL, 62 NON_STORY, 63 NORMAL -> gap = 2) MUST be preserved without extrapolating 64..110.
+        val realIslandMarks = (40..49).map { mark(it, V8ChapterMarkState.NORMAL) } +
+            (50..55).map { mark(it, V8ChapterMarkState.WRONG) } +
+            listOf(
+                mark(61, V8ChapterMarkState.NORMAL),
+                mark(62, V8ChapterMarkState.NON_STORY),
+                mark(63, V8ChapterMarkState.NORMAL)
+            ) +
+            (112..119).map { mark(it, V8ChapterMarkState.WRONG) }
+        val islandOut = V8TailBoundarySelector.extrapolateBadTailSuffix(chapters, realIslandMarks, boundaryIndex = 50)
+        assertTrue((64..111).none { idx -> islandOut.any { it.chapterIndex == idx } })
+        assertTrue((112..119).all { idx -> islandOut.any { it.chapterIndex == idx && it.state == V8ChapterMarkState.WRONG } })
+    }
+
+    @Test
+    fun promotesPrefixSuffixForeignSuspectInsideCredibleBadTail() {
+        val marks = (0..5).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            (6..9).map { idx ->
+                mark(idx, V8ChapterMarkState.INCONCLUSIVE).copy(
+                    suggestionState = V8NovelStateOutputType.UNCERTAIN,
+                    action = V8CleanAction.KEEP,
+                    reasons = listOf(
+                        "v8 status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED} " +
+                            "type=${V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT} offset=180",
+                        "v8 confidence=0.4500 ms=8"
+                    )
+                )
+            }
+
+        val stable = V8TailBoundarySelector.stabilize(marks)
+
+        assertEquals(7, V8TailBoundarySelector.firstBadTailOrdinal(stable))
+        (6..9).forEach { idx ->
+            assertEquals(V8ChapterMarkState.WRONG, stable.single { it.chapterIndex == idx }.state)
+        }
+    }
+
+    @Test
+    fun cleanGuardSkipsBoundedInconclusiveTransitionBandAndRejectsUnboundedWall() {
+        val boundedMarks = (0..5).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            (6..11).map { idx -> genericInconclusive(idx) } +
+            (12..15).map { idx -> mark(idx, V8ChapterMarkState.WRONG) }
+        val boundedStable = V8TailBoundarySelector.stabilize(boundedMarks)
+        assertEquals(13, V8TailBoundarySelector.firstBadTailOrdinal(boundedStable))
+        assertEquals(V8ChapterMarkState.WRONG, boundedStable.single { it.chapterIndex == 12 }.state)
+
+        // 13-chapter inconclusive wall exceeds 8-chapter skip + 1 inside window -> no credible clean guard.
+        val wallMarks = (0..5).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            (6..18).map { idx -> genericInconclusive(idx) } +
+            (19..22).map { idx -> mark(idx, V8ChapterMarkState.WRONG) }
+        val wallStable = V8TailBoundarySelector.stabilize(wallMarks)
+        assertEquals(null, V8TailBoundarySelector.firstBadTailOrdinal(wallStable))
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, wallStable.single { it.chapterIndex == 19 }.state)
+    }
+
+    @Test
+    fun sustainedBadTailIgnoresNonRiskInconclusiveRatioWithoutOverExtrapolatingSingleBadMark() {
+        val chapters = (0 until 40).map { V8ValidationChapter(it, "第${it + 1}章") }
+        val sustainedMarks = (0..7).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            listOf(mark(8, V8ChapterMarkState.WRONG)) +
+            (9..14).map { idx -> genericInconclusive(idx) } +
+            listOf(mark(15, V8ChapterMarkState.WRONG), mark(16, V8ChapterMarkState.WRONG))
+        val sustainedStable = V8TailBoundarySelector.stabilize(sustainedMarks)
+        assertEquals(9, V8TailBoundarySelector.firstBadTailOrdinal(sustainedStable))
+        val extrapolated = V8TailBoundarySelector.extrapolateBadTailSuffix(chapters, sustainedStable, boundaryIndex = 8)
+        assertTrue((17 until 40).all { idx ->
+            extrapolated.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG
+        })
+
+        // Isolated single WRONG surrounded by INCONCLUSIVEs must NOT trigger boundary or extrapolation.
+        val singleBadMarks = (0..7).map { idx -> mark(idx, V8ChapterMarkState.NORMAL) } +
+            listOf(mark(8, V8ChapterMarkState.WRONG)) +
+            (9..15).map { idx -> genericInconclusive(idx) }
+        val singleStable = V8TailBoundarySelector.stabilize(singleBadMarks)
+        assertEquals(null, V8TailBoundarySelector.firstBadTailOrdinal(singleStable))
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, singleStable.single { it.chapterIndex == 8 }.state)
+        val noExtrap = V8TailBoundarySelector.extrapolateBadTailSuffix(chapters, singleBadMarks, boundaryIndex = 8)
+        assertEquals(singleBadMarks.size, noExtrap.size)
+    }
+
+    @Test
+    fun extrapolateInteriorBadBlocksBridgesSingleSandwichedInconclusiveOnly() {
+        val chapters = (0 until 45).map { V8ValidationChapter(it, "第${it + 1}章") }
+        val baseNormals = (0..5).map { mark(it, V8ChapterMarkState.NORMAL) }
+        val singleInconclusiveMarks = baseNormals + listOf(
+            mark(10, V8ChapterMarkState.WRONG),
+            mark(14, V8ChapterMarkState.WRONG),
+            genericInconclusive(16),
+            mark(20, V8ChapterMarkState.WRONG),
+            mark(24, V8ChapterMarkState.WRONG)
+        ) + (30..35).map { mark(it, V8ChapterMarkState.NORMAL) }
+
+        val bridgedOut = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, singleInconclusiveMarks)
+        assertTrue((10..24).filter { it != 16 }.all { idx ->
+            bridgedOut.firstOrNull { it.chapterIndex == idx }?.state == V8ChapterMarkState.WRONG
+        })
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, bridgedOut.single { it.chapterIndex == 16 }.state)
+
+        // Two consecutive INCONCLUSIVEs inside the run must NOT bridge.
+        val doubleInconclusiveMarks = baseNormals + listOf(
+            mark(10, V8ChapterMarkState.WRONG),
+            mark(14, V8ChapterMarkState.WRONG),
+            genericInconclusive(16),
+            genericInconclusive(17),
+            mark(20, V8ChapterMarkState.WRONG),
+            mark(24, V8ChapterMarkState.WRONG)
+        ) + (30..35).map { mark(it, V8ChapterMarkState.NORMAL) }
+        val doubleOut = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, doubleInconclusiveMarks)
+        assertEquals(doubleInconclusiveMarks.size, doubleOut.size)
+
+        // Only 3 bad marks + 1 INCONCLUSIVE (< 4 bad / < 0.80 ratio) must NOT bridge.
+        val tooFewBadMarks = baseNormals + listOf(
+            mark(10, V8ChapterMarkState.WRONG),
+            genericInconclusive(14),
+            mark(18, V8ChapterMarkState.WRONG),
+            mark(22, V8ChapterMarkState.WRONG)
+        ) + (30..35).map { mark(it, V8ChapterMarkState.NORMAL) }
+        val tooFewOut = V8TailBoundarySelector.extrapolateInteriorBadBlocks(chapters, tooFewBadMarks)
+        assertEquals(tooFewBadMarks.size, tooFewOut.size)
+    }
+
     private fun genericInconclusive(index: Int): V8ChapterMarkResult {
         return mark(index, V8ChapterMarkState.INCONCLUSIVE).copy(
             suggestionState = V8NovelStateOutputType.UNCERTAIN,

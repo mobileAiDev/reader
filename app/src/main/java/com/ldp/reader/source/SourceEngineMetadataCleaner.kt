@@ -4,8 +4,16 @@ import java.util.Locale
 
 object SourceEngineMetadataCleaner {
     private val brTagRegex = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
-    private val paragraphTagRegex = Regex("""</?p[^>]*>""", RegexOption.IGNORE_CASE)
-    private val tagRegex = Regex("""<[^>]+>""")
+    private val paragraphTagRegex = Regex(
+        """(?is)</?p(?:\s++[a-z_:][a-z0-9_.:-]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s<>"'`=]++))?)*+\s*+/?>"""
+    )
+    private val paragraphOpenTagRegex = Regex(
+        """(?is)<p(?:\s++[a-z_:][a-z0-9_.:-]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s<>"'`=]++))?)*+\s*+/?>"""
+    )
+    private val paragraphCloseTagRegex = Regex("""</p\s*>""", RegexOption.IGNORE_CASE)
+    private val tagRegex = Regex(
+        """(?is)<!--[\s\S]*?-->|<!DOCTYPE\b[^>]*>|</?[a-z][a-z0-9:-]{0,20}(?:\s++[a-z_:][a-z0-9_.:-]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s<>"'`=]++))?)*+\s*+/?>"""
+    )
     private val whitespaceRegex = Regex("""\s+""")
     private val nbspEntityRegex = Regex("""(?i)&(?:amp;)?nbsp;?""")
     private val bareNbspRegex = Regex("""(?i)\bnbsp;?\b""")
@@ -45,8 +53,8 @@ object SourceEngineMetadataCleaner {
     fun cleanContent(value: String?): String {
         return decodeEntities(value.orEmpty())
             .replace(brTagRegex, "\n")
-            .replace(Regex("""</p\s*>""", RegexOption.IGNORE_CASE), "\n")
-            .replace(Regex("""<p[^>]*>""", RegexOption.IGNORE_CASE), "\n")
+            .replace(paragraphCloseTagRegex, "\n")
+            .replace(paragraphOpenTagRegex, "\n")
             .replace(tagRegex, "")
             .replace(Regex("""[ \t\x0B\f\r]+"""), " ")
             .lineSequence()

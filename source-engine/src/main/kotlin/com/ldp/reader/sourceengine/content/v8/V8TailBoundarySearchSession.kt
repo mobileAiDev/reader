@@ -48,7 +48,13 @@ class V8TailBoundarySearchSession(
     private var effectiveMaxProbedChapters = maxProbedChapters
     private var maxEmittedPercent = 0
     private var expStep = INITIAL_EXP_STEP
-    private var gapVerifyCompleted = false
+    private var gapVerifyRounds = 0
+    private var inconclusiveTailExpanded = false
+    private var tailDiscoveryPatchyPending = false
+    private var isolatedCleanConfirmed = false
+    private var lastBinaryLo: Int? = null
+    private var lastBinaryHi: Int? = null
+    private var binaryNoProgressRounds = 0
     private var pendingBatch: Batch? = null
 
     var currentPhase: Phase = when {
@@ -164,7 +170,11 @@ class V8TailBoundarySearchSession(
         return built
     }
 
-    fun acceptBatch(batchTargets: Set<Int>, planningMarks: List<V8ChapterMarkResult>) {
+    fun acceptBatch(
+        batchTargets: Set<Int>,
+        planningMarks: List<V8ChapterMarkResult>,
+        updatedPriorMarks: List<V8ChapterMarkResult> = emptyList()
+    ) {
         val current = pendingBatch ?: error("No active batch pending")
         require(batchTargets == current.targetIndexes) {
             "accepted batch targets must match pending batch"
@@ -173,6 +183,12 @@ class V8TailBoundarySearchSession(
 
         batchTargets.forEach { chapterIndex ->
             positionByChapterIndex[chapterIndex]?.let(probedPositions::add)
+        }
+        updatedPriorMarks.forEach { mark ->
+            val pos = positionByChapterIndex[mark.chapterIndex] ?: return@forEach
+            if (pos in probedPositions) {
+                marksByPos[pos] = mark
+            }
         }
         planningMarks.forEach { mark ->
             if (mark.chapterIndex in batchTargets) {
@@ -195,17 +211,26 @@ class V8TailBoundarySearchSession(
             return
         }
         if (completedPhase == Phase.GAP_VERIFY) {
-            gapVerifyCompleted = true
+            gapVerifyRounds += 1
+            updateEffectiveBudgetForPatchy()
+            val bracket = computeBracket()
+            if (bracket != null &&
+                gapVerifyRounds < MAX_GAP_VERIFY_ROUNDS &&
+                probedPositions.size < effectiveMaxProbedChapters &&
+                hasLargeProbedGap(bracket.hi)
+            ) {
+                currentPhase = Phase.GAP_VERIFY
+                return
+            }
             transitionAfterTailOrPatchy()
             return
         }
         updateEffectiveBudgetForPatchy()
-        if (probedPositions.size >= effectiveMaxProbedChapters &&
-            completedPhase != Phase.BOUNDARY_REFINE
-        ) {
+        if (probedPositions.size >= effectiveMaxProbedChapters) {
             // Still allow one bounded refinement if a clean guard hasn't been filled and hard cap not blown.
             val bracket = computeBracket()
-            if (bracket != null &&
+            if (completedPhase != Phase.BOUNDARY_REFINE &&
+                bracket != null &&
                 probedPositions.size < effectiveMaxProbedChapters + GUARD_HARD_BUFFER &&
                 unprobedBoundaryGuard(bracket.hi).isNotEmpty()
             ) {
@@ -230,12 +255,26 @@ class V8TailBoundarySearchSession(
                 tailProbedMarks.all { (_, mark) -> mark.state == V8ChapterMarkState.NORMAL }
             ) {
                 if (scheduleLengthCliffPatchyProbeIfAny()) {
+                    tailDiscoveryPatchyPending = true
                     currentPhase = Phase.PATCHY_EXPAND
                     return
                 }
                 earlyStoppedClean = true
                 currentPhase = Phase.DONE
                 return
+            }
+
+            if (!hasBad) {
+                if (scheduleLengthCliffPatchyProbeIfAny()) {
+                    tailDiscoveryPatchyPending = true
+                    currentPhase = Phase.PATCHY_EXPAND
+                    return
+                }
+                if (scheduleInconclusiveTailExpansionIfNeeded()) {
+                    tailDiscoveryPatchyPending = true
+                    currentPhase = Phase.PATCHY_EXPAND
+                    return
+                }
             }
 
             val tailNearStart = (chapters.size - DENSE_TAIL_CHECK_WINDOW).coerceAtLeast(0)
@@ -254,11 +293,19 @@ class V8TailBoundarySearchSession(
             val confirmedIsolated = badSeedPositionsForIsolatedCheck.isNotEmpty() &&
                 badSeedPositionsForIsolatedCheck.all { seed ->
                     (-2..2).all { delta ->
-                        delta == 0 || !isBadPos(seed + delta)
+                        if (delta == 0) {
+                            true
+                        } else {
+                            val neighbor = seed + delta
+                            neighbor !in chapters.indices ||
+                                isNormalPos(neighbor) ||
+                                isTransparentNonStoryPos(neighbor)
+                        }
                     }
                 } &&
                 marksByPos.keys.none { pos -> isBadPos(pos) && pos !in badSeedPositionsForIsolatedCheck }
             if (confirmedIsolated) {
+                isolatedCleanConfirmed = true
                 if (scheduleDeepSparseProbeIfNeeded(null)) {
                     currentPhase = Phase.PATCHY_EXPAND
                     return
@@ -275,18 +322,45 @@ class V8TailBoundarySearchSession(
 
         if (completedPhase == Phase.PATCHY_EXPAND) {
             updateEffectiveBudgetForPatchy()
-            transitionAfterTailOrPatchy()
-            return
+            if (patchyPendingPositions.isNotEmpty() &&
+                probedPositions.size < effectiveMaxProbedChapters + GUARD_HARD_BUFFER
+            ) {
+                currentPhase = Phase.PATCHY_EXPAND
+                return
+            }
+            val fromTailDiscovery = tailDiscoveryPatchyPending
+            tailDiscoveryPatchyPending = false
+            if (!fromTailDiscovery || computeBracket() == null) {
+                transitionAfterTailOrPatchy()
+                return
+            }
         }
 
         val bracket = computeBracket()
         if (bracket == null) {
+            binaryNoProgressRounds = 0
+            lastBinaryLo = null
+            lastBinaryHi = null
             transitionAfterTailOrPatchy()
             return
         }
 
+        if (completedPhase == Phase.BINARY_SEARCH) {
+            if (bracket.verifiedLo == lastBinaryLo && bracket.hi == lastBinaryHi) {
+                binaryNoProgressRounds += 1
+            } else {
+                binaryNoProgressRounds = 0
+            }
+            lastBinaryLo = bracket.verifiedLo
+            lastBinaryHi = bracket.hi
+        } else {
+            binaryNoProgressRounds = 0
+            lastBinaryLo = null
+            lastBinaryHi = null
+        }
+
         if (completedPhase == Phase.BOUNDARY_REFINE && unprobedBoundaryGuard(bracket.hi).isEmpty()) {
-            if (!gapVerifyCompleted && hasLargeProbedGap(bracket.hi)) {
+            if (gapVerifyRounds < MAX_GAP_VERIFY_ROUNDS && hasLargeProbedGap(bracket.hi)) {
                 currentPhase = Phase.GAP_VERIFY
             } else {
                 transitionAfterTailOrPatchy()
@@ -314,7 +388,9 @@ class V8TailBoundarySearchSession(
             return
         }
 
-        if (hi - verifiedLo > BINARY_STOP_GAP) {
+        if (hi - verifiedLo > BINARY_STOP_GAP &&
+            binaryNoProgressRounds < MAX_BINARY_INCONCLUSIVE_STALL_ROUNDS
+        ) {
             currentPhase = Phase.BINARY_SEARCH
             return
         }
@@ -325,7 +401,7 @@ class V8TailBoundarySearchSession(
             return
         }
 
-        if (!gapVerifyCompleted && hasLargeProbedGap(hi)) {
+        if (gapVerifyRounds < MAX_GAP_VERIFY_ROUNDS && hasLargeProbedGap(hi)) {
             currentPhase = Phase.GAP_VERIFY
         } else {
             transitionAfterTailOrPatchy()
@@ -392,9 +468,37 @@ class V8TailBoundarySearchSession(
     }
 
     private fun updateEffectiveBudgetForPatchy() {
-        if (hasDisjointEarlierBadBlock()) {
+        val bracket = computeBracket()
+        val tailLo = bracket?.verifiedLo
+        val hasBadAdjacentNormalAboveTailLo = tailLo != null && marksByPos.any { (pos, mark) ->
+            pos > tailLo &&
+                mark.state == V8ChapterMarkState.NORMAL &&
+                (isBadPos(pos - 1) || isBadPos(pos + 1))
+        }
+        if (hasDisjointEarlierBadBlock(bracket) || hasBadAdjacentNormalAboveTailLo) {
             effectiveMaxProbedChapters = maxOf(effectiveMaxProbedChapters, maxProbedChapters + PATCHY_EXTRA_BUDGET)
         }
+    }
+
+    private fun scheduleInconclusiveTailExpansionIfNeeded(): Boolean {
+        if (inconclusiveTailExpanded) return false
+        if (earlyStoppedClean || hasAnyBadOrSuspectMark) return false
+        val hasInconclusiveTail = marksByPos.values.any { mark -> mark.state == V8ChapterMarkState.INCONCLUSIVE }
+        if (!hasInconclusiveTail) return false
+        inconclusiveTailExpanded = true
+        val remainingBudget = (effectiveMaxProbedChapters - probedPositions.size).coerceAtLeast(0)
+        if (remainingBudget == 0) return false
+        val additions = LinkedHashSet<Int>()
+        for (offset in INCONCLUSIVE_TAIL_EXPAND_OFFSETS) {
+            val pos = (chapters.size - offset).coerceIn(0, chapters.lastIndex)
+            if (pos !in probedPositions && !isTransparentNonStoryPos(pos)) {
+                additions.add(pos)
+                if (additions.size >= minOf(PATCHY_MAX_BATCH_SIZE, remainingBudget)) break
+            }
+        }
+        if (additions.isEmpty()) return false
+        patchyPendingPositions.addAll(additions)
+        return true
     }
 
     private fun scheduleLengthCliffPatchyProbeIfAny(): Boolean {
@@ -486,6 +590,17 @@ class V8TailBoundarySearchSession(
             val leftBad = run.first()
             val rightBad = run.last()
             val rightNormal = sortedStoryNormal.firstOrNull { it > rightBad }
+            if (rightNormal == null && rightBad < chapters.lastIndex) {
+                val rightEdgeEnd = minOf(chapters.lastIndex, rightBad + PATCHY_RIGHT_EDGE_LOOKAHEAD)
+                var addedRight = 0
+                for (p in (rightBad + 1)..rightEdgeEnd) {
+                    if (p !in probedPositions && !isTransparentNonStoryPos(p)) {
+                        additions.add(p)
+                        addedRight += 1
+                        if (addedRight >= PATCHY_RIGHT_EDGE_PROBE_CAP) break
+                    }
+                }
+            }
             if (leftBad >= tailLo && (rightNormal == null || !hasInternalCleanIslandAboveTailLo)) continue
             val leftNormal = sortedStoryNormal.lastOrNull { it < leftBad }
 
@@ -572,6 +687,43 @@ class V8TailBoundarySearchSession(
             }
         }
 
+        // Disambiguate bad-adjacent isolated NORMALs and bad-bracketed blind spans strictly above tailLo.
+        if (tailLo < Int.MAX_VALUE) {
+            val normalsAboveTailLo = sortedStoryNormal.filter { it > tailLo }
+            for (n in normalsAboveTailLo) {
+                val hasBadAdjacent = isBadPos(n - 1) || isBadPos(n + 1)
+                val sandwichedByBad = allBad.any { it < n } && allBad.any { it > n }
+                if (!isNormalPos(n - 1) && !isNormalPos(n + 1) && (hasBadAdjacent || sandwichedByBad)) {
+                    val rightNeighbor = n + 1
+                    if (rightNeighbor in chapters.indices &&
+                        rightNeighbor !in probedPositions &&
+                        !isTransparentNonStoryPos(rightNeighbor)
+                    ) {
+                        additions.add(rightNeighbor)
+                    }
+                    val leftNeighbor = n - 1
+                    if (leftNeighbor in chapters.indices &&
+                        leftNeighbor !in probedPositions &&
+                        !isTransparentNonStoryPos(leftNeighbor)
+                    ) {
+                        additions.add(leftNeighbor)
+                    }
+                }
+            }
+            for (k in 0 until normalsAboveTailLo.lastIndex) {
+                val n1 = normalsAboveTailLo[k]
+                val n2 = normalsAboveTailLo[k + 1]
+                val edgeBadAdjacent = isBadPos(n1 - 1) || isBadPos(n1 + 1) || isBadPos(n2 - 1) || isBadPos(n2 + 1)
+                val bracketedByBad = allBad.any { it < n1 } && allBad.any { it > n2 }
+                if (n2 - n1 > 2 &&
+                    (bracketedByBad || edgeBadAdjacent) &&
+                    probedPositions.none { pos -> pos in (n1 + 1) until n2 }
+                ) {
+                    nearestUnprobedInOpenRange(n1, n2)?.let(additions::add)
+                }
+            }
+        }
+
         // Also refine unprobed narrow gap (2..6) at the start of the final trailing bad cluster if computeBracket
         // skipped past an internal clean guard due to HOLE_SKIP_LOOKBACK_CHAPTERS.
         val highestNormal = sortedStoryNormal.lastOrNull()
@@ -602,6 +754,16 @@ class V8TailBoundarySearchSession(
         if (probedPositions.size >= hardCap) {
             currentPhase = Phase.DONE
             return
+        }
+        if (isolatedCleanConfirmed) {
+            val foundAdditionalBad = marksByPos.keys.any { pos ->
+                isBadPos(pos) && pos !in badSeedPositionsForIsolatedCheck
+            }
+            if (!foundAdditionalBad) {
+                currentPhase = Phase.DONE
+                return
+            }
+            isolatedCleanConfirmed = false
         }
         val bracket = computeBracket()
         if (scheduleEarlierBlockExpansion(bracket)) {
@@ -733,7 +895,9 @@ class V8TailBoundarySearchSession(
         val lo = bracket.verifiedLo ?: return nextExponentialBatch()
         val hi = bracket.hi
         val span = hi - lo
-        if (span <= BINARY_STOP_GAP) return nextBoundaryRefineBatch()
+        if (span <= BINARY_STOP_GAP || binaryNoProgressRounds >= MAX_BINARY_INCONCLUSIVE_STALL_ROUNDS) {
+            return nextBoundaryRefineBatch()
+        }
 
         val positions = LinkedHashSet<Int>()
         if (spansUnverifiedShortcut(lo, hi, bracket.unverifiedCleanCandidate)) {
@@ -746,25 +910,104 @@ class V8TailBoundarySearchSession(
             }
         }
         val mid = (lo + hi) / 2
-        if (span >= PAIR_BINARY_THRESHOLD) {
-            addUnprobedPair(mid, positions)
-        } else if (mid in (lo + 1) until hi && mid !in probedPositions) {
-            positions.add(mid)
-        }
-        if (positions.isEmpty()) {
-            // Pick nearest unprobed position inside (lo, hi) near mid.
-            val fallback = (1 until span)
-                .asSequence()
-                .flatMap { delta -> sequenceOf(mid - delta, mid + delta) }
-                .firstOrNull { candidate -> candidate in (lo + 1) until hi && candidate !in probedPositions }
-            if (fallback != null) {
-                positions.add(fallback)
+        val midLandedOnInconclusive = mid in probedPositions && isNonSuspectInconclusivePos(mid)
+        if (!midLandedOnInconclusive) {
+            if (span >= PAIR_BINARY_THRESHOLD) {
+                addUnprobedPair(mid, positions)
+            } else if (mid in (lo + 1) until hi && mid !in probedPositions) {
+                positions.add(mid)
             }
+        }
+        if (positions.isEmpty() || midLandedOnInconclusive) {
+            addStridedInteriorProbes(lo, hi, positions)
         }
         if (positions.isEmpty()) {
             return nextBoundaryRefineBatch()
         }
         return toBatch(Phase.BINARY_SEARCH, positions.take(batchSize))
+    }
+
+    private fun isNonSuspectInconclusivePos(pos: Int): Boolean {
+        val mark = marksByPos[pos] ?: return false
+        return mark.state == V8ChapterMarkState.INCONCLUSIVE && !isBadOrSuspect(mark)
+    }
+
+    private fun addStridedInteriorProbes(lo: Int, hi: Int, out: LinkedHashSet<Int>) {
+        val remainingBudget = (effectiveMaxProbedChapters - probedPositions.size).coerceAtLeast(0)
+        val cap = minOf(BINARY_STALL_STRIDE_PROBES, batchSize - out.size, remainingBudget - out.size)
+            .coerceAtLeast(0)
+        if (cap <= 0) return
+        val interiorProbed = LinkedHashSet<Int>().apply {
+            probedPositions.filterTo(this) { it in (lo + 1) until hi }
+            out.filterTo(this) { it in (lo + 1) until hi }
+        }
+        val anchors = ArrayList<Int>(interiorProbed.size + 2).apply {
+            add(lo)
+            addAll(interiorProbed.sorted())
+            add(hi)
+        }
+        val exhaustedGaps = HashSet<Long>()
+        repeat(cap) {
+            var chosenIdx = -1
+            var chosenCandidate: Int? = null
+            var bestSpan = 1
+            for (i in 0 until anchors.lastIndex) {
+                val left = anchors[i]
+                val right = anchors[i + 1]
+                val span = right - left
+                if (span <= bestSpan) continue
+                val key = (left.toLong() shl 32) or (right.toLong() and 0xFFFF_FFFFL)
+                if (key in exhaustedGaps) continue
+                val cand = findNearestUnprobedStoryInOpenRange(
+                    lo = left,
+                    hi = right,
+                    anchor = (left + right) / 2,
+                    exclude = out
+                )
+                if (cand == null) {
+                    exhaustedGaps.add(key)
+                } else {
+                    bestSpan = span
+                    chosenIdx = i
+                    chosenCandidate = cand
+                }
+            }
+            val candidate = chosenCandidate ?: return
+            out.add(candidate)
+            anchors.add(chosenIdx + 1, candidate)
+        }
+    }
+
+    private fun findNearestUnprobedStoryInOpenRange(
+        lo: Int,
+        hi: Int,
+        anchor: Int,
+        exclude: Set<Int>
+    ): Int? {
+        val clamped = anchor.coerceIn(lo + 1, hi - 1)
+        if (clamped !in probedPositions && !isTransparentNonStoryPos(clamped) && clamped !in exclude) {
+            return clamped
+        }
+        val maxDelta = maxOf(clamped - (lo + 1), (hi - 1) - clamped)
+        for (delta in 1..maxDelta) {
+            val left = clamped - delta
+            if (left in (lo + 1) until hi &&
+                left !in probedPositions &&
+                !isTransparentNonStoryPos(left) &&
+                left !in exclude
+            ) {
+                return left
+            }
+            val right = clamped + delta
+            if (right in (lo + 1) until hi &&
+                right !in probedPositions &&
+                !isTransparentNonStoryPos(right) &&
+                right !in exclude
+            ) {
+                return right
+            }
+        }
+        return null
     }
 
     private fun spansUnverifiedShortcut(lo: Int, hi: Int, unverifiedClean: Int?): Boolean {
@@ -777,7 +1020,7 @@ class V8TailBoundarySearchSession(
         val bracket = computeBracket() ?: return null
         val remaining = unprobedBoundaryGuard(bracket.hi)
         if (remaining.isEmpty()) {
-            return if (!gapVerifyCompleted && hasLargeProbedGap(bracket.hi)) {
+            return if (gapVerifyRounds < MAX_GAP_VERIFY_ROUNDS && hasLargeProbedGap(bracket.hi)) {
                 nextGapVerifyBatch()
             } else {
                 null
@@ -885,6 +1128,12 @@ class V8TailBoundarySearchSession(
         private const val BOUNDARY_REFINE_AFTER = 3
         private const val GAP_VERIFY_THRESHOLD = 48
         private const val MAX_GAP_VERIFY_PROBES = 4
+        private const val MAX_GAP_VERIFY_ROUNDS = 2
+        private const val BINARY_STALL_STRIDE_PROBES = 4
+        private const val MAX_BINARY_INCONCLUSIVE_STALL_ROUNDS = 3
+        private val INCONCLUSIVE_TAIL_EXPAND_OFFSETS = intArrayOf(7, 8, 10, 11, 14, 18, 20, 40)
+        private const val PATCHY_RIGHT_EDGE_LOOKAHEAD = 4
+        private const val PATCHY_RIGHT_EDGE_PROBE_CAP = 4
         private const val PATCHY_EXTRA_BUDGET = 24
         private const val PATCHY_CLIFF_MIN_REF_LEN = 2_400
         private const val PATCHY_CLIFF_RATIO_NUM = 55

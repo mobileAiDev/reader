@@ -335,7 +335,13 @@ object V8CrossSourceVerifier {
         bookCastProfile: V8BookCastProfile? = null,
         peerMedianLength: Int? = null
     ): Boolean {
-        if (reasons.any { it.contains("fragmentSoup") || it.contains("extrapolated") }) {
+        if (reasons.any {
+                it.contains("fragmentSoup") ||
+                    it.contains("extrapolated") ||
+                    it.contains("duplicateChapterOf=") ||
+                    it.contains("duplicateSuffixOf=")
+            }
+        ) {
             return false
         }
         val cleaned = cleanerDetector.cleanBody(rawContent, chapterTitle)

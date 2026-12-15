@@ -22,11 +22,15 @@ import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
 import com.ldp.reader.sourceengine.content.v8.V8ChapterInput
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkResult
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
+import com.ldp.reader.sourceengine.content.v8.V8ChapterQualityType
 import com.ldp.reader.sourceengine.content.v8.V8CleanAction
 import com.ldp.reader.sourceengine.content.v8.V8ContentQualitySignal
 import com.ldp.reader.sourceengine.content.v8.V8NovelStateOutputType
+import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
+import com.ldp.reader.sourceengine.content.v8.V8SparseSemanticModel
+import com.ldp.reader.sourceengine.content.v8.V8TailBoundarySelector
 import com.ldp.reader.sourceengine.search.RankedSearchBook
 import com.ldp.reader.widget.page.TxtChapter
 import kotlinx.coroutines.CoroutineScope
@@ -209,6 +213,7 @@ class SourceEngineReaderContentProviderTest {
             assertEquals(V8ChapterMarkState.NORMAL.name, displayChapters[84].sourceIntegrityState)
             assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[85].sourceIntegrityState)
             assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[126].sourceIntegrityState)
+            assertEquals(42, applied.hidden)
 
             val validationCountBeforeCacheHit = validatedTargetBatches.size
             provider.prepareBookContentTierResult(
@@ -10251,8 +10256,8 @@ class SourceEngineReaderContentProviderTest {
     }
 
     @Test
-    fun concurrentLightAndFullCatalogValidationCoalesceAnchorFetchesAndReportSchema41() = runBlocking {
-        assertEquals(41, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+    fun concurrentLightAndFullCatalogValidationCoalesceAnchorFetchesAndReportSchema42() = runBlocking {
+        assertEquals(42, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
         val baseUrl = "https://coalesce-v8.example"
         val title = "并发去重测试书"
         val author = "测试作者"
@@ -10369,6 +10374,716 @@ class SourceEngineReaderContentProviderTest {
             )
         } finally {
             cacheRoot.deleteRecursively()
+        }
+    }
+
+    private fun distinctStoryChapterHtml(index: Int, heroA: String, heroB: String, setting: String): String {
+        val paragraphs = listOf(
+            "第${index}章清晨雾霭刚散，${heroA}便推开${setting}东侧木门，沿着青砖古道一路清点昨夜巡逻留下的记号。",
+            "行至半山石亭时，${heroB}早已捧着一卷泛黄的文书静候多时，见他走近便将第${index}份驿站急报递了过来。",
+            "两人就着凉亭石桌摊开舆图细看，墨线标注的山川关隘与渡口水势错综复杂，几处红圈格外醒目。",
+            "${heroA}抬指点在北岸渡口位置，低声推断对岸人马会在入夜后借潮汐暗渡，提醒守备队提前换防。",
+            "${heroB}取来炭笔在旁侧添上两行批注，又从竹筒里倒出几粒清心丹分装妥当，备作连夜赶路之用。",
+            "午后烈日渐盛，集市茶棚里南来北往的商旅纷纷落座歇脚，谈笑间夹杂着各处矿脉与药材行市的近况。",
+            "暮鼓敲响前，${heroA}与${heroB}回到${setting}正堂复命，将沿途查明的线索逐条誊录进账册归档。",
+            "夜深灯熄之际，值守弟子拎着风灯绕廊巡视一圈，确定窗扉门闩俱已落锁稳妥，才转身隐入长廊暗影之中。",
+            "次日卯时初刻，城楼铜钟连鸣三声，校场新调来的百余名弓弩手列队演练穿甲箭阵，木靶应声碎裂。",
+            "${heroA}绕过兵器架走进内库核验粮草清单，发现第${index}批运抵关内的盐铁匣印竟被人悄悄调换过封泥。",
+            "闻讯赶来的${heroB}立刻召来管库书吏对质笔迹，翻开去冬今春的出入流水簿逐页比对印鉴真伪。",
+            "窗外朔风卷着残雪扑打在窗纸上，炉火噼啪作响，映得案头那半截断箭与密信字迹愈发清晰。",
+            "入夜后雨势转急，${heroA}独自登上望楼远眺南面烽燧，只见官道尽头隐约亮起两盏报信用的赤色灯笼。",
+            "片刻之后，快马蹄声踏碎泥水直奔寨门而来，第${index}路斥候终于赶在子时封关之前送回了完整军情。",
+            "三更梆响刚过，${heroB}便携着军医与工匠巡视伤兵营帐，逐一查验箭伤敷药与干粮车辙印记的深浅。",
+            "东方既白之时，号角吹彻南北两座石垒，将士整肃甲胄列阵迎候黎明后的新一轮巡边哨探任务。"
+        )
+        return "<html><body><div id=\"content\">${paragraphs.joinToString("\n")}</div></body></html>"
+    }
+
+    private fun proseSoupHtml(): String {
+        val snippets = listOf(
+            "程咬金挥舞宣花斧站在校场边哈哈大笑，望着远方烟尘说道这一战定要大获全胜，陛下自有厚赏。",
+            "白童惜盯着桌上的咖啡杯微微走神，陆先生轻声问道今晚是否还要加班处理财务报表。",
+            "周然收起飞剑纵身掠入迷雾幽谷，韩长老提醒众人前方禁制危机四伏切勿轻举妄动。",
+            "艾莉丝按下舰桥总控台上的红色警报按钮，星舰外围防御护盾在陨石撞击下剧烈闪烁。",
+            "赵无极冷哼一声震碎了漫天金色符箓，对王腾说道区区残阵也想困住我等神宗传人。",
+            "叶知秋推开便利店玻璃门买了一瓶苏打水，转身看见林小婉正站在地铁站台前挥手。",
+            "韩厉在炼丹房外静候地火慢慢熄灭，随即取出一枚碧绿丹药仔仔细细地放进玉瓶中。",
+            "苏婉儿挽着竹篮走过青石小桥望向远山，耳边传来早市摊贩热情招揽过往行人的声音。",
+            "陈北玄负手立于云海之巅俯瞰万城灯火，苏仙子淡淡问道百年之约是否还算数。",
+            "安德鲁启动了火星殖民地第三号反应堆，刘博士皱眉看着传感器屏幕上的红灯闪烁。",
+            "陆少游把玩着黑色玉简嘴角露出一抹笑意，李掌门沉声道此事绝不可泄露给外宗之人。",
+            "王腾踩着金色祥云大喝一声镇压四方来敌，城头守军顿时爆发出震耳欲聋的欢呼声。"
+        )
+        return "<html><body><div id=\"content\">${snippets.joinToString("") { "<p>$it</p>" }}</div></body></html>"
+    }
+
+    @Test
+    fun failedProbeRecoversViaSequentialRetryAndPersistentFailurePublishesFailedNotCompleted() = runBlocking {
+        // Part A: transient failure on first probe of chapter 30 recovers via sequential retry without caching failure.
+        val transientBaseUrl = "https://transient-retry-v8.example"
+        val transientTitle = "瞬时失败重试测试书"
+        val author = "合成作者"
+        val titles30 = (1..30).map { idx -> "第${idx}章 正文" }
+        val transientSource = changduSource("瞬时重试源", transientBaseUrl)
+        val transientResponses = customCatalogFixture(transientBaseUrl, transientTitle, author, titles30) { index, _ ->
+            distinctStoryChapterHtml(index, "陈林", "周婉", "青石渡")
+        }
+        val fetchCounts = Collections.synchronizedMap(LinkedHashMap<String, Int>())
+        val transientDelegate = MapFetcher(transientResponses)
+        val transientFetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                val count = synchronized(fetchCounts) {
+                    val next = (fetchCounts[request.url] ?: 0) + 1
+                    fetchCounts[request.url] = next
+                    next
+                }
+                if (request.url == "$transientBaseUrl/book/1/30.html" && count == 1) {
+                    throw IOException("HTTP 503 transient busy")
+                }
+                return transientDelegate.fetch(request)
+            }
+        }
+        val transientEngine = LegadoSourceEngine(transientFetcher)
+        val transientCacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-transient-retry").toFile()
+        val validator = V8SourceChapterValidator(V8SparseSemanticModel())
+        val transientProvider = SourceEngineReaderContentProvider(
+            engine = transientEngine,
+            searchEngine = transientEngine,
+            detailProbeEngine = transientEngine,
+            sourceProvider = { listOf(transientSource) },
+            sourceFinder = { transientSource },
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { transientCacheRoot } },
+            v8Validator = { request -> validator.validate(request) }
+        )
+        val transientBook = sourceBook(transientSource, transientTitle, author, titles30.last())
+        val transientRouteId = SourceEngineBookRoute.bookId(transientBook)
+        val transientCollBook = CollBookBean().apply {
+            set_id("source_engine_shelf_transient-retry")
+            this.title = transientTitle
+            this.author = author
+        }
+        try {
+            transientProvider.prepareBookContentTierResult(
+                transientRouteId,
+                transientCollBook,
+                persist = false,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            val terminal = withTimeout(20_000L) {
+                while (true) {
+                    val p = transientProvider.fullCatalogV8ProgressForBook(transientRouteId, transientCollBook)
+                    if (p != null && !p.running) return@withTimeout p
+                    delay(10L)
+                }
+                error("unreachable")
+            }
+            assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
+            assertEquals(0, terminal.wrong)
+            assertEquals(2, fetchCounts["$transientBaseUrl/book/1/30.html"])
+
+            val displayChapters = titles30.mapIndexed { offset, chTitle ->
+                val ch = SourceChapter(transientSource, transientBook, offset, chTitle, "$transientBaseUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(ch)
+                    this.title = chTitle
+                }
+            }
+            SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+            assertEquals(V8ChapterMarkState.NORMAL.name, displayChapters[29].sourceIntegrityState)
+        } finally {
+            transientProvider.cancelV8ValidationForBook(transientRouteId, transientCollBook, "test-finished")
+            transientCacheRoot.deleteRecursively()
+        }
+
+        // Part B: persistent failure across all probed target chapters yields FAILED (not COMPLETED wrong=0) and does not cache/poison registry.
+        SourceEngineCatalogMarkRegistry.clearForTest()
+        val failBaseUrl = "https://persistent-fail-v8.example"
+        val failTitle = "全错全失败测试书"
+        val failSource = changduSource("持续失败源", failBaseUrl)
+        val failResponses = customCatalogFixture(failBaseUrl, failTitle, author, titles30) { index, _ ->
+            distinctStoryChapterHtml(index, "陈林", "周婉", "青石渡")
+        }
+        val failDelegate = MapFetcher(failResponses)
+        val failFetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                if (request.url.endsWith(".html") && request.url != "$failBaseUrl/book/1/1.html") {
+                    val chapterNum = request.url.substringAfterLast("/").substringBefore(".html").toIntOrNull() ?: 0
+                    if (chapterNum > 18) {
+                        throw IOException("HTTP 503 persistent error")
+                    }
+                }
+                return failDelegate.fetch(request)
+            }
+        }
+        val failEngine = LegadoSourceEngine(failFetcher)
+        val failCacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-persistent-fail").toFile()
+        val failCache = SourceEngineV8MarkCache { failCacheRoot }
+        val failProvider = SourceEngineReaderContentProvider(
+            engine = failEngine,
+            searchEngine = failEngine,
+            detailProbeEngine = failEngine,
+            sourceProvider = { listOf(failSource) },
+            sourceFinder = { failSource },
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { failCache },
+            v8Validator = { request ->
+                val targets = request.markableChapterIndexes.orEmpty()
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = V8ChapterMarkState.INCONCLUSIVE,
+                        confidence = 0.2,
+                        qualityType = V8ChapterQualityType.TOO_SHORT_UNCERTAIN,
+                        suggestionState = V8NovelStateOutputType.UNCERTAIN,
+                        action = V8CleanAction.KEEP,
+                        reasons = listOf("fetch-failed-inconclusive")
+                    )
+                }
+                V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+            }
+        )
+        val failBook = sourceBook(failSource, failTitle, author, titles30.last())
+        val failRouteId = SourceEngineBookRoute.bookId(failBook)
+        val failCollBook = CollBookBean().apply {
+            set_id("source_engine_shelf_persistent-fail")
+            this.title = failTitle
+            this.author = author
+        }
+        try {
+            failProvider.prepareBookContentTierResult(
+                failRouteId,
+                failCollBook,
+                persist = false,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            val terminal = withTimeout(20_000L) {
+                while (true) {
+                    val p = failProvider.fullCatalogV8ProgressForBook(failRouteId, failCollBook)
+                    if (p != null && !p.running) return@withTimeout p
+                    delay(10L)
+                }
+                error("unreachable")
+            }
+            assertEquals(SourceEngineV8ScanPhase.FAILED, terminal.phase)
+            assertEquals(0, terminal.wrong)
+            assertEquals(null, terminal.progressPercent)
+            assertTrue("cache must remain empty after all-inconclusive failed scan", failCache.summaries().isEmpty())
+
+            val displayChapters = titles30.mapIndexed { offset, chTitle ->
+                val ch = SourceChapter(failSource, failBook, offset, chTitle, "$failBaseUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(ch)
+                    this.title = chTitle
+                }
+            }
+            val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+            assertEquals(0, stats.matched)
+        } finally {
+            failProvider.cancelV8ValidationForBook(failRouteId, failCollBook, "test-finished")
+            failCacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nonStoryChaptersArePersistedInMarksButExcludedFromWrongProgressAndHiddenCount() = runBlocking {
+        val baseUrl = "https://non-story-exclude-v8.example"
+        val title = "非正文排除计数测试书"
+        val author = "合成作者"
+        val titles = (1..24).map { idx -> "第${idx}章 正文" }
+        val source = changduSource("非正文测试源", baseUrl)
+        val responses = customCatalogFixture(baseUrl, title, author, titles) { index, _ ->
+            distinctStoryChapterHtml(index, "沈策", "许青", "云栖谷")
+        }
+        val engine = LegadoSourceEngine(MapFetcher(responses))
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-non-story").toFile()
+        val markCache = SourceEngineV8MarkCache { cacheRoot }
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            v8Validator = { request ->
+                val targets = request.markableChapterIndexes.orEmpty().toSortedSet()
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    val isNonStory = idx in 22..23
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = if (isNonStory) V8ChapterMarkState.NON_STORY else V8ChapterMarkState.NORMAL,
+                        confidence = 0.90,
+                        qualityType = if (isNonStory) V8ChapterQualityType.NON_STORY else V8ChapterQualityType.CLEAN_STORY,
+                        suggestionState = if (isNonStory) V8NovelStateOutputType.NON_STORY else V8NovelStateOutputType.NORMAL,
+                        action = if (isNonStory) V8CleanAction.MARK_ONLY else V8CleanAction.KEEP,
+                        reasons = listOf("non-story-test")
+                    )
+                }
+                V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+            }
+        )
+        val book = sourceBook(source, title, author, titles.last())
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_non-story-test")
+            this.title = title
+            this.author = author
+        }
+        try {
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = false,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            val terminal = withTimeout(20_000L) {
+                while (true) {
+                    val p = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+                    if (p != null && !p.running) return@withTimeout p
+                    delay(10L)
+                }
+                error("unreachable")
+            }
+            assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
+            assertEquals(0, terminal.wrong)
+
+            val displayChapters = titles.mapIndexed { offset, chTitle ->
+                val ch = SourceChapter(source, book, offset, chTitle, "$baseUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(ch)
+                    this.title = chTitle
+                }
+            }
+            val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+            assertEquals(V8ChapterMarkState.NON_STORY.name, displayChapters[22].sourceIntegrityState)
+            assertEquals(V8ChapterMarkState.NON_STORY.name, displayChapters[23].sourceIntegrityState)
+            assertEquals(0, stats.hidden)
+            assertTrue(markCache.summaries().isNotEmpty())
+        } finally {
+            provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun bareNumericCatalogPreservesFrontContextViaFallbackAndDetectsSplicedTail() = runBlocking {
+        val baseUrl = "https://bare-numeric-v8.example"
+        val title = "纯数字目录测试书"
+        val author = "合成作者"
+        val titles = (1..40).map { idx -> idx.toString() }
+        val source = changduSource("纯数字目录源", baseUrl)
+        val responses = customCatalogFixture(baseUrl, title, author, titles) { index, _ ->
+            if (index <= 34) {
+                distinctStoryChapterHtml(index, "顾清", "沈宁", "长林院")
+            } else {
+                proseSoupHtml()
+            }
+        }
+        val engine = LegadoSourceEngine(MapFetcher(responses))
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-bare-numeric").toFile()
+        val validator = V8SourceChapterValidator(V8SparseSemanticModel())
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+            v8Validator = { request -> validator.validate(request) }
+        )
+        val book = sourceBook(source, title, author, titles.last())
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_bare-numeric")
+            this.title = title
+            this.author = author
+        }
+        try {
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = false,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            val terminal = withTimeout(20_000L) {
+                while (true) {
+                    val p = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+                    if (p != null && !p.running) return@withTimeout p
+                    delay(10L)
+                }
+                error("unreachable")
+            }
+            assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
+            assertEquals(40, terminal.target)
+            assertEquals(40, terminal.processed)
+            assertTrue("expected spliced tail chapters marked wrong, got ${terminal.wrong}", terminal.wrong >= 6)
+
+            val displayChapters = titles.mapIndexed { offset, chTitle ->
+                val ch = SourceChapter(source, book, offset, chTitle, "$baseUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(ch)
+                    this.title = chTitle
+                }
+            }
+            SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+            assertEquals(V8ChapterMarkState.NORMAL.name, displayChapters[33].sourceIntegrityState)
+            for (idx in 34..39) {
+                assertEquals(V8ChapterMarkState.WRONG.name, displayChapters[idx].sourceIntegrityState)
+            }
+        } finally {
+            provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+            cacheRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun postSearchSkippedTitleAuditCatchesSoupStuffedNoticeWhileKeepingCleanNoticeNonStory() = runBlocking {
+        suspend fun runScenario(
+            scenarioId: String,
+            tailTitle: String,
+            noticeBodyHtml: String
+        ): Pair<SourceEngineV8ScanProgress, List<BookChapterBean>> {
+            val baseUrl = "https://skipped-audit-$scenarioId.example"
+            val title = "跳过章节审计书_$scenarioId"
+            val author = "合成作者"
+            val titles = listOf("资料") + (1..24).map { idx -> "第${idx}章 正文" } + listOf(tailTitle)
+            val source = changduSource("审计测试源_$scenarioId", baseUrl).copy(
+                ruleContent = LegadoRuleSet(
+                    "ruleContent",
+                    mapOf("content" to "#content@html||body@html")
+                )
+            )
+            val responses = customCatalogFixture(baseUrl, title, author, titles) { index, chTitle ->
+                when (chTitle) {
+                    "资料" -> "<html><body><div id=\"content\">一段简短的作品背景资料。</div></body></html>"
+                    tailTitle -> noticeBodyHtml
+                    else -> distinctStoryChapterHtml(index, "裴然", "温夏", "栖霞山")
+                }
+            }
+            val fetchedUrls = Collections.synchronizedList(ArrayList<String>())
+            val engine = LegadoSourceEngine(MapFetcher(responses, onFetch = fetchedUrls::add))
+            val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-skipped-audit-$scenarioId").toFile()
+            val validator = V8SourceChapterValidator(V8SparseSemanticModel())
+            val provider = SourceEngineReaderContentProvider(
+                engine = engine,
+                searchEngine = engine,
+                detailProbeEngine = engine,
+                sourceProvider = { listOf(source) },
+                sourceFinder = { source },
+                bookCacheFolderPath = ::testBookCacheFolderPath,
+                wrongChapterAnalysisEnabled = { true },
+                v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+                v8Validator = { request -> validator.validate(request) }
+            )
+            val book = sourceBook(source, title, author, titles.last())
+            val routeId = SourceEngineBookRoute.bookId(book)
+            val collBook = CollBookBean().apply {
+                set_id("source_engine_shelf_skipped-audit-$scenarioId")
+                this.title = title
+                this.author = author
+            }
+            try {
+                provider.prepareBookContentTierResult(
+                    routeId,
+                    collBook,
+                    persist = false,
+                    triggerV8 = true,
+                    requestPriority = SourceRequestPriority.BACKGROUND,
+                    mode = SourceContentTierMode.CATALOG_FULL_SCAN
+                )
+                val terminal = withTimeout(20_000L) {
+                    while (true) {
+                        val p = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+                        if (p != null && !p.running) return@withTimeout p
+                        delay(10L)
+                    }
+                    error("unreachable")
+                }
+                assertFalse(
+                    "front-matter skipped title before first story chapter must not be fetched by audit",
+                    fetchedUrls.any { url -> url.endsWith("/1.html") }
+                )
+                val displayChapters = provider.getBookFolder(routeId, collBook, triggerV8ForReading = false)
+                SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+                return terminal to displayChapters
+            } finally {
+                provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+                cacheRoot.deleteRecursively()
+            }
+        }
+
+        // Case 1: soup-stuffed "第25章 请假一天" at the tail MUST be flagged as WRONG.
+        val (soupTerminal, soupChapters) = runScenario("soup", "第25章 请假一天", proseSoupHtml())
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, soupTerminal.phase)
+        assertEquals(1, soupTerminal.wrong)
+        assertEquals("第1章 正文", soupChapters.first().title)
+        assertEquals(V8ChapterMarkState.WRONG.name, soupChapters.last().sourceIntegrityState)
+
+        // Case 2: clean "第25章 请假一天" author leave notice MUST be recorded as NON_STORY with 0 wrong.
+        SourceEngineCatalogMarkRegistry.clearForTest()
+        val cleanLeaveHtml = "<html><body><div id=\"content\">各位书友抱歉，今天临时有事请假一天，明天恢复两更，感谢支持。</div></body></html>"
+        val (cleanTerminal, cleanChapters) = runScenario("clean", "第25章 请假一天", cleanLeaveHtml)
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, cleanTerminal.phase)
+        assertEquals(0, cleanTerminal.wrong)
+        assertEquals(V8ChapterMarkState.NON_STORY.name, cleanChapters.last().sourceIntegrityState)
+
+        // Case 3: long clean author chat under an unnumbered non-story title ("后记") stays NON_STORY with 0 wrong.
+        SourceEngineCatalogMarkRegistry.clearForTest()
+        val longRantBody = listOf(
+            "各位追读的朋友晚上好，趁着刚写完今天的两章正文，单独开一篇小记聊聊后续几卷的推进思路。",
+            "这一卷裴然和温夏在栖霞山留下的伏笔基本已经回收完毕，接下来主线会把视角拉向更宽阔的几座州府。",
+            "关于前几章评论区讨论较多的人物去向问题，大纲里其实早就安排好了各自归宿，后面都会陆续交待清楚。",
+            "另外有读者问起更新节奏，只要家里没有突发琐事，工作日依然保持早晚各一更的稳定产出频率。",
+            "近期修稿时我也顺手顺了一遍早期人物设定笔记，确保前后时间线和宗门规矩不会出现明显疏漏。",
+            "感谢大家这段时间以来的耐心支持与宝贵建议，你们每一次认真留言我都仔细翻看过并记在本子里。"
+        ).joinToString("") { "<p>$it</p>" }
+        val longRantHtml = "<html><body><div id=\"content\">$longRantBody</div></body></html>"
+        val (rantTerminal, rantChapters) = runScenario("rant", "后记", longRantHtml)
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, rantTerminal.phase)
+        assertEquals(0, rantTerminal.wrong)
+        assertEquals(V8ChapterMarkState.NON_STORY.name, rantChapters.last().sourceIntegrityState)
+    }
+
+    @Test
+    fun sameBookDuplicateMarksAreImmuneToCrossSourceAndFlipInSearchLoop() = runBlocking {
+        // Part A: CATALOG_FULL_SCAN flips an earlier-probed duplicate (index 91) inside the search loop when index 89 arrives later,
+        // and cross_source never rescues any duplicate chapters (90..99) even when alt source matches verbatim.
+        val title = "重复章节免疫与环内翻转测试书"
+        val author = "合成作者"
+        val primaryUrl = "https://dup-immune-a.example"
+        val altUrl = "https://dup-immune-b.example"
+        val primarySource = changduSource("重复主源", primaryUrl)
+        val altSource = changduSource("重复备源", altUrl)
+        // 100 chapters: 0..89 distinct coherent chapters, 90..99 exact copies of index 89 (90.html).
+        val titles = (1..100).map { idx -> "第${idx}章 正文" }
+        val fixtures = customCatalogFixture(primaryUrl, title, author, titles) { index, _ ->
+            val effectiveIndex = if (index >= 91) 90 else index
+            distinctStoryChapterHtml(effectiveIndex, "宋辞", "唐雪", "玉门关")
+        } + customCatalogFixture(altUrl, title, author, titles) { index, _ ->
+            val effectiveIndex = if (index >= 91) 90 else index
+            distinctStoryChapterHtml(effectiveIndex, "宋辞", "唐雪", "玉门关")
+        }
+        val fetchedUrls = Collections.synchronizedList(ArrayList<String>())
+        val engine = LegadoSourceEngine(MapFetcher(fixtures, onFetch = fetchedUrls::add))
+        val searchFetcher = OkHttpSourceEngineFetcher(5_000, 5_000, callFactory = { req -> FixtureCall(req, fixtures) })
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-dup-immune").toFile()
+        val validator = V8SourceChapterValidator(V8SparseSemanticModel())
+        val firstBatchSawIndex91Normal = AtomicBoolean(false)
+        val firstBatchChecked = AtomicBoolean(false)
+        val provider = SourceEngineReaderContentProvider(
+            searchEngineFetcher = searchFetcher,
+            engine = engine,
+            searchEngine = LegadoSourceEngine(fetcher = searchFetcher),
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(primarySource, altSource) },
+            sourceFinder = { url -> listOf(primarySource, altSource).first { it.sourceUrl == url } },
+            sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } },
+            v8Validator = { request ->
+                val result = validator.validate(request)
+                if (firstBatchChecked.compareAndSet(false, true)) {
+                    val mark91 = result.planningMarks.firstOrNull { it.chapterIndex == 91 }
+                    if (mark91?.state == V8ChapterMarkState.NORMAL) {
+                        firstBatchSawIndex91Normal.set(true)
+                    }
+                }
+                result
+            }
+        )
+        val primaryBook = sourceBook(primarySource, title, author, titles.last())
+        val routeId = SourceEngineBookRoute.bookId(primaryBook)
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_dup-immune")
+            this.title = title
+            this.author = author
+        }
+        val tierFolder = java.io.File(testBookCacheFolderPath(collBook.get_id()))
+        tierFolder.deleteRecursively()
+        try {
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = true,
+                triggerV8 = false,
+                requestPriority = SourceRequestPriority.FOREGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+            fetchedUrls.clear()
+            provider.prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = true,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            val terminal = withTimeout(20_000L) {
+                while (true) {
+                    val p = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+                    if (p != null && !p.running) return@withTimeout p
+                    delay(10L)
+                }
+                error("unreachable")
+            }
+            assertEquals(SourceEngineV8ScanPhase.COMPLETED, terminal.phase)
+            assertTrue("batch 1 should initially score index 91 as NORMAL before index 89 arrives", firstBatchSawIndex91Normal.get())
+            assertEquals(10, terminal.wrong)
+
+            val displayChapters = titles.mapIndexed { offset, chTitle ->
+                val ch = SourceChapter(primarySource, primaryBook, offset, chTitle, "$primaryUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(ch)
+                    this.title = chTitle
+                }
+            }
+            SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(displayChapters)
+            assertEquals(V8ChapterMarkState.NORMAL.name, displayChapters[89].sourceIntegrityState)
+            for (idx in 90..99) {
+                assertEquals(
+                    "duplicate chapter $idx must stay WRONG and never be rescued by cross_source",
+                    V8ChapterMarkState.WRONG.name,
+                    displayChapters[idx].sourceIntegrityState
+                )
+            }
+            assertFalse(
+                "cross_source must not probe alt source for same-book duplicate marks",
+                (91..99).any { chNum -> fetchedUrls.any { url -> url.startsWith("$altUrl/book/1/$chNum.html") } }
+            )
+        } finally {
+            provider.cancelV8ValidationForBook(routeId, collBook, "test-finished")
+            cacheRoot.deleteRecursively()
+            tierFolder.deleteRecursively()
+        }
+
+        // Part B: borderline confidence (< 0.90) duplicateChapterOf mark in FULL scope is also immune to cross_source.
+        SourceEngineCatalogMarkRegistry.clearForTest()
+        val fullTitle = "边界重复免疫测试书"
+        val fullTitles = (1..25).map { idx -> "第${idx}章 正文" }
+        val fullPrimaryUrl = "https://dup-border-a.example"
+        val fullAltUrl = "https://dup-border-b.example"
+        val fullPrimarySource = changduSource("边界重复主源", fullPrimaryUrl)
+        val fullAltSource = changduSource("边界重复备源", fullAltUrl)
+        val fullFixtures = customCatalogFixture(fullPrimaryUrl, fullTitle, author, fullTitles) { index, _ ->
+            val effectiveIndex = if (index >= 23) 20 else index
+            distinctStoryChapterHtml(effectiveIndex, "宋辞", "唐雪", "玉门关")
+        } + customCatalogFixture(fullAltUrl, fullTitle, author, fullTitles) { index, _ ->
+            val effectiveIndex = if (index >= 23) 20 else index
+            distinctStoryChapterHtml(effectiveIndex, "宋辞", "唐雪", "玉门关")
+        }
+        val fullFetchedUrls = Collections.synchronizedList(ArrayList<String>())
+        val fullEngine = LegadoSourceEngine(MapFetcher(fullFixtures, onFetch = fullFetchedUrls::add))
+        val fullSearchFetcher = OkHttpSourceEngineFetcher(5_000, 5_000, callFactory = { req -> FixtureCall(req, fullFixtures) })
+        val fullCacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-dup-border").toFile()
+        val crossSourceAltLookupCount = AtomicInteger(0)
+        val fullProvider = SourceEngineReaderContentProvider(
+            searchEngineFetcher = fullSearchFetcher,
+            engine = fullEngine,
+            searchEngine = LegadoSourceEngine(fetcher = fullSearchFetcher),
+            detailProbeEngine = fullEngine,
+            sourceProvider = { listOf(fullPrimarySource) },
+            sourceFinder = { fullPrimarySource },
+            sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { fullCacheRoot } },
+            v8CrossSourceAltBookProvider = { _, _, _ ->
+                crossSourceAltLookupCount.incrementAndGet()
+                emptyList()
+            },
+            v8Validator = { request ->
+                val targets = request.markableChapterIndexes.orEmpty().toSortedSet()
+                val titlesByIndex = request.chapters.associateBy { it.index }
+                val marks = targets.map { idx ->
+                    val isBorderlineDup = idx in 22..23
+                    val isTailDup = idx == 24
+                    val isDup = isBorderlineDup || isTailDup
+                    V8ChapterMarkResult(
+                        chapterIndex = idx,
+                        chapterTitle = titlesByIndex[idx]?.title.orEmpty(),
+                        state = if (isDup) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                        confidence = when {
+                            isBorderlineDup -> 0.85
+                            else -> 0.95
+                        },
+                        qualityType = null,
+                        suggestionState = if (isDup) V8NovelStateOutputType.POLLUTED_SUFFIX else V8NovelStateOutputType.NORMAL,
+                        action = if (isDup) V8CleanAction.MARK_ONLY else V8CleanAction.KEEP,
+                        reasons = if (isDup) listOf("v8 duplicateChapterOf=19", "v8 dualStrongWrong=true") else listOf("clean")
+                    )
+                }
+                V8SourceRunResult(request.title, request.author, request.sourceKey, marks, marks)
+            }
+        )
+        val fullPrimaryBook = sourceBook(fullPrimarySource, fullTitle, author, fullTitles.last())
+        val fullRouteId = SourceEngineBookRoute.bookId(fullPrimaryBook)
+        val fullCollBook = CollBookBean().apply {
+            set_id("source_engine_shelf_dup-border")
+            this.title = fullTitle
+            this.author = author
+        }
+        val fullTierFolder = java.io.File(testBookCacheFolderPath(fullCollBook.get_id()))
+        fullTierFolder.deleteRecursively()
+        try {
+            fullProvider.prepareBookContentTierResult(
+                fullRouteId,
+                fullCollBook,
+                persist = true,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.FULL
+            )
+            val fullDisplayChapters = fullTitles.mapIndexed { offset, chTitle ->
+                val ch = SourceChapter(fullPrimarySource, fullPrimaryBook, offset, chTitle, "$fullPrimaryUrl/book/1/${offset + 1}.html")
+                BookChapterBean().apply {
+                    link = SourceEngineBookRoute.chapterId(ch)
+                    this.title = chTitle
+                }
+            }
+            withTimeout(15_000L) {
+                while (true) {
+                    val stats = SourceEngineCatalogMarkRegistry.applyToBookChaptersWithStats(fullDisplayChapters)
+                    if (stats.matched > 0 &&
+                        fullDisplayChapters[22].sourceIntegrityState == V8ChapterMarkState.WRONG.name &&
+                        fullDisplayChapters[23].sourceIntegrityState == V8ChapterMarkState.WRONG.name &&
+                        !fullProvider.hasActiveV8ValidationForBook(fullRouteId, fullCollBook)
+                    ) {
+                        break
+                    }
+                    delay(20L)
+                }
+            }
+            assertEquals(V8ChapterMarkState.WRONG.name, fullDisplayChapters[22].sourceIntegrityState)
+            assertEquals(V8ChapterMarkState.WRONG.name, fullDisplayChapters[23].sourceIntegrityState)
+            assertEquals(
+                "cross_source must never look up alternates for borderline duplicateChapterOf marks",
+                0,
+                crossSourceAltLookupCount.get()
+            )
+            assertFalse(fullDisplayChapters[22].sourceIntegrityReason.orEmpty().contains("cross_source"))
+        } finally {
+            fullProvider.cancelV8ValidationForBook(fullRouteId, fullCollBook, "test-finished")
+            fullCacheRoot.deleteRecursively()
+            fullTierFolder.deleteRecursively()
         }
     }
 }

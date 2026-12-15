@@ -220,7 +220,7 @@ dependencies {
     }
     debugImplementation "com.github.simplepeng.SpiderMan:spiderman:${spider_man}"
     releaseImplementation "com.github.simplepeng.SpiderMan:spiderman-no-op:${spider_man}"
-    debugImplementation 'com.github.mobileAiDev.ai-app-bridge:ai-app-bridge-android:0.4.19'
+    debugImplementation 'com.github.mobileAiDev.ai-app-bridge:ai-app-bridge-android:0.4.20'
     implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.26.0'
     implementation project(':source-engine')
 

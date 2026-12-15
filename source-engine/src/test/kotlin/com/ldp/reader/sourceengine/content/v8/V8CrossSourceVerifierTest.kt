@@ -595,4 +595,53 @@ class V8CrossSourceVerifierTest {
         assertEquals(V8CrossSourceVerdict.UNDECIDED, mirroredShortRes.verdict)
         assertEquals("mirrored_anti_piracy_refused", mirroredShortRes.reason)
     }
+
+    @Test
+    fun rejectsSameBookVerbatimDuplicatesFromCrossSourceCoherentRescue() {
+        val validStory = listOf(
+            "清晨青云宗山门钟声响起，林渊提着焚天灵剑走过青石广场，苏晴站在传功殿廊下核对灵脉阵盘记录。",
+            "两人并肩步入传功殿查验旧典，林渊翻开玉简发现青州城北门阵眼近日灵气波动异常剧烈。",
+            "苏晴取出寒玉佩轻贴玉简背面，淡青色灵纹随即浮现，清楚标出传功殿密库所在方位。",
+            "“师兄请看，这处阵纹与三年前后山秘境里的禁制如出一辙。”苏晴低声说道，目光落在青铜石柱上。",
+            "林渊点头回应，随后运转九霄剑诀将一缕剑气渡入阵盘，原本沉寂的传功殿石门悄然震动。",
+            "尘封已久的石阶缓缓向下延伸，苏晴提着灵灯走在前方照亮石壁上铭刻的古宗门规训。",
+            "林渊紧随其后戒备四周动静，只见石室中央摆放着一尊铜鼎，鼎中尚有未燃尽的灵香余烬。",
+            "两人分头查看铜鼎与案几上的旧账簿，很快确认青云宗长老当年曾在此封存过一批灵药。",
+            "苏晴将账簿抄录进传讯玉符后收好，林渊则拔出焚天灵剑封住石门阵眼以免外人误入。",
+            "离开石室前，林渊回头再三确认青铜石柱上的传功殿阵纹已完全归位，没有留下半点灵力残痕。",
+            "待回到传功殿外门竹林时，午后阳光正穿过枝叶洒在石阶上，林渊与苏晴相视一笑并肩下山。",
+            "林渊将那枚拓印好的玉简贴身收好，苏晴则望向青云宗主峰方向，两人决定立刻去向掌门复命。",
+            "山风吹过青云宗山门前的古柏，石阶尽头已有外门弟子迎上前来引路。"
+        ).joinToString("\n")
+        assertTrue(validStory.length >= 500)
+
+        assertTrue(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                chapterTitle = "第300章 传功殿",
+                rawContent = validStory
+            )
+        )
+        assertFalse(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                chapterTitle = "第301章 传功殿",
+                rawContent = validStory,
+                reasons = listOf(
+                    "v8 status=WRONG_CONFIRMED type=WHOLE_CHAPTER_FOREIGN_TEXT offset=null",
+                    "v8 duplicateChapterOf=300",
+                    "v8 dualStrongWrong=true"
+                )
+            )
+        )
+        assertFalse(
+            V8CrossSourceVerifier.isCoherentFullStoryForCrossSource(
+                chapterTitle = "第302章 传功殿",
+                rawContent = validStory,
+                reasons = listOf(
+                    "v8 status=WRONG_CONFIRMED type=WHOLE_CHAPTER_FOREIGN_TEXT offset=null",
+                    "v8 duplicateSuffixOf=300",
+                    "v8 dualStrongWrong=true"
+                )
+            )
+        )
+    }
 }

@@ -1,6 +1,7 @@
 package com.ldp.reader.sourceengine.content.v8
 
 import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
+import com.ldp.reader.sourceengine.content.STRICT_HTML_TAG_REGEX
 import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.ln
@@ -1177,7 +1178,7 @@ class V8BookCastProfile(
         private const val OUTLIER_MAX_PAIRWISE_SALIENT_COS = 0.08
 
         private val HTML_BREAK_REGEX = Regex("""(?i)<\s*(?:br|/p)\s*/?\s*>""")
-        private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+        private val HTML_TAG_REGEX = STRICT_HTML_TAG_REGEX
 
         private const val SUBJ_VERBS =
             "说道|笑道|冷笑道|沉声道|轻声道|低声道|问道|叹道|喝道|喊道|怒道|叫道|答道|回道|喃喃道|解释道|提醒道|吩咐道|回应道|反问道|追问道|惊呼道|苦笑道|淡淡道|微笑道|朗声道|开口道|缓缓道|继续道|补充道|打断道|" +

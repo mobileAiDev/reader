@@ -40,15 +40,37 @@ object V8TailBoundarySelector {
     }
 
     private fun hasCleanGuard(sorted: List<V8ChapterMarkResult>, candidateIndex: Int): Boolean {
-        val previous = sorted
-            .asSequence()
-            .filter { mark -> mark.chapterIndex < candidateIndex }
-            .toList()
-            .takeLast(CLEAN_GUARD_CHAPTERS)
-        if (previous.size < MIN_CLEAN_GUARD_MARKS) return false
-        val riskCount = previous.count { mark -> mark.isTailBoundaryRisk() }
-        val normalCount = previous.count { mark -> mark.state == V8ChapterMarkState.NORMAL }
-        val nonRiskInconclusiveCount = previous.count { mark ->
+        val allPrevious = sorted.filter { mark -> mark.chapterIndex < candidateIndex }
+        val rawWindow = allPrevious.takeLast(CLEAN_GUARD_CHAPTERS)
+        if (matchesCleanGuardWindow(rawWindow, allowOneRisk = true)) return true
+
+        var endExclusive = allPrevious.size
+        var skipped = 0
+        while (endExclusive > 0 && skipped < MAX_GUARD_LEADING_INCONCLUSIVE_SKIP) {
+            val tailMark = allPrevious[endExclusive - 1]
+            if (tailMark.state == V8ChapterMarkState.INCONCLUSIVE && !tailMark.isTailBoundaryRisk()) {
+                endExclusive -= 1
+                skipped += 1
+            } else {
+                break
+            }
+        }
+        if (skipped == 0) return false
+        val shiftedWindow = allPrevious.subList(
+            (endExclusive - CLEAN_GUARD_CHAPTERS).coerceAtLeast(0),
+            endExclusive
+        )
+        return matchesCleanGuardWindow(shiftedWindow, allowOneRisk = false)
+    }
+
+    private fun matchesCleanGuardWindow(
+        window: List<V8ChapterMarkResult>,
+        allowOneRisk: Boolean
+    ): Boolean {
+        if (window.size < MIN_CLEAN_GUARD_MARKS) return false
+        val riskCount = window.count { mark -> mark.isTailBoundaryRisk() }
+        val normalCount = window.count { mark -> mark.state == V8ChapterMarkState.NORMAL }
+        val nonRiskInconclusiveCount = window.count { mark ->
             mark.state == V8ChapterMarkState.INCONCLUSIVE && !mark.isTailBoundaryRisk()
         }
         if (riskCount == 0 && (
@@ -60,11 +82,12 @@ object V8TailBoundarySelector {
         ) {
             return true
         }
+        if (!allowOneRisk) return false
         return riskCount == 1 &&
-            previous.size >= MIN_CLEAN_GUARD_MARKS &&
-            previous.takeLast(2).all { mark -> mark.state == V8ChapterMarkState.NORMAL } &&
-            !previous[previous.lastIndex - 1].isTailBoundaryRisk() &&
-            normalCount >= (if (previous.size >= CLEAN_GUARD_CHAPTERS) 6 else 5)
+            window.size >= MIN_CLEAN_GUARD_MARKS &&
+            window.takeLast(2).all { mark -> mark.state == V8ChapterMarkState.NORMAL } &&
+            !window[window.lastIndex - 1].isTailBoundaryRisk() &&
+            normalCount >= (if (window.size >= CLEAN_GUARD_CHAPTERS) 6 else 5)
     }
 
     private fun hasSustainedBadTail(
@@ -88,12 +111,27 @@ object V8TailBoundarySelector {
                 return false
             }
         }
-        val badCount = tailMarks.count { mark -> mark.isTailBoundaryRisk() }
-        val markedBadRatio = badCount.toDouble() / tailMarks.size
+        val decisiveMarks = tailMarks.filter { mark ->
+            mark.state != V8ChapterMarkState.NON_STORY &&
+                (mark.isTailBoundaryRisk() || mark.state == V8ChapterMarkState.NORMAL)
+        }
+        if (decisiveMarks.isEmpty()) return false
+        val badCount = decisiveMarks.count { mark -> mark.isTailBoundaryRisk() }
+        val markedBadRatio = badCount.toDouble() / decisiveMarks.size.toDouble()
         val nearObservedTail = lastIndex - candidateIndex + 1 <= NEAR_TAIL_CHAPTERS
         val minBadCount = if (nearObservedTail) MIN_NEAR_TAIL_BAD_MARKS else MIN_SUSTAINED_BAD_MARKS
         val minBadRatio = if (nearObservedTail) NEAR_TAIL_BAD_RATIO else SUSTAINED_BAD_RATIO
-        return badCount >= minBadCount && markedBadRatio >= minBadRatio
+        if (badCount < minBadCount || markedBadRatio < minBadRatio) return false
+        if (nearObservedTail && decisiveMarks.takeLast(2).none { mark -> mark.isTailBoundaryRisk() }) {
+            return false
+        }
+        val trailingCleanWindow = decisiveMarks.takeLast(minOf(3, decisiveMarks.size))
+        if (trailingCleanWindow.size == 3 &&
+            trailingCleanWindow.all { mark -> mark.state == V8ChapterMarkState.NORMAL && !mark.hasDualTailHoleReason() }
+        ) {
+            return false
+        }
+        return true
     }
 
     private fun V8ChapterMarkResult.hasDualTailHoleReason(): Boolean {
@@ -276,12 +314,18 @@ object V8TailBoundarySelector {
             return merged.sortedBy { mark -> mark.chapterIndex }
         }
 
-        val badCount = probedTail.count { mark -> mark.state.isBadForTail }
-        val badRatio = badCount.toDouble() / probedTail.size.toDouble()
+        val decisiveTail = probedTail.filter { mark ->
+            mark.state != V8ChapterMarkState.NON_STORY &&
+                (mark.state.isBadForTail || mark.state == V8ChapterMarkState.NORMAL)
+        }
+        val badCount = decisiveTail.count { mark -> mark.state.isBadForTail }
+        if (badCount < MIN_NEAR_TAIL_BAD_MARKS || decisiveTail.isEmpty()) return marks
+        val badRatio = badCount.toDouble() / decisiveTail.size.toDouble()
         if (badRatio < MIN_EXTRAPOLATE_BAD_RATIO) return marks
-        val recentTail = probedTail.takeLast(minOf(4, probedTail.size))
+        val recentTail = decisiveTail.takeLast(minOf(4, decisiveTail.size))
         val recentBad = recentTail.count { mark -> mark.state.isBadForTail }
         if (recentBad < maxOf(2, (recentTail.size + 1) / 2)) return marks
+        if (decisiveTail.takeLast(2).none { mark -> mark.state.isBadForTail }) return marks
 
         val existingByIndex = marks.associateBy { mark -> mark.chapterIndex }
         val merged = ArrayList<V8ChapterMarkResult>(allChapters.size)
@@ -318,7 +362,9 @@ object V8TailBoundarySelector {
 
         val runs = ArrayList<List<V8ChapterMarkResult>>()
         var currentRun = ArrayList<V8ChapterMarkResult>()
-        storyMarks.forEach { mark ->
+        var bridgedInconclusiveInRun = 0
+        for (idx in storyMarks.indices) {
+            val mark = storyMarks[idx]
             if (mark.state.isBadForTail) {
                 if (currentRun.isEmpty() ||
                     mark.chapterIndex - currentRun.last().chapterIndex <= MAX_INTERIOR_BLOCK_GAP
@@ -327,10 +373,24 @@ object V8TailBoundarySelector {
                 } else {
                     if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
                     currentRun = arrayListOf(mark)
+                    bridgedInconclusiveInRun = 0
                 }
             } else {
-                if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
-                currentRun = ArrayList()
+                val nextMark = storyMarks.getOrNull(idx + 1)
+                val canBridgeSingleInconclusive = mark.state == V8ChapterMarkState.INCONCLUSIVE &&
+                    !mark.isTailBoundaryRisk() &&
+                    bridgedInconclusiveInRun == 0 &&
+                    currentRun.isNotEmpty() &&
+                    nextMark != null &&
+                    nextMark.state.isBadForTail &&
+                    nextMark.chapterIndex - currentRun.last().chapterIndex <= MAX_INTERIOR_BLOCK_GAP
+                if (canBridgeSingleInconclusive) {
+                    bridgedInconclusiveInRun += 1
+                } else {
+                    if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
+                    currentRun = ArrayList()
+                    bridgedInconclusiveInRun = 0
+                }
             }
         }
         if (currentRun.size >= MIN_INTERIOR_BLOCK_BAD_MARKS) runs.add(currentRun)
@@ -342,10 +402,16 @@ object V8TailBoundarySelector {
             val right = run.last().chapterIndex
             if (right - left < MIN_INTERIOR_BLOCK_BAD_MARKS) continue
             val storyInside = storyMarks.filter { mark -> mark.chapterIndex in left..right }
-            if (storyInside.any { mark -> mark.state == V8ChapterMarkState.NORMAL || mark.state == V8ChapterMarkState.INCONCLUSIVE }) {
+            if (storyInside.any { mark -> mark.state == V8ChapterMarkState.NORMAL }) continue
+            val nonBadInside = storyInside.filter { mark -> !mark.state.isBadForTail }
+            if (nonBadInside.size > 1 ||
+                nonBadInside.any { mark -> mark.state != V8ChapterMarkState.INCONCLUSIVE || mark.isTailBoundaryRisk() }
+            ) {
                 continue
             }
-            val badRatio = storyInside.count { mark -> mark.state.isBadForTail }.toDouble() / storyInside.size.coerceAtLeast(1)
+            val badCount = storyInside.count { mark -> mark.state.isBadForTail }
+            if (badCount < MIN_INTERIOR_BLOCK_BAD_MARKS) continue
+            val badRatio = badCount.toDouble() / storyInside.size.coerceAtLeast(1)
             if (badRatio < MIN_INTERIOR_BLOCK_BAD_RATIO) continue
 
             val span = right - left
@@ -384,13 +450,22 @@ object V8TailBoundarySelector {
     }
 
     private fun hasConsecutiveNormals(storyMarks: List<V8ChapterMarkResult>, countNeeded: Int): Boolean {
+        if (countNeeded <= 0) return true
         var streak = 0
+        var prevNormalIndex: Int? = null
         storyMarks.forEach { mark ->
             if (mark.state == V8ChapterMarkState.NORMAL) {
-                streak += 1
+                val prev = prevNormalIndex
+                streak = if (prev != null && mark.chapterIndex - prev in 1..2) {
+                    streak + 1
+                } else {
+                    1
+                }
+                prevNormalIndex = mark.chapterIndex
                 if (streak >= countNeeded) return true
             } else {
                 streak = 0
+                prevNormalIndex = null
             }
         }
         return false
@@ -414,7 +489,8 @@ object V8TailBoundarySelector {
             reasons.any { reason ->
                 reason.contains("status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED}") &&
                     (reason.contains("type=${V8PsbmtType.POSSIBLE_TAIL_CLUSTER}") ||
-                        reason.contains("type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT}"))
+                        reason.contains("type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT}") ||
+                        reason.contains("type=${V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT}"))
             }
     }
 
@@ -455,6 +531,7 @@ object V8TailBoundarySelector {
     internal const val FRAGMENT_SOUP_REASON = "v8 fragmentSoup=true"
 
     private const val CLEAN_GUARD_CHAPTERS = 8
+    private const val MAX_GUARD_LEADING_INCONCLUSIVE_SKIP = 8
     private const val DUAL_STRONG_WRONG_REASON = "v8 dualStrongWrong=true"
     private const val CROSS_SOURCE_CONFIRMED_WRONG_PREFIX = "cross_source=CONFIRMED_WRONG("
     private const val MIN_CLEAN_GUARD_MARKS = 6
@@ -475,6 +552,6 @@ object V8TailBoundarySelector {
     private const val MIN_INTERIOR_CLUSTER_WRONG_ANCHORS = 3
     private const val MIN_INTERIOR_BLOCK_BAD_MARKS = 4
     private const val MAX_INTERIOR_BLOCK_GAP = 32
-    private const val MIN_INTERIOR_BLOCK_BAD_RATIO = 0.90
+    private const val MIN_INTERIOR_BLOCK_BAD_RATIO = 0.80
     private const val HOLLOW_INTERIOR_GAP_MIN = 8
 }

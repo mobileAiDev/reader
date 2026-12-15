@@ -4,6 +4,10 @@ import com.ldp.reader.sourceengine.catalog.ChapterTitleCanonicalizer
 import com.ldp.reader.sourceengine.model.CleanContent
 import org.jsoup.parser.Parser
 
+internal val STRICT_HTML_TAG_REGEX = Regex(
+    """(?is)<!--[\s\S]*?-->|<!DOCTYPE\b[^>]*>|</?[a-z][a-z0-9:-]{0,20}(?:\s++[a-z_:][a-z0-9_.:-]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s<>"'`=]++))?)*+\s*+/?>"""
+)
+
 class ContentCleaner(
     private val scorer: ContentQualityScorer = ContentQualityScorer(),
     private val belongingChecker: ContentBelongingChecker = DeterministicContentBelongingChecker()
@@ -98,7 +102,7 @@ class ContentCleaner(
             .replace(Regex("""(?i)</\s*p\s*>"""), "\n")
             .replace(Regex("""(?i)</\s*div\s*>"""), "\n")
             .replace(Regex("""(?i)</\s*li\s*>"""), "\n")
-            .replace(Regex("""<[^>]+>"""), "")
+            .replace(STRICT_HTML_TAG_REGEX, "")
             .replace('\u00a0', ' ')
             .replace("&nbsp;", " ")
         return decodeHtmlEntities(withLineBreaks)

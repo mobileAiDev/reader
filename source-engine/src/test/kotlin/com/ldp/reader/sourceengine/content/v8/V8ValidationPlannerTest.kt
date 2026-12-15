@@ -433,6 +433,124 @@ class V8ValidationPlannerTest {
         assertTrue("non-excluded unnumbered final chapter must never be an anchor", 29 !in plan.contextIndexes)
     }
 
+    @Test
+    fun rejectsDateRevisionLogsAndRecognizesColonBareIntegerAndOrdinalTitles() {
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("8.28修改进度"))
+        assertTrue(V8CatalogTitleClassifier.isExplicitNonStoryTitle("8.28修改进度"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("9.22修文说明"))
+        assertTrue(V8CatalogTitleClassifier.isExplicitNonStoryTitle("9.22修文说明"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("10.1请假"))
+        assertTrue(V8CatalogTitleClassifier.isExplicitNonStoryTitle("10.1请假"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("第二章写不完了，请假"))
+        assertTrue(V8CatalogTitleClassifier.isExplicitNonStoryTitle("第二章写不完了，请假"))
+
+        assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("12: 风起"))
+        assertTrue(V8CatalogTitleClassifier.isAnchorSafeTitle("12: 风起"))
+        assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("12：夜雨"))
+        assertTrue(V8CatalogTitleClassifier.isAnchorSafeTitle("12：夜雨"))
+        assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("42"))
+        assertTrue(V8CatalogTitleClassifier.isAnchorSafeTitle("42"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("0"))
+        assertTrue(V8CatalogTitleClassifier.isStoryChapterTitle("第九十八"))
+        assertTrue(V8CatalogTitleClassifier.isAnchorSafeTitle("第九十八"))
+        assertFalse(V8CatalogTitleClassifier.isStoryChapterTitle("一二三"))
+    }
+
+    @Test
+    fun fallsBackToNonExcludedTitlesOnPoeticCatalogWithoutInvertingContextToTail() {
+        val chapters = (0 until 60).map { idx ->
+            val title = when (idx) {
+                0 -> "楔子"
+                12 -> "请假条"
+                58 -> "8.28修改进度"
+                59 -> "尾声"
+                else -> "暮雨第${idx}幕"
+            }
+            V8ValidationChapter(index = idx, title = title)
+        }
+
+        val flags = V8CatalogTitleClassifier.filterStoryChaptersWithFallback(chapters.map { it.title })
+        assertTrue(flags[0])
+        assertTrue(flags[5])
+        assertFalse(flags[12])
+        assertFalse(flags[58])
+        assertTrue(flags[59])
+
+        val plan = planner.selectChapters(chapters) { pos, _ -> storyContent(pos) }
+        assertEquals(V8ValidationPlanner.targetContextCount(60), plan.usableContext)
+        assertFalse(12 in plan.targetIndexes)
+        assertFalse(58 in plan.targetIndexes)
+        assertTrue(5 in plan.targetIndexes)
+        assertTrue(plan.contextPositions.all { pos -> pos in 1 until 36 && pos != 12 })
+    }
+
+    @Test
+    fun selectContextPositionsPrefersThreeHundredPlusCharsAndBackfillsWhenFewerThanEight() {
+        val shortStory = "林渊推开青石门步入山谷，风声穿过古松带来微凉夜意，远处钟声悠然传来。\n".repeat(6).trim()
+        assertTrue(shortStory.length in 180..299)
+        val longStory = storyContent(1)
+        assertTrue(longStory.length >= 300)
+
+        val mixedChapters = (0 until 30).map { idx ->
+            V8ValidationChapter(index = idx, title = "第${idx + 1}章 正文")
+        }
+        val mixedPlan = planner.selectChapters(mixedChapters) { pos, _ ->
+            if (pos < 8) shortStory else longStory
+        }
+        assertEquals(V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS, mixedPlan.usableContext)
+        assertTrue(
+            "expected all >= 8 anchors from >= 300-char chapters, got ${mixedPlan.contextPositions.sorted()}",
+            mixedPlan.contextPositions.all { pos -> pos >= 8 }
+        )
+
+        val mostlyShortChapters = (0 until 12).map { idx ->
+            V8ValidationChapter(index = idx, title = "第${idx + 1}章 正文")
+        }
+        val backfillPlan = planner.selectChapters(mostlyShortChapters) { pos, _ ->
+            if (pos < 4) longStory else shortStory
+        }
+        assertEquals(V8ValidationPlanner.MIN_USABLE_CONTEXT_CHAPTERS, backfillPlan.usableContext)
+        assertTrue((0 until 4).all { pos -> pos in backfillPlan.contextPositions })
+    }
+
+    @Test
+    fun expandedTargetIndexesIncludesSuspectRecheckAndUnguardedSingleBadClusterWhileExcludingNonStory() {
+        assertFalse(V8ChapterMarkState.NON_STORY.isBadForTail)
+        assertTrue(V8ChapterMarkState.WRONG.isBadForTail)
+        assertTrue(V8ChapterMarkState.BAD_EXTRACTION.isBadForTail)
+
+        val chapters = (0 until 107).map { index ->
+            V8ValidationChapter(index, "第${index + 1}章 正文")
+        }
+        val initial = setOf(42, 58, 74, 83, 91, 92, 93, 94, 95, 96, 98, 99, 100, 101, 102, 103, 104, 105, 106)
+
+        val suspectMark91 = mark(91, V8ChapterMarkState.INCONCLUSIVE).copy(
+            suggestionState = V8NovelStateOutputType.UNCERTAIN,
+            action = V8CleanAction.KEEP,
+            reasons = listOf("v8 status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED} type=${V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT} offset=null")
+        )
+        val expandedFromSingleSuspect = planner.expandedTargetIndexes(
+            chapters = chapters,
+            currentTargetIndexes = initial,
+            marks = listOf(
+                mark(74, V8ChapterMarkState.NORMAL),
+                suspectMark91
+            )
+        )
+        assertTrue("expected single unguarded SUSPECT_RECHECK_REQUIRED to expand, got $expandedFromSingleSuspect", expandedFromSingleSuspect.size > initial.size)
+        assertTrue(82 in expandedFromSingleSuspect)
+
+        val expandedFromNonStoryOnly = planner.expandedTargetIndexes(
+            chapters = chapters,
+            currentTargetIndexes = initial,
+            marks = listOf(
+                mark(74, V8ChapterMarkState.NORMAL),
+                mark(91, V8ChapterMarkState.NON_STORY)
+            )
+        )
+        assertEquals(initial, expandedFromNonStoryOnly)
+    }
+
     private fun mark(index: Int, state: V8ChapterMarkState): V8ChapterMarkResult {
         return V8ChapterMarkResult(
             chapterIndex = index,

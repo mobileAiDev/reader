@@ -8,6 +8,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.CoroutineDispatcher
 import okhttp3.Call
 import okhttp3.Dispatcher
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -22,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -688,7 +690,9 @@ internal object SourceNetworkDispatchers {
 internal class OkHttpSourceEngineFetcher(
     connectTimeoutMillis: Int,
     readTimeoutMillis: Int,
-    private val callFactory: ((Request) -> Call)? = null
+    private val callFactory: ((Request) -> Call)? = null,
+    private val clockMillis: () -> Long = System::currentTimeMillis,
+    private val sleeper: (Long) -> Unit = Thread::sleep
 ) : HttpFetcher {
     private val requestScope = ThreadLocal<SourceRequestScope?>()
     private val activeCalls = ConcurrentHashMap<SourceRequestScope, MutableSet<Call>>()
@@ -773,11 +777,16 @@ internal class OkHttpSourceEngineFetcher(
         }
 
         val okHttpRequest = builder.build()
+        val requestHost = okHttpRequest.url.host.lowercase(Locale.ROOT)
+        var rateLimitRetries = 0
         while (true) {
-            val fetchStartedAt = System.currentTimeMillis()
             val scope = requestScope.get()
+            throwIfCancelledOrInterrupted(scope, "starting request")
             val priority = scope?.priority ?: SourceRequestPriority.FOREGROUND
             val lowPriority = priority != SourceRequestPriority.FOREGROUND
+            acquireHostPaceSlot(requestHost, priority, scope)
+
+            val fetchStartedAt = clockMillis()
             var networkSlot = false
             var lowPrioritySlot = false
             var backgroundEntered = false
@@ -791,6 +800,8 @@ internal class OkHttpSourceEngineFetcher(
             var finalUrl = request.url
             var errorName: String? = null
             var call: Call? = null
+            var rateLimitRetryDelayMs: Long? = null
+            var preemptedRetryError: IOException? = null
             try {
                 if (priority == SourceRequestPriority.BACKGROUND) {
                     backgroundEntered = true
@@ -810,9 +821,9 @@ internal class OkHttpSourceEngineFetcher(
                     }
                 }
                 if (lowPriority) {
-                    val lowPriorityStartedAt = System.currentTimeMillis()
+                    val lowPriorityStartedAt = clockMillis()
                     SourceNetworkPriorityGate.acquireLowPrioritySlot(priority, scope)
-                    lowPriorityWaitMs = System.currentTimeMillis() - lowPriorityStartedAt
+                    lowPriorityWaitMs = clockMillis() - lowPriorityStartedAt
                     lowPrioritySlot = true
                 }
                 permitWait = SourceNetworkPriorityGate.acquireNetworkSlot(scope, priority)
@@ -827,41 +838,63 @@ internal class OkHttpSourceEngineFetcher(
                     createdCall.cancel()
                     throw IOException("Source request scope cancelled before executing a network call.")
                 }
-                val executeStartedAt = System.currentTimeMillis()
+                val executeStartedAt = clockMillis()
                 createdCall.execute().use { response ->
-                    headersMs = System.currentTimeMillis() - executeStartedAt
+                    headersMs = clockMillis() - executeStartedAt
                     statusCode = response.code
                     finalUrl = response.request.url.toString()
+                    val responseHost = response.request.url.host.lowercase(Locale.ROOT)
+                    if (statusCode == HTTP_TOO_MANY_REQUESTS || statusCode == HTTP_SERVICE_UNAVAILABLE) {
+                        val bodyStartedAt = clockMillis()
+                        val bytes = runCatching { response.body?.bytes() }.getOrNull()
+                        bodyMs = clockMillis() - bodyStartedAt
+                        responseBytes = bytes?.size ?: 0
+                        errorName = "HTTP_$statusCode"
+                        val retryAfterMs = parseRetryAfterMs(response.header("Retry-After"))
+                        val delayMs = recordHostRateLimit(
+                            requestHost = requestHost,
+                            responseHost = responseHost,
+                            retryAfterMs = retryAfterMs,
+                            retryAttempt = rateLimitRetries
+                        )
+                        val canRetry = rateLimitRetries < MAX_RATE_LIMIT_RETRIES &&
+                            scope?.isCancelledInChain() != true &&
+                            !Thread.currentThread().isInterrupted
+                        if (!canRetry) {
+                            error("HTTP $statusCode ${response.request.url}")
+                        }
+                        rateLimitRetryDelayMs = delayMs
+                        return@use
+                    }
                     val responseBody = response.body ?: error("empty response body ${request.url}")
-                    val bodyStartedAt = System.currentTimeMillis()
+                    val bodyStartedAt = clockMillis()
                     val bytes = responseBody.bytes()
-                    bodyMs = System.currentTimeMillis() - bodyStartedAt
+                    bodyMs = clockMillis() - bodyStartedAt
                     responseBytes = bytes.size
                     if (!response.isSuccessful) {
                         errorName = "HTTP_${response.code}"
                         error("HTTP ${response.code} ${response.request.url}")
                     }
+                    recordHostSuccess(requestHost, responseHost)
                     val charset = request.charset
                         ?: responseBody.contentType()?.charset()?.name()
                         ?: htmlCharset(bytes)
                         ?: "UTF-8"
-                    val decodeStartedAt = System.currentTimeMillis()
+                    val decodeStartedAt = clockMillis()
                     val text = String(bytes, Charset.forName(charset))
-                    decodeMs = System.currentTimeMillis() - decodeStartedAt
-                    return HttpResponse(response.request.url.toString(), text)
+                    decodeMs = clockMillis() - decodeStartedAt
+                    return HttpResponse(finalUrl, text)
                 }
             } catch (error: IOException) {
                 errorName = error.javaClass.simpleName
                 val failedCall = call
                 if (failedCall != null && lowPriority && preemptedCalls.remove(failedCall)) {
-                    SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority, scope)
-                    if (scope?.isCancelledInChain() != true) {
-                        continue
-                    }
+                    preemptedRetryError = error
+                } else {
+                    throw error
                 }
-                throw error
             } finally {
-                val totalMs = System.currentTimeMillis() - fetchStartedAt
+                val totalMs = clockMillis() - fetchStartedAt
                 traceNetworkRequestTiming(
                     scope = scope,
                     priority = priority,
@@ -891,6 +924,156 @@ internal class OkHttpSourceEngineFetcher(
                     SourceNetworkPriorityGate.exitBackground()
                 }
             }
+            if (preemptedRetryError != null) {
+                if (scope?.isCancelledInChain() == true) {
+                    throw preemptedRetryError
+                }
+                SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority, scope)
+                if (scope?.isCancelledInChain() != true) {
+                    continue
+                }
+                throw preemptedRetryError
+            }
+            val retryDelayMs = rateLimitRetryDelayMs
+            if (retryDelayMs != null) {
+                rateLimitRetries += 1
+                sleepCancellably(retryDelayMs, scope, "HTTP rate-limit retry backoff")
+                if (lowPriority) {
+                    SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority, scope)
+                }
+                continue
+            }
+        }
+    }
+
+    internal fun recommendedProbeConcurrency(urlOrHost: String?, defaultConcurrency: Int): Int {
+        return recommendedProbeConcurrencyAt(urlOrHost, defaultConcurrency, clockMillis())
+    }
+
+    internal fun clearHostRateStatesForTest() {
+        Companion.clearHostRateStatesForTest()
+    }
+
+    private fun acquireHostPaceSlot(
+        host: String,
+        priority: SourceRequestPriority,
+        scope: SourceRequestScope?
+    ) {
+        while (true) {
+            throwIfCancelledOrInterrupted(scope, "waiting for host rate pacing")
+            val state = activeCooldownState(host, clockMillis()) ?: return
+            if (priority != SourceRequestPriority.FOREGROUND &&
+                SourceNetworkPriorityGate.higherPriorityCount(priority) > 0
+            ) {
+                SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority, scope)
+                continue
+            }
+            val acquired = try {
+                state.paceSemaphore.tryAcquire(RATE_LIMIT_POLL_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            } catch (error: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw InterruptedIOException("Interrupted while acquiring host pace slot.").apply {
+                    initCause(error)
+                }
+            }
+            if (!acquired) continue
+            var yieldForHigherPriority = false
+            try {
+                val waitMs = synchronized(state) {
+                    val now = clockMillis()
+                    if (now >= state.cooldownUntilMs || state.spacingMs <= 0L) {
+                        hostRateStates.remove(host, state)
+                        return
+                    }
+                    (state.nextAllowedAtMs - now).coerceAtLeast(0L)
+                }
+                if (waitMs > 0L) {
+                    val deadline = clockMillis() + waitMs
+                    while (true) {
+                        throwIfCancelledOrInterrupted(scope, "host rate pacing")
+                        if (priority != SourceRequestPriority.FOREGROUND &&
+                            SourceNetworkPriorityGate.higherPriorityCount(priority) > 0
+                        ) {
+                            yieldForHigherPriority = true
+                            break
+                        }
+                        val remaining = deadline - clockMillis()
+                        if (remaining <= 0L) break
+                        sleepSlice(minOf(remaining, RATE_LIMIT_POLL_INTERVAL_MS), "host rate pacing")
+                    }
+                }
+                if (!yieldForHigherPriority) {
+                    synchronized(state) {
+                        val now = clockMillis()
+                        if (now < state.cooldownUntilMs && state.spacingMs > 0L) {
+                            state.nextAllowedAtMs = maxOf(state.nextAllowedAtMs, now) + state.spacingMs
+                        }
+                    }
+                    return
+                }
+            } finally {
+                state.paceSemaphore.release()
+            }
+            if (yieldForHigherPriority) {
+                SourceNetworkPriorityGate.waitForHigherPriorityIdleBlocking(priority, scope)
+            }
+        }
+    }
+
+    private fun recordHostRateLimit(
+        requestHost: String,
+        responseHost: String,
+        retryAfterMs: Long?,
+        retryAttempt: Int
+    ): Long {
+        val now = clockMillis()
+        val backoffDelayMs = retryAfterMs ?: jitteredBackoffMs(retryAttempt)
+        recordRateLimitForHost(responseHost, backoffDelayMs, now)
+        if (requestHost != responseHost) {
+            recordRateLimitForHost(requestHost, backoffDelayMs, now)
+        }
+        return backoffDelayMs
+    }
+
+    private fun recordHostSuccess(requestHost: String, responseHost: String) {
+        val now = clockMillis()
+        recordSuccessForHost(responseHost, now)
+        if (requestHost != responseHost) {
+            recordSuccessForHost(requestHost, now)
+        }
+    }
+
+    private fun sleepCancellably(durationMs: Long, scope: SourceRequestScope?, phase: String) {
+        if (durationMs <= 0L) {
+            throwIfCancelledOrInterrupted(scope, phase)
+            return
+        }
+        val deadline = clockMillis() + durationMs
+        while (true) {
+            throwIfCancelledOrInterrupted(scope, phase)
+            val remaining = deadline - clockMillis()
+            if (remaining <= 0L) return
+            sleepSlice(minOf(remaining, RATE_LIMIT_POLL_INTERVAL_MS), phase)
+        }
+    }
+
+    private fun sleepSlice(sliceMs: Long, phase: String) {
+        try {
+            sleeper(sliceMs)
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("Interrupted during $phase.").apply {
+                initCause(error)
+            }
+        }
+    }
+
+    private fun throwIfCancelledOrInterrupted(scope: SourceRequestScope?, phase: String) {
+        if (scope?.isCancelledInChain() == true) {
+            throw IOException("Source request scope cancelled during $phase.")
+        }
+        if (Thread.currentThread().isInterrupted) {
+            throw InterruptedIOException("Interrupted during $phase.")
         }
     }
 
@@ -958,10 +1141,168 @@ internal class OkHttpSourceEngineFetcher(
             ?.ifBlank { null }
     }
 
-    private companion object {
+    private class HostRateState {
+        val paceSemaphore = Semaphore(1, true)
+        var cooldownUntilMs: Long = 0L
+        var spacingMs: Long = 0L
+        var nextAllowedAtMs: Long = 0L
+        var consecutiveRateLimits: Int = 0
+        var consecutiveSuccesses: Int = 0
+    }
+
+    internal companion object {
         private const val MAX_REQUESTS = 48
         private const val MAX_REQUESTS_PER_HOST = 16
+        private const val HTTP_TOO_MANY_REQUESTS = 429
+        private const val HTTP_SERVICE_UNAVAILABLE = 503
+        private const val MAX_RATE_LIMIT_RETRIES = 3
+        private const val COOLDOWN_WINDOW_MS = 45_000L
+        private const val RATE_LIMIT_POLL_INTERVAL_MS = 25L
+        private const val MIN_RETRY_AFTER_MS = 200L
+        private const val MAX_RETRY_AFTER_MS = 5_000L
+        private const val INITIAL_COOLDOWN_SPACING_MS = 500L
+        private const val MEDIUM_COOLDOWN_SPACING_MS = 850L
+        private const val SEVERE_COOLDOWN_SPACING_MS = 1_200L
+        private const val DECAY_FLOOR_SPACING_MS = 250L
+        private const val SEVERE_PROBE_THRESHOLD_MS = 800L
+        private const val INITIAL_COOLDOWN_CONCURRENCY = 2
+        private const val SEVERE_COOLDOWN_CONCURRENCY = 1
+        private val RATE_LIMIT_BACKOFF_MS = longArrayOf(600L, 1_400L, 2_600L)
+        private val hostRateStates = ConcurrentHashMap<String, HostRateState>()
         private const val DEFAULT_USER_AGENT =
             "Mozilla/5.0 (Linux; Android 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108 Mobile Safari/537.36"
+
+        internal fun recommendedProbeConcurrency(urlOrHost: String?, defaultConcurrency: Int): Int {
+            return recommendedProbeConcurrencyAt(urlOrHost, defaultConcurrency, System.currentTimeMillis())
+        }
+
+        internal fun clearHostRateStatesForTest() {
+            hostRateStates.clear()
+        }
+
+        private fun recommendedProbeConcurrencyAt(
+            urlOrHost: String?,
+            defaultConcurrency: Int,
+            nowMs: Long
+        ): Int {
+            if (defaultConcurrency <= 1) return defaultConcurrency
+            val host = normalizeHost(urlOrHost) ?: return defaultConcurrency
+            val state = activeCooldownState(host, nowMs) ?: return defaultConcurrency
+            val spacingMs = synchronized(state) {
+                if (nowMs >= state.cooldownUntilMs || state.spacingMs <= 0L) {
+                    if (nowMs >= state.cooldownUntilMs) {
+                        hostRateStates.remove(host, state)
+                    }
+                    0L
+                } else {
+                    state.spacingMs
+                }
+            }
+            return when {
+                spacingMs >= SEVERE_PROBE_THRESHOLD_MS -> SEVERE_COOLDOWN_CONCURRENCY
+                spacingMs > 0L -> minOf(defaultConcurrency, INITIAL_COOLDOWN_CONCURRENCY)
+                else -> defaultConcurrency
+            }
+        }
+
+        private fun activeCooldownState(host: String, nowMs: Long): HostRateState? {
+            val state = hostRateStates[host] ?: return null
+            val active = synchronized(state) {
+                nowMs < state.cooldownUntilMs && state.spacingMs > 0L
+            }
+            if (!active) {
+                hostRateStates.remove(host, state)
+                return null
+            }
+            return state
+        }
+
+        private fun recordRateLimitForHost(host: String, backoffDelayMs: Long, nowMs: Long) {
+            if (host.isBlank()) return
+            val state = hostRateStates.computeIfAbsent(host) { HostRateState() }
+            synchronized(state) {
+                if (state.cooldownUntilMs > 0L && nowMs >= state.cooldownUntilMs) {
+                    state.consecutiveRateLimits = 0
+                }
+                state.consecutiveRateLimits += 1
+                state.consecutiveSuccesses = 0
+                state.spacingMs = when (state.consecutiveRateLimits) {
+                    1 -> INITIAL_COOLDOWN_SPACING_MS
+                    2 -> MEDIUM_COOLDOWN_SPACING_MS
+                    else -> SEVERE_COOLDOWN_SPACING_MS
+                }
+                state.cooldownUntilMs = maxOf(state.cooldownUntilMs, nowMs + COOLDOWN_WINDOW_MS)
+                state.nextAllowedAtMs = maxOf(
+                    state.nextAllowedAtMs,
+                    nowMs + backoffDelayMs
+                )
+            }
+        }
+
+        private fun recordSuccessForHost(host: String, nowMs: Long) {
+            val state = hostRateStates[host] ?: return
+            var removeState = false
+            synchronized(state) {
+                if (nowMs >= state.cooldownUntilMs || state.spacingMs <= 0L) {
+                    state.spacingMs = 0L
+                    state.consecutiveRateLimits = 0
+                    state.consecutiveSuccesses = 0
+                    state.cooldownUntilMs = 0L
+                    removeState = true
+                } else {
+                    state.consecutiveSuccesses += 1
+                    state.consecutiveRateLimits = 0
+                    state.spacingMs = when {
+                        state.spacingMs >= SEVERE_COOLDOWN_SPACING_MS -> MEDIUM_COOLDOWN_SPACING_MS
+                        state.spacingMs >= MEDIUM_COOLDOWN_SPACING_MS -> INITIAL_COOLDOWN_SPACING_MS
+                        state.spacingMs >= INITIAL_COOLDOWN_SPACING_MS -> DECAY_FLOOR_SPACING_MS
+                        else -> 0L
+                    }
+                    if (state.spacingMs <= 0L) {
+                        state.cooldownUntilMs = 0L
+                        state.nextAllowedAtMs = 0L
+                        removeState = true
+                    }
+                }
+            }
+            if (removeState) {
+                hostRateStates.remove(host, state)
+            }
+        }
+
+        private fun parseRetryAfterMs(headerValue: String?): Long? {
+            val trimmed = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val seconds = trimmed.toDoubleOrNull() ?: return null
+            if (!seconds.isFinite() || seconds < 0.0) return null
+            return (seconds * 1_000.0).toLong().coerceIn(MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS)
+        }
+
+        private fun jitteredBackoffMs(retryAttempt: Int): Long {
+            val base = RATE_LIMIT_BACKOFF_MS[retryAttempt.coerceIn(0, RATE_LIMIT_BACKOFF_MS.lastIndex)]
+            val maxExtra = (base / 5L).coerceAtLeast(1L) + 1L
+            return base + ThreadLocalRandom.current().nextLong(0L, maxExtra)
+        }
+
+        private fun normalizeHost(urlOrHost: String?): String? {
+            val raw = urlOrHost?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val parsedHost = runCatching {
+                val candidate = when {
+                    raw.contains("://") -> raw
+                    raw.startsWith("//") -> "https:$raw"
+                    else -> "https://$raw"
+                }
+                candidate.toHttpUrlOrNull()?.host
+            }.getOrNull()
+            val host = (parsedHost ?: raw
+                .substringAfter("://", raw)
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .substringAfterLast('@')
+                .substringBefore(':'))
+                .trim()
+                .lowercase(Locale.ROOT)
+            return host.takeIf { it.isNotEmpty() }
+        }
     }
 }

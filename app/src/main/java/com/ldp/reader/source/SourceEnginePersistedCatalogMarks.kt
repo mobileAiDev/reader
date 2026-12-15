@@ -102,7 +102,6 @@ object SourceEnginePersistedCatalogMarks {
 fun BookChapterBean.hasHiddenSourceIntegrityMark(): Boolean {
     return isCurrentSourceIntegrityReason(sourceIntegrityReason) &&
         (sourceIntegrityState == V8ChapterMarkState.WRONG.name ||
-            sourceIntegrityState == V8ChapterMarkState.NON_STORY.name ||
             sourceIntegrityState == V8ChapterMarkState.BAD_EXTRACTION.name)
 }
 

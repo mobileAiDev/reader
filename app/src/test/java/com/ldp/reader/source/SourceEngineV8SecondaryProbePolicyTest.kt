@@ -9,10 +9,10 @@ import org.junit.Test
 
 class SourceEngineV8SecondaryProbePolicyTest {
     @Test
-    fun inconclusiveTailMarksTriggerSecondaryProbeButNormalDoesNot() {
+    fun inconclusiveAndBadTailMarksTriggerSecondaryProbeButNormalAndNonStoryDoNot() {
         assertTrue(SourceEngineV8SecondaryProbePolicy.shouldProbeTailSecondary(mark(V8ChapterMarkState.INCONCLUSIVE)))
         assertTrue(SourceEngineV8SecondaryProbePolicy.shouldProbeTailSecondary(mark(V8ChapterMarkState.WRONG)))
-        assertTrue(SourceEngineV8SecondaryProbePolicy.shouldProbeTailSecondary(mark(V8ChapterMarkState.NON_STORY)))
+        assertFalse(SourceEngineV8SecondaryProbePolicy.shouldProbeTailSecondary(mark(V8ChapterMarkState.NON_STORY)))
         assertTrue(SourceEngineV8SecondaryProbePolicy.shouldProbeTailSecondary(mark(V8ChapterMarkState.BAD_EXTRACTION)))
         assertFalse(SourceEngineV8SecondaryProbePolicy.shouldProbeTailSecondary(mark(V8ChapterMarkState.NORMAL)))
     }

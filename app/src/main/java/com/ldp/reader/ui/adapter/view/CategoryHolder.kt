@@ -79,15 +79,21 @@ class CategoryHolder(
 
     private fun integrityBadge(markState: String?): IntegrityBadge? {
         if (!ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) return null
-        return when (markState) {
-            V8ChapterMarkState.WRONG.name,
-            V8ChapterMarkState.NON_STORY.name,
-            V8ChapterMarkState.BAD_EXTRACTION.name -> IntegrityBadge(
+        return if (shouldShowWrongChapterBadge(markState)) {
+            IntegrityBadge(
                 label = "错章",
                 textColor = color(R.color.chapter_mark_wrong_text),
                 backgroundColor = color(R.color.chapter_mark_wrong_bg)
             )
-            else -> null
+        } else {
+            null
+        }
+    }
+
+    internal companion object {
+        internal fun shouldShowWrongChapterBadge(markState: String?): Boolean {
+            return markState == V8ChapterMarkState.WRONG.name ||
+                markState == V8ChapterMarkState.BAD_EXTRACTION.name
         }
     }
 

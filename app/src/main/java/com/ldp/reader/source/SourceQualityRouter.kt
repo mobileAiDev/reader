@@ -400,7 +400,6 @@ internal class SourceQualityRouter(
 
         val cleanV8Run = normalCount >= V8_NORMAL_CHAPTER_REWARD_LIMIT &&
             wrongCount == 0 &&
-            nonStoryCount == 0 &&
             badExtractionCount == 0 &&
             inconclusiveCount == 0 &&
             firstBadTailOrdinal == null &&
@@ -722,7 +721,7 @@ internal class SourceQualityRouter(
         private const val V8_CLEAN_BOOK_SOURCE_MIN_DELTA = 120
         private const val V8_WRONG_CHAPTER_PENALTY = 70
         private const val V8_BAD_EXTRACTION_PENALTY = 45
-        private const val V8_NON_STORY_PENALTY = 25
+        private const val V8_NON_STORY_PENALTY = 0
         private const val V8_INCONCLUSIVE_PENALTY = 8
         private const val V8_NO_NORMAL_CHAPTER_PENALTY = 120
         private const val V8_BOOK_SOURCE_MAX_REWARD = 360

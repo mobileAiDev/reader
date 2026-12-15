@@ -7,6 +7,7 @@ import com.ldp.reader.sourceengine.model.BookSource
 import com.ldp.reader.sourceengine.model.SourceBook
 import com.ldp.reader.sourceengine.model.SourceChapter
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -57,6 +58,8 @@ class SourceEnginePersistedCatalogMarksTest {
         assertEquals(0, result.exactRestored)
         assertEquals(1, result.identityRestored)
         assertEquals(V8ChapterMarkState.NON_STORY.name, incoming.sourceIntegrityState)
+        assertFalse(incoming.hasHiddenSourceIntegrityMark())
+        assertEquals(0, SourceEnginePersistedCatalogMarks.countHidden(listOf(incoming)))
     }
 
     @Test

@@ -489,6 +489,7 @@ object SourceEngineCatalogMarkRegistry {
                 compareBy<TitleMark> { titleMark -> hiddenStateSeverity(titleMark.mark.state) }
                     .thenBy { titleMark -> titleMark.mark.confidence }
             )
+            ?: candidates.firstOrNull { titleMark -> titleMark.mark.state == V8ChapterMarkState.NORMAL }
             ?: candidates.firstOrNull()
     }
 
@@ -499,13 +500,17 @@ object SourceEngineCatalogMarkRegistry {
         currentCatalogIdentity: CatalogIdentity?
     ): TitleMark? {
         val candidates = titleMarksFor(bookIdentityKey, titleKey, currentCatalogIdentity)
-            .filter { titleMark -> titleMark.sourceBookKey != currentSourceBookKey }
+            .filter { titleMark ->
+                titleMark.sourceBookKey != currentSourceBookKey &&
+                    titleMark.mark.state != V8ChapterMarkState.NON_STORY
+            }
         return candidates
             .filter { titleMark -> titleMark.mark.state.isHiddenSourceIntegrityState() }
             .maxWithOrNull(
                 compareBy<TitleMark> { titleMark -> hiddenStateSeverity(titleMark.mark.state) }
                     .thenBy { titleMark -> titleMark.mark.confidence }
             )
+            ?: candidates.firstOrNull { titleMark -> titleMark.mark.state == V8ChapterMarkState.NORMAL }
             ?: candidates.firstOrNull()
     }
 
@@ -667,7 +672,6 @@ object SourceEngineCatalogMarkRegistry {
 
     private fun V8ChapterMarkState.isHiddenSourceIntegrityState(): Boolean {
         return this == V8ChapterMarkState.WRONG ||
-            this == V8ChapterMarkState.NON_STORY ||
             this == V8ChapterMarkState.BAD_EXTRACTION
     }
 
@@ -675,7 +679,6 @@ object SourceEngineCatalogMarkRegistry {
         return when (state) {
             V8ChapterMarkState.BAD_EXTRACTION -> 3
             V8ChapterMarkState.WRONG -> 2
-            V8ChapterMarkState.NON_STORY -> 1
             else -> 0
         }
     }
@@ -721,7 +724,6 @@ object SourceEngineCatalogMarkRegistry {
     fun hasHiddenSourceIntegrityMark(chapter: TxtChapter): Boolean {
         return isCurrentSourceIntegrityReason(chapter.sourceIntegrityReason) &&
             (chapter.sourceIntegrityState == V8ChapterMarkState.WRONG.name ||
-                chapter.sourceIntegrityState == V8ChapterMarkState.NON_STORY.name ||
                 chapter.sourceIntegrityState == V8ChapterMarkState.BAD_EXTRACTION.name)
     }
 
@@ -731,7 +733,6 @@ object SourceEngineCatalogMarkRegistry {
 fun TxtChapter.hasHiddenSourceIntegrityMark(): Boolean {
     return isCurrentSourceIntegrityReason(sourceIntegrityReason) &&
         (sourceIntegrityState == V8ChapterMarkState.WRONG.name ||
-            sourceIntegrityState == V8ChapterMarkState.NON_STORY.name ||
             sourceIntegrityState == V8ChapterMarkState.BAD_EXTRACTION.name)
 }
 

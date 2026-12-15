@@ -90,4 +90,237 @@ class V8ChapterQualityGateTest {
         val soupWeak = gate.inspect(V8ChapterInput(1098, "请假一天！", multiBookSoup))
         assertTrue("Soup-stuffed 请假 chapter must stay usable so V8 catches soup: $soupWeak", soupWeak.usableForStory)
     }
+
+    @Test
+    fun stripsStrictHtmlTagsWhilePreservingKaomojiInequalitiesAndHeartEmoticon() {
+        val raw = buildString {
+            appendLine("<!DOCTYPE html>")
+            appendLine("<!-- 顶部注释\n多行注释 -->")
+            appendLine("<div\n  class=\"chapter\"\n  data-note='a>b'>")
+            appendLine("<p>林渊看着白板上的不等式 x < 5 且 y > 3，忍不住露出一个表情 >_<，旁边的苏晴也回了个 >；o<；。</p>")
+            appendLine("<p>他把<a href=\"https://example.com/1?a=1&b=2\" title=\"x>y\">纸条</a>收进口袋，笑着比了个 <3 心情指数 >_<。</p>")
+            appendLine("</div>")
+            repeat(6) {
+                appendLine("两人沿着青石走廊慢慢前行，灯火把墙上的剑痕照得一清二楚。")
+            }
+        }
+
+        val result = gate.inspect(V8ChapterInput(20, "第20章 石廊旧记", raw))
+        assertTrue(result.usableForStory)
+        assertFalse(result.cleanText.contains("DOCTYPE", ignoreCase = true))
+        assertFalse(result.cleanText.contains("多行注释"))
+        assertFalse(result.cleanText.contains("<div"))
+        assertFalse(result.cleanText.contains("<a "))
+        assertTrue(result.cleanText.contains("x < 5 且 y > 3"))
+        assertTrue(result.cleanText.contains(">_<"))
+        assertTrue(result.cleanText.contains(">；o<；"))
+        assertTrue(result.cleanText.contains("<3"))
+    }
+
+    @Test
+    fun alignsNumberedTitlesAndProtectsLongStoryChaptersWithWeakTitleMeta() {
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("1457 标题（为盟主星辰加更）"))
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("12: 风起"))
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("12：夜雨"))
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("42"))
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("12章 风起"))
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("Chapter 5: Dawn"))
+        assertTrue(V8ChapterQualityGate.isNumberedChapterTitle("【青云剑录】（1-3）"))
+        assertFalse(V8ChapterQualityGate.isNumberedChapterTitle("0"))
+        assertFalse(V8ChapterQualityGate.isNumberedChapterTitle("9.21修改进度"))
+        assertFalse(V8ChapterQualityGate.isNumberedChapterTitle("1.5万字加更"))
+
+        val longStory = (
+            "林渊推开石门踏入古殿，指尖剑气吞吐不定，与苏晴并肩绕过青铜石柱深入内堂。" +
+                "殿顶星图缓缓旋转，尘封多年的玉简散发出微弱灵光，两人各自戒备四方动静。\n"
+            ).repeat(45).trimEnd()
+        assertTrue(longStory.length > 3_000)
+
+        val pureNumberedBonusStory = gate.inspect(
+            V8ChapterInput(
+                index = 1456,
+                title = "1456 云海风云（为盟主星辰加更）",
+                content = longStory
+            )
+        )
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, pureNumberedBonusStory.type)
+
+        val spaceNumberedBonusStory = gate.inspect(
+            V8ChapterInput(
+                index = 1457,
+                title = "1457 云海风云（为盟主星辰加更）",
+                content = "$longStory\nPS：感谢大家一直以来的支持！"
+            )
+        )
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, spaceNumberedBonusStory.type)
+        assertTrue(spaceNumberedBonusStory.usableForStory)
+
+        val unnumberedWeakTitleLongStory = gate.inspect(
+            V8ChapterInput(
+                index = 1458,
+                title = "为盟主星辰加更",
+                content = "$longStory\nPS：感谢大家一直以来的支持！"
+            )
+        )
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, unnumberedWeakTitleLongStory.type)
+        assertTrue(unnumberedWeakTitleLongStory.usableForStory)
+
+        val mediumWeakTitleOnePs = "林渊沿着山道缓缓前行，夜风掠过松林发出沙沙声响，苏晴紧随其后观察石碑纹路。\n".repeat(35) +
+            "PS：感谢大家！"
+        assertTrue(mediumWeakTitleOnePs.length in 1_250..1_500)
+        val mediumStoryRes = gate.inspect(V8ChapterInput(1459, "月票加更", mediumWeakTitleOnePs))
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, mediumStoryRes.type)
+
+        val mediumWeakTitleMultiMeta = mediumWeakTitleOnePs + "\n新书已发，请多多捧场！"
+        val mediumMetaRes = gate.inspect(V8ChapterInput(1460, "月票加更", mediumWeakTitleMultiMeta))
+        assertEquals(V8ChapterQualityType.NON_STORY, mediumMetaRes.type)
+
+        val denseMetaRant = "昨天实在卡文，状态不好，今天请假，明天恢复更新，新书已发，感谢大家！"
+        val denseRantRes = gate.inspect(V8ChapterInput(1461, "说个事", denseMetaRant))
+        assertEquals(V8ChapterQualityType.NON_STORY, denseRantRes.type)
+    }
+
+    @Test
+    fun structuredRevisionChangelogNeverTriggersSoupOverrideWhileRealSoupStillDoes() {
+        val structuredLog = listOf(
+            "1. 第496章修改前期宗门考核时间线与林渊出场细节。",
+            "2. 第497-501章精修长街遭遇战，调整苏晴与韩长老对话顺序。",
+            "3. 第502章修订几处错别字与功法名称前后不一致的问题。",
+            "4. 第503章删改冗余环境旁白，重写结尾转折悬念。",
+            "5. 第504章修文补充陈北玄在药园的动机铺垫。",
+            "6. 第505章调整星舰甲板调度剧情，避免和前文冲突。",
+            "7. 第506章精修白童惜在咖啡馆摊牌时的心理描写。",
+            "8. 第507章修改赵无极破阵时的法术消耗设定。",
+            "9. 第508章修订叶知秋和林小婉重逢场景的时间标注。",
+            "10. 第509章删改陆少游密室交谈里的重复台词。",
+            "11. 第510章重写安德鲁启动反应堆前后的警报段落。",
+            "12. 第511章调整苏婉儿过桥段落的视角切换。"
+        ).joinToString("\n")
+
+        val dateTitledLog = gate.inspect(V8ChapterInput(512, "9.21修改进度", structuredLog))
+        assertEquals(V8ChapterQualityType.NON_STORY, dateTitledLog.type)
+        assertFalse(dateTitledLog.usableForStory)
+
+        val updateTitledLog = gate.inspect(V8ChapterInput(513, "更新说明", structuredLog))
+        assertEquals(V8ChapterQualityType.NON_STORY, updateTitledLog.type)
+        assertFalse(updateTitledLog.usableForStory)
+    }
+
+    @Test
+    fun treatsShortAuthorLeaveNoticeWithContentUnusableSignalAsNonStoryWhileRejectingPlaceholders() {
+        val leaveBody = "第二章有点不太好写，今天肝不完了，请假\n" +
+            "《云海仙途》第二章写不完了，请假\n" +
+            "正在手打中，请稍等片刻，内容更新后，请重新刷新页面，即可获取最新更新！"
+        val contentUnusableSignal = V8ContentQualitySignal(
+            qualityScore = 20,
+            coherenceScore = 90,
+            cleanedLength = 74,
+            warnings = listOf("content-unusable")
+        )
+
+        val conversationalLeaveTitleResult = gate.inspect(
+            V8ChapterInput(
+                index = 895,
+                title = "第二章写不完了，请假",
+                content = leaveBody,
+                contentQualitySignal = contentUnusableSignal
+            )
+        )
+        assertEquals(V8ChapterQualityType.NON_STORY, conversationalLeaveTitleResult.type)
+        assertFalse(conversationalLeaveTitleResult.usableForStory)
+
+        val numberedBodyLeaveResult = gate.inspect(
+            V8ChapterInput(
+                index = 896,
+                title = "第896章 今日更新",
+                content = leaveBody,
+                contentQualitySignal = contentUnusableSignal
+            )
+        )
+        assertEquals(V8ChapterQualityType.NON_STORY, numberedBodyLeaveResult.type)
+
+        val cleanupRatioResult = gate.inspect(
+            V8ChapterInput(
+                index = 897,
+                title = "第二章写不完了，请假",
+                content = leaveBody,
+                contentQualitySignal = V8ContentQualitySignal(
+                    qualityScore = 10,
+                    coherenceScore = 90,
+                    cleanedLength = 74,
+                    warnings = listOf("content-unusable", "cleanup-ratio-unusable")
+                )
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, cleanupRatioResult.type)
+
+        val placeholderBody = "正在手打中，请稍等片刻，内容更新后，请重新刷新页面，即可获取最新更新！"
+        val storyPlaceholderWithSignal = gate.inspect(
+            V8ChapterInput(
+                index = 898,
+                title = "第898章 决战青云之巅",
+                content = placeholderBody,
+                contentQualitySignal = contentUnusableSignal
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, storyPlaceholderWithSignal.type)
+
+        val storyPlaceholderNoSignal = gate.inspect(
+            V8ChapterInput(
+                index = 899,
+                title = "第899章 决战青云之巅",
+                content = placeholderBody
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, storyPlaceholderNoSignal.type)
+
+        val leaveTitlePlaceholderOnly = gate.inspect(
+            V8ChapterInput(
+                index = 900,
+                title = "请假条",
+                content = placeholderBody,
+                contentQualitySignal = contentUnusableSignal
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, leaveTitlePlaceholderOnly.type)
+    }
+
+    @Test
+    fun `numbered leave notice with multi-book prose soup overrides NON_STORY while clean leave notice stays NON_STORY`() {
+        val gate = V8ChapterQualityGate()
+        val soupBody = listOf(
+            "程咬金挥舞宣花斧站在校场边哈哈大笑，望着远方烟尘说道这一战定要大获全胜，陛下自有厚赏。",
+            "白童惜盯着桌上的咖啡杯微微走神，陆先生轻声问道今晚是否还要加班处理财务报表。",
+            "周然收起飞剑纵身掠入迷雾幽谷，韩长老提醒众人前方禁制危机四伏切勿轻举妄动。",
+            "艾莉丝按下舰桥总控台上的红色警报按钮，星舰外围防御护盾在陨石撞击下剧烈闪烁。",
+            "赵无极冷哼一声震碎了漫天金色符箓，对王腾说道区区残阵也想困住我等神宗传人。",
+            "叶知秋推开便利店玻璃门买了一瓶苏打水，转身看见林小婉正站在地铁站台前挥手。",
+            "韩厉在炼丹房外静候地火慢慢熄灭，随即取出一枚碧绿丹药仔仔细细地放进玉瓶中。",
+            "苏婉儿挽着竹篮走过青石小桥望向远山，耳边传来早市摊贩热情招揽过往行人的声音。",
+            "陈北玄负手立于云海之巅俯瞰万城灯火，苏仙子淡淡问道百年之约是否还算数。",
+            "安德鲁启动了火星殖民地第三号反应堆，刘博士皱眉看着传感器屏幕上的红灯闪烁。",
+            "陆少游把玩着黑色玉简嘴角露出一抹笑意，李掌门沉声道此事绝不可泄露给外宗之人。",
+            "王腾踩着金色祥云大喝一声镇压四方来敌，城头守军顿时爆发出震耳欲聋的欢呼声。"
+        ).joinToString("\n")
+
+        val soupNotice = gate.inspect(
+            V8ChapterInput(
+                index = 25,
+                title = "第25章 请假一天",
+                content = soupBody
+            )
+        )
+        assertTrue(soupNotice.usableForStory)
+        assertEquals(V8ChapterQualityType.CLEAN_STORY, soupNotice.type)
+
+        val cleanNotice = gate.inspect(
+            V8ChapterInput(
+                index = 25,
+                title = "第25章 请假一天",
+                content = "各位书友抱歉，今天临时有事请假一天，明天恢复两更，感谢支持。"
+            )
+        )
+        assertEquals(V8ChapterQualityType.NON_STORY, cleanNotice.type)
+        assertFalse(cleanNotice.usableForStory)
+    }
 }

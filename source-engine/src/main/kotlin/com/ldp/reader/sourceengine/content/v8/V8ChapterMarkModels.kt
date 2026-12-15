@@ -19,7 +19,7 @@ enum class V8ChapterMarkState {
     INCONCLUSIVE;
 
     val isBadForTail: Boolean
-        get() = this == WRONG || this == NON_STORY || this == BAD_EXTRACTION
+        get() = this == WRONG || this == BAD_EXTRACTION
 }
 
 enum class V8NovelStateOutputType {

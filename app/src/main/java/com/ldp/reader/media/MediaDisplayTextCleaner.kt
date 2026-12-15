@@ -2,9 +2,13 @@ package com.ldp.reader.media
 
 object MediaDisplayTextCleaner {
     private val brTagRegex = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
-    private val paragraphTagRegex = Regex("""</?p[^>]*>""", RegexOption.IGNORE_CASE)
+    private val paragraphTagRegex = Regex(
+        """(?is)</?p(?:\s++[a-z_:][a-z0-9_.:-]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s<>"'`=]++))?)*+\s*+/?>"""
+    )
     private val jsBlockRegex = Regex("""(?is)<js>[\s\S]*?</js>""")
-    private val tagRegex = Regex("""<[^>]+>""")
+    private val tagRegex = Regex(
+        """(?is)<!--[\s\S]*?-->|<!DOCTYPE\b[^>]*>|</?[a-z][a-z0-9:-]{0,20}(?:\s++[a-z_:][a-z0-9_.:-]*+(?:\s*+=\s*+(?:"[^"]*+"|'[^']*+'|[^\s<>"'`=]++))?)*+\s*+/?>"""
+    )
     private val whitespaceRegex = Regex("""\s+""")
     private val nbspEntityRegex = Regex("""(?i)&(?:amp;)?nbsp;?""")
     private val brokenLgtRegex = Regex("""(?i)&lgt;?""")

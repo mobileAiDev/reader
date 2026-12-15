@@ -1,5 +1,7 @@
 package com.ldp.reader.sourceengine.content.v8
 
+import com.ldp.reader.sourceengine.content.STRICT_HTML_TAG_REGEX
+
 internal data class V8FragmentSoupResult(
     val confirmed: Boolean,
     val suspect: Boolean,
@@ -24,7 +26,7 @@ internal data class V8FragmentSoupResult(
 
 internal object V8FragmentCoherenceAnalyzer {
     private val CLEANER_HTML_BR = Regex("""(?i)<\s*(?:br|/p)\s*/?\s*>""")
-    private val CLEANER_HTML_TAG = Regex("""<[^>]+>""")
+    private val CLEANER_HTML_TAG = STRICT_HTML_TAG_REGEX
     private val SCENE_DIVIDER_REGEX = Regex("""^[*=\-~—_#·•\s]{2,}$""")
     private val HEADING_LINE_REGEX = Regex("""^第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话].{0,28}$""")
     private val TRAILING_WATERMARK_REGEX = Regex("""^.*([。！？…!?.”’"』」】》)）])([\u4e00-\u9fffA-Za-z0-9]{1,4})$""")

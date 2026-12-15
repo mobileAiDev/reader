@@ -1032,6 +1032,44 @@ class ContentCleanerTest {
         assertTrue(result.report.warnings.contains("content-may-belong-to-other-book"))
     }
 
+    @Test
+    fun stripsStrictHtmlTagsCommentsDoctypeAndMultilineTagsWhilePreservingKaomojiAndMath() {
+        val raw = """
+            <!DOCTYPE html>
+            <!-- 页面注释
+            多行内容 -->
+            <div
+              class="reader-body"
+              data-meta='x>y'>
+            <p>第一段里林渊写下 x < 5 且 y > 3，还露出了一个颜文字 >_< 和 >；o<；。</p>
+            <p>第二段他点击<a href="https://example.com/read?a=1&b=2" title="k>v">链接</a>后回了个 <3 表情。</p>
+            </div>
+        """.trimIndent()
+
+        val result = ContentCleaner().clean(raw)
+
+        assertFalse(result.cleanedContent.contains("DOCTYPE", ignoreCase = true))
+        assertFalse(result.cleanedContent.contains("页面注释"))
+        assertFalse(result.cleanedContent.contains("reader-body"))
+        assertFalse(result.cleanedContent.contains("<a "))
+        assertEquals(
+            "第一段里林渊写下 x < 5 且 y > 3，还露出了一个颜文字 >_< 和 >；o<；。\n第二段他点击链接后回了个 <3 表情。",
+            result.cleanedContent
+        )
+    }
+
+    @Test
+    fun strictHtmlTagRegexHandlesMalformedUnclosedTagsWithoutBacktrackingHang() {
+        val malformed = "<div data-x=\"unclosed " + "attr ".repeat(2_000) + "正文片段"
+        val startedNs = System.nanoTime()
+        val stripped = STRICT_HTML_TAG_REGEX.replace(malformed, "")
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+
+        assertEquals(malformed, stripped)
+        assertTrue("Expected fast linear scan (<500ms), took ${elapsedMs}ms", elapsedMs < 500L)
+        assertEquals("a<b && c>d <3 >_<", STRICT_HTML_TAG_REGEX.replace("a<b && c>d <3 >_<", ""))
+    }
+
     private fun qingShanVerifiedTailSamples(): List<String> {
         val dir = Paths.get("build", "tmp", "manual-tail-check")
         if (!Files.isDirectory(dir)) return emptyList()

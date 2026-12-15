@@ -367,6 +367,34 @@ class SourceEngineV8MarkCacheTest {
     }
 
     @Test
+    fun ignoresSchema41CacheAfterSchema42Bump() {
+        val root = Files.createTempDirectory("v8-mark-cache").toFile()
+        try {
+            val cache = SourceEngineV8MarkCache { root }
+            val identity = identity(catalogSize = 100, lastTitle = "Chapter 100")
+            val file = cache.fileFor(identity)
+            file.parentFile?.mkdirs()
+            file.writeText(
+                Gson().toJson(
+                    mapOf(
+                        "schemaVersion" to 41,
+                        "identity" to identity,
+                        "sourceLabel" to "source@example",
+                        "createdAtMs" to 1L,
+                        "marks" to listOf(mark(99, V8ChapterMarkState.WRONG))
+                    )
+                ),
+                Charsets.UTF_8
+            )
+
+            assertEquals(42, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+            assertNull(cache.load(identity))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun keepsCachedLowConfidenceNormalPreludeWithCurrentBoundaryRules() {
         val root = Files.createTempDirectory("v8-mark-cache").toFile()
         try {

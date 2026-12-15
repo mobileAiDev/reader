@@ -1,5 +1,6 @@
 package com.ldp.reader.sourceengine.content.v8
 import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
+import com.ldp.reader.sourceengine.content.STRICT_HTML_TAG_REGEX
 import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.exp
@@ -2296,7 +2297,7 @@ class V8PsbmtDetector(
     companion object {
         private val HTML_BR_TAG = Regex("""(?i)<\s*br\s*/?\s*>""")
         private val HTML_P_CLOSE_TAG = Regex("""(?i)</\s*p\s*>""")
-        private val HTML_ANY_TAG = Regex("""<[^>]+>""")
+        private val HTML_ANY_TAG = STRICT_HTML_TAG_REGEX
         private val TITLE_KEY_SEPARATOR = Regex("""[\s\p{Punct}，。！？、；：“”‘’（）【】《》]+""")
         private const val DIALOGUE_QUOTE_SCAN_CHARS = 120
         private val DIALOGUE_OPEN_BOUNDARY_CHARS = setOf('“', '「', '『', '：')

@@ -16,11 +16,23 @@ class V8ValidationPlanner(
             return V8ValidationPlan.EMPTY
         }
 
-        val skippedByTitle = skippedTitlePositions(chapters)
+        val keepStoryFlags = V8CatalogTitleClassifier.filterStoryChaptersWithFallback(
+            chapters.map { chapter -> chapter.title }
+        )
+        val fallbackActive = chapters.indices.any { position ->
+            keepStoryFlags[position] && !V8CatalogTitleClassifier.isStoryChapterTitle(chapters[position].title)
+        }
+        val skippedByTitle = skippedTitlePositions(chapters, keepStoryFlags)
         val targetPositions = chapters.indices
             .filter { position -> position !in skippedByTitle }
             .toSet()
-        val contextPositions = selectContextPositions(chapters.size, skippedByTitle, readContent, chapters)
+        val contextPositions = selectContextPositions(
+            chapterCount = chapters.size,
+            skippedByTitle = skippedByTitle,
+            fallbackActive = fallbackActive,
+            readContent = readContent,
+            chapters = chapters
+        )
         val rolesByPosition = LinkedHashMap<Int, String>()
         contextPositions.forEach { position -> rolesByPosition[position] = ROLE_CONTEXT }
         targetPositions.forEach { position -> rolesByPosition.putIfAbsent(position, ROLE_TARGET) }
@@ -207,7 +219,7 @@ class V8ValidationPlanner(
     ): Int? {
         val badPositions = marks
             .asSequence()
-            .filter { mark -> mark.state.isBadForTail }
+            .filter { mark -> mark.isTailExpansionBadMark() }
             .mapNotNull { mark -> chapterPositionByIndex[mark.chapterIndex] }
             .sorted()
             .toList()
@@ -230,35 +242,57 @@ class V8ValidationPlanner(
         }
         clusters += BadCluster(start, end, count)
 
+        val markByPosition = marks
+            .mapNotNull { mark ->
+                chapterPositionByIndex[mark.chapterIndex]?.let { position -> position to mark }
+            }
+            .toMap()
+
         val mainCluster = clusters
             .filter { cluster ->
                 cluster.count >= MIN_EXPAND_BAD_CLUSTER_MARKS
             }
             .maxWithOrNull(compareBy<BadCluster> { cluster -> cluster.count }.thenBy { cluster -> cluster.end })
+            ?: clusters.lastOrNull { cluster ->
+                val hasFollowingNormal = markByPosition.any { (pos, mark) ->
+                    pos > cluster.end && mark.state == V8ChapterMarkState.NORMAL
+                }
+                val hasRecentCleanPreceding = markByPosition.any { (pos, mark) ->
+                    pos in (cluster.start - CLEAN_BOUNDARY_GUARD_CHAPTERS) until cluster.start &&
+                        mark.state == V8ChapterMarkState.NORMAL
+                }
+                !hasFollowingNormal && !hasRecentCleanPreceding
+            }
             ?: return null
 
         var earliest = mainCluster.start
-        val markStateByPosition = marks
-            .mapNotNull { mark ->
-                chapterPositionByIndex[mark.chapterIndex]?.let { position -> position to mark.state }
-            }
-            .toMap()
-        val earlierPositions = markStateByPosition.keys
+        val earlierPositions = markByPosition.keys
             .filter { pos -> pos < mainCluster.start }
             .sortedDescending()
         for (pos in earlierPositions) {
-            val state = markStateByPosition[pos]
-            if (state == V8ChapterMarkState.NORMAL) {
+            val mark = markByPosition[pos] ?: continue
+            if (mark.state == V8ChapterMarkState.NORMAL) {
                 break
             }
-            if (state != null && state.isBadForTail) {
+            if (mark.isTailExpansionBadMark()) {
                 earliest = pos
             }
         }
         return earliest
     }
 
-    private fun skippedTitlePositions(chapters: List<V8ValidationChapter>): Set<Int> {
+    private fun V8ChapterMarkResult.isTailExpansionBadMark(): Boolean {
+        if (state.isBadForTail) return true
+        return state == V8ChapterMarkState.INCONCLUSIVE &&
+            reasons.any { reason -> reason.contains(V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED.name) }
+    }
+
+    private fun skippedTitlePositions(
+        chapters: List<V8ValidationChapter>,
+        keepStoryFlags: List<Boolean> = V8CatalogTitleClassifier.filterStoryChaptersWithFallback(
+            chapters.map { chapter -> chapter.title }
+        )
+    ): Set<Int> {
         val lastTwoStart = (chapters.size - 2).coerceAtLeast(0)
         return chapters
             .withIndex()
@@ -266,7 +300,7 @@ class V8ValidationPlanner(
                 if (position >= lastTwoStart && !V8CatalogTitleClassifier.isExplicitNonStoryTitle(chapter.title)) {
                     false
                 } else {
-                    V8CatalogTitleClassifier.shouldSkipBeforeContent(chapter.title)
+                    !keepStoryFlags[position]
                 }
             }
             .map { (position, _) -> position }
@@ -276,14 +310,21 @@ class V8ValidationPlanner(
     fun primaryContextCandidatePositions(chapters: List<V8ValidationChapter>): List<Int> {
         if (chapters.isEmpty()) return emptyList()
         val desiredCount = targetContextCount(chapters.size)
-        val skippedByTitle = skippedTitlePositions(chapters)
-        return buildAnchorSafePrimary(chapters, skippedByTitle, desiredCount).take(desiredCount)
+        val keepStoryFlags = V8CatalogTitleClassifier.filterStoryChaptersWithFallback(
+            chapters.map { chapter -> chapter.title }
+        )
+        val fallbackActive = chapters.indices.any { position ->
+            keepStoryFlags[position] && !V8CatalogTitleClassifier.isStoryChapterTitle(chapters[position].title)
+        }
+        val skippedByTitle = skippedTitlePositions(chapters, keepStoryFlags)
+        return buildAnchorSafePrimary(chapters, skippedByTitle, desiredCount, fallbackActive).take(desiredCount)
     }
 
     private fun buildAnchorSafePrimary(
         chapters: List<V8ValidationChapter>,
         skippedByTitle: Set<Int>,
-        desiredCount: Int
+        desiredCount: Int,
+        fallbackActive: Boolean = false
     ): LinkedHashSet<Int> {
         val chapterCount = chapters.size
         val safeEndExclusive = safeContextEndExclusive(chapterCount)
@@ -294,7 +335,7 @@ class V8ValidationPlanner(
         fun addIfAnchorSafe(pos: Int) {
             if (pos in 0 until safeEndExclusive &&
                 pos !in skippedByTitle &&
-                V8CatalogTitleClassifier.isAnchorSafeTitle(chapters[pos].title)
+                V8CatalogTitleClassifier.isAnchorSafeCandidate(chapters[pos].title, fallbackActive)
             ) {
                 anchorSafePrimary.add(pos)
             }
@@ -315,15 +356,17 @@ class V8ValidationPlanner(
     private fun selectContextPositions(
         chapterCount: Int,
         skippedByTitle: Set<Int>,
+        fallbackActive: Boolean,
         readContent: (position: Int, chapter: V8ValidationChapter) -> String,
         chapters: List<V8ValidationChapter>
     ): Set<Int> {
         val desiredCount = targetContextCount(chapterCount)
         val safeEndExclusive = safeContextEndExclusive(chapterCount)
-        val anchorSafePrimary = buildAnchorSafePrimary(chapters, skippedByTitle, desiredCount)
+        val anchorSafePrimary = buildAnchorSafePrimary(chapters, skippedByTitle, desiredCount, fallbackActive)
 
         val selected = LinkedHashSet<Int>()
-        val usableCache = HashMap<Int, Boolean>(MAX_CONTEXT_CANDIDATES)
+        val fallbackUsable = LinkedHashSet<Int>()
+        val qualityCache = HashMap<Int, Pair<Boolean, Int>>(MAX_CONTEXT_CANDIDATES)
         var probes = 0
 
         fun tryPickFrom(positions: Iterable<Int>, limit: Int) {
@@ -332,7 +375,7 @@ class V8ValidationPlanner(
                 if (position !in 0 until chapterCount || position in skippedByTitle || position in selected) {
                     continue
                 }
-                val usable = usableCache[position] ?: run {
+                val (usable, cleanedChars) = qualityCache[position] ?: run {
                     if (probes >= MAX_CONTEXT_CANDIDATES) return
                     probes += 1
                     val chapter = chapters[position]
@@ -343,9 +386,17 @@ class V8ValidationPlanner(
                             content = readContent(position, chapter)
                         )
                     )
-                    quality.usableForStory.also { result -> usableCache[position] = result }
+                    (quality.usableForStory to quality.metrics.cleanedChars).also { result ->
+                        qualityCache[position] = result
+                    }
                 }
-                if (usable) selected.add(position)
+                if (usable) {
+                    if (cleanedChars >= PREFERRED_CONTEXT_MIN_CHARS) {
+                        selected.add(position)
+                    } else {
+                        fallbackUsable.add(position)
+                    }
+                }
             }
         }
 
@@ -357,11 +408,18 @@ class V8ValidationPlanner(
         if (selected.size < MIN_USABLE_CONTEXT_CHAPTERS) {
             // Only enter later chapters when the safe front-middle zone has fewer than MIN_USABLE_CONTEXT_CHAPTERS (e.g. short books).
             val tailSafe = (safeEndExclusive until chapterCount).filter { pos ->
-                pos !in skippedByTitle && V8CatalogTitleClassifier.isAnchorSafeTitle(chapters[pos].title)
+                pos !in skippedByTitle &&
+                    V8CatalogTitleClassifier.isAnchorSafeCandidate(chapters[pos].title, fallbackActive)
             }
             tryPickFrom(tailSafe, MIN_USABLE_CONTEXT_CHAPTERS)
             if (selected.size < MIN_USABLE_CONTEXT_CHAPTERS) {
                 tryPickFrom(safeEndExclusive until chapterCount, MIN_USABLE_CONTEXT_CHAPTERS)
+            }
+        }
+        if (selected.size < MIN_USABLE_CONTEXT_CHAPTERS) {
+            for (position in fallbackUsable) {
+                if (selected.size >= MIN_USABLE_CONTEXT_CHAPTERS) break
+                selected.add(position)
             }
         }
         return selected
@@ -419,6 +477,7 @@ class V8ValidationPlanner(
         private const val MIN_EXPAND_BAD_CLUSTER_MARKS = 2
         private const val BAD_CLUSTER_MAX_GAP = 24
         private const val MAX_CONTEXT_CANDIDATES = 64
+        private const val PREFERRED_CONTEXT_MIN_CHARS = 300
         private const val MIN_CHAPTERS_FOR_TITLE_HINTS = 30
         private const val DEFAULT_MAX_TITLE_HINTS = 2
         private const val MIN_PREV_ORDINAL_FOR_RESET = 50
@@ -452,6 +511,7 @@ object V8CatalogTitleClassifier {
             return true
         }
         val hasNumberedChapter = numberedChapterOrSectionRegex.containsMatchIn(compact) ||
+            bareChineseOrdinalRegex.containsMatchIn(compact) ||
             leadingNumberedChapterRegex.containsMatchIn(compact) ||
             englishChapterRegex.containsMatchIn(spaced) ||
             bracketedChapterRegex.containsMatchIn(compact) ||
@@ -474,6 +534,7 @@ object V8CatalogTitleClassifier {
         }
 
         val hasNumberedChapter = numberedChapterOrSectionRegex.containsMatchIn(compact) ||
+            bareChineseOrdinalRegex.containsMatchIn(compact) ||
             leadingNumberedChapterRegex.containsMatchIn(compact) ||
             englishChapterRegex.containsMatchIn(spaced) ||
             bracketedChapterRegex.containsMatchIn(compact) ||
@@ -491,8 +552,46 @@ object V8CatalogTitleClassifier {
             spacedStoryChapterPatterns.any { pattern -> pattern.containsMatchIn(spaced) }
     }
 
+    fun filterStoryChaptersWithFallback(titles: List<String>): List<Boolean> {
+        if (titles.isEmpty()) return emptyList()
+        val storyFlags = titles.map { title -> isStoryChapterTitle(title) }
+        val explicitNonStoryFlags = titles.map { title -> isExplicitNonStoryTitle(title) }
+        val frontHalfEnd = titles.size / 2
+        val frontHalfNonExcludedDropped = (0 until frontHalfEnd).count { index ->
+            !storyFlags[index] && !explicitNonStoryFlags[index]
+        }
+        val frontScanEnd = minOf(titles.size, maxOf(16, frontHalfEnd))
+        var maxConsecutiveFrontDropped = 0
+        var currentStreak = 0
+        for (index in 0 until frontScanEnd) {
+            if (!storyFlags[index] && !explicitNonStoryFlags[index]) {
+                currentStreak += 1
+                if (currentStreak > maxConsecutiveFrontDropped) {
+                    maxConsecutiveFrontDropped = currentStreak
+                }
+            } else {
+                currentStreak = 0
+            }
+        }
+        val largePrefixDropped = (frontHalfEnd >= 8 && frontHalfNonExcludedDropped * 10 > frontHalfEnd * 3) ||
+            maxConsecutiveFrontDropped >= 8
+        return if (largePrefixDropped) {
+            explicitNonStoryFlags.map { isExplicitNonStory -> !isExplicitNonStory }
+        } else {
+            storyFlags
+        }
+    }
+
     fun isAnchorSafeTitle(title: String): Boolean {
-        if (!isStoryChapterTitle(title)) return false
+        return isAnchorSafeCandidate(title, fallbackNonExcluded = false)
+    }
+
+    internal fun isAnchorSafeCandidate(title: String, fallbackNonExcluded: Boolean): Boolean {
+        if (fallbackNonExcluded) {
+            if (isExplicitNonStoryTitle(title)) return false
+        } else if (!isStoryChapterTitle(title)) {
+            return false
+        }
         val spaced = normalizeSpaced(title)
         val compact = compactTitle(spaced)
         if (anchorUnsafeUnnumberedRegex.matches(compact)) return false
@@ -514,6 +613,8 @@ object V8CatalogTitleClassifier {
 
     private val numberedChapterOrSectionRegex =
         Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话节]""")
+    private val bareChineseOrdinalRegex =
+        Regex("""^第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]{1,8}$""")
     private val leadingNumberedChapterRegex =
         Regex("""^[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节](?:$|[：:、，,.\-\s].*)""")
     private val englishChapterRegex =
@@ -522,13 +623,14 @@ object V8CatalogTitleClassifier {
         Regex("""^【[^】]{1,80}】[（(](?:第)?[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+(?:[-~—–至到][0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)?(?:[章节回篇话卷部节])?[）)](?:$|[：:、，,.\-].*)""")
 
     private val explicitNumberedBonusRegex = Regex(
-        """[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说)\s*[】)）]|""" +
-            """(?:第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^\s*[0-9０-９]{1,5}\s*[.、\s])\s*(?:[：:\-—·]\s*)?(?:番外(?:[：:篇传一二两三四五六七八九十百0-9０-９（(【\s]|$)|请假(?:条|一天)?(?:[：:\s]|$)|单章(?:[：:\s]|$)|感言(?:[：:\s]|$)|求月票(?:[：:\s]|$)|上架感言|完本感言|完结感言|作者有话要说|作者的话)|""" +
-            """^\s*[0-9０-９]{1,5}\s*[.、\s]\s*(?:外篇|外传|简介|作者说|通知|公告|致谢|后记|前言|序言|自序|代序|停更|更新说明|完结说明|人物设定|主角档案|人物档案|角色档案|作品相关)(?:$|[：:、，,.\-\s])"""
+        """[【(（]\s*(?:番外|外传|外篇|请假|单章|感言|通知|公告|致谢|后记|作者的话|作者有话要说|修改进度|修改说明|修文进度|修文说明|修订进度|修订说明|作品相关)\s*[】)）]|""" +
+            """(?:第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]|^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|[、:：]|\s)|^(?:chapter|chap\.?|ch\.?)\s*[0-9０-９]+)\s*(?:[：:\-—·]\s*)?(?:番外(?:[：:篇传一二两三四五六七八九十百0-9０-９（(【\s]|$)|请假(?:条|一天)?(?:[：:\s]|$)|单章(?:[：:\s]|$)|感言(?:[：:\s]|$)|求月票(?:[：:\s]|$)|上架感言|完本感言|完结感言|作者有话要说|作者的话)|""" +
+            """^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|[、:：]|\s)\s*(?:外篇|外传|简介|作者说|通知|公告|致谢|后记|前言|序言|自序|代序|停更|更新说明|修改进度|修改说明|修文进度|修文说明|修订进度|修订说明|完结说明|人物设定|主角档案|人物档案|角色档案|作品相关)(?:$|[：:、，,.\-\s])|""" +
+            """(?:写不完|码不完|更不了|来不及|晚点|推迟|今天|今日|今晚|明天).{0,6}请假(?:一天|条)?(?:[：:\s]|$)|[，,、]\s*请假(?:一天|条)?$"""
     )
 
     private val nonStoryTitleExcludeRegex = Regex(
-        """(?:番外|外篇|外传|特别篇|彩蛋|小剧场|主角档案|人物档案|角色档案|人物介绍|角色介绍|人物设定|作品相关|行会相关|国器信息|世界观|境界划分|等级划分|势力划分|势力分布|装备介绍|功法介绍|背景介绍|内容简介|转贴|作者的话|作者说|作者有话要说|上架感言|完本感言|完结感言|请假条?|求票|求月票|致谢|后记|前言|序言|自序|代序|题外话|通知|公告|卷末总结|新书发布|新书预告|停更|更新说明|完结说明|致读者|写作计划)"""
+        """(?:番外|外篇|外传|特别篇|彩蛋|小剧场|主角档案|人物档案|角色档案|人物介绍|角色介绍|人物设定|作品相关|行会相关|国器信息|世界观|境界划分|等级划分|势力划分|势力分布|装备介绍|功法介绍|背景介绍|内容简介|转贴|作者的话|作者说|作者有话要说|上架感言|完本感言|完结感言|请假条?|求票|求月票|致谢|后记|前言|序言|自序|代序|题外话|通知|公告|卷末总结|新书发布|新书预告|停更|更新说明|修改进度|修改说明|修文进度|修文说明|修订进度|修订说明|完结说明|致读者|写作计划)"""
     )
 
     private val bareNonStoryTitleExcludeRegex = Regex(
@@ -544,6 +646,7 @@ object V8CatalogTitleClassifier {
 
     private val storyChapterPatterns = listOf(
         Regex("""第[0-9０-９零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[章节回篇话卷部节]"""),
+        bareChineseOrdinalRegex,
         leadingNumberedChapterRegex,
         Regex("""^(?:chapter|chap\.?|ch\.?)[0-9０-９]+""", RegexOption.IGNORE_CASE),
         bracketedChapterRegex,
@@ -551,8 +654,10 @@ object V8CatalogTitleClassifier {
     )
 
     private val spacedStoryChapterPatterns = listOf(
-        Regex("""^\s*[0-9０-９]{1,5}\s*[.、]\s*\S+"""),
+        Regex("""^\s*[0-9０-９]{1,5}\s*(?:\.(?![0-9０-９])|、)\s*\S+"""),
         Regex("""^\s*[0-9０-９]{1,5}\s+(?![年月日])\S+"""),
+        Regex("""^\s*[0-9０-９]{1,5}\s*[:：]\s*\S+"""),
+        Regex("""^\s*(?![0０]+\s*$)[0-9０-９]{1,5}\s*$"""),
         englishChapterRegex
     )
 }
