@@ -399,6 +399,9 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
         viewModel.chapterErrorEvents.observe(this) {
             errorChapter()
         }
+        viewModel.chapterHotReplaceEvents.observe(this) { event ->
+            mPageLoader?.hotReplaceCurrentChapterContent(event.chapterIndex, event.updatedText)
+        }
     }
 
     private fun initTopMenu() {
@@ -551,6 +554,7 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
                 override fun onChapterChange(pos: Int) {
                     mCategoryAdapter!!.setChapter(pos)
                     binding!!.toolbar.subtitle = mPageLoader!!.chapterCategory.getOrNull(pos)?.title
+                    mCollBook?.let { viewModel.onReadingChapterChanged(mBookId, it, pos) }
                 }
 
                 override fun requestChapters(requestChapters: List<TxtChapter>) {

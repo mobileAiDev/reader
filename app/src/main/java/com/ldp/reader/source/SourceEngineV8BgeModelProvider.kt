@@ -4,58 +4,116 @@ import android.content.Context
 import com.ldp.reader.App
 import com.ldp.reader.sourceengine.content.v8.V8BgeSemanticModel
 import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
+import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
+import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
+import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalyzer
+import com.ldp.reader.sourceengine.content.v9.V9CognitiveChapterValidator
+import com.ldp.reader.sourceengine.content.v9.V9NovelGuardModel
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 internal object SourceEngineV8BgeModelProvider {
-    private val lock = Any()
     private val releaseExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
-        Thread(runnable, "v8-bge-idle-release").apply { isDaemon = true }
+        Thread(runnable, "v8-v9-onnx-idle-release").apply { isDaemon = true }
     }
-    private var holder: Holder? = null
-    private var activeUses = 0
-    private var releaseFuture: ScheduledFuture<*>? = null
 
-    fun <T> useValidator(block: (V8SourceChapterValidator) -> T): T {
-        val selected = synchronized(lock) {
-            releaseFuture?.cancel(false)
-            releaseFuture = null
-            val current = holder ?: createHolder().also { created ->
-                holder = created
-                AiBridgeTrace.event(
-                    "source_v8_bge_model_created",
-                    "global",
-                    AiBridgeTrace.fields("idleReleaseMs" to IDLE_RELEASE_MS)
-                )
-            }
-            activeUses += 1
-            current
+    private val v8Slot = ModelSlot(
+        createdEvent = "source_v8_bge_model_created",
+        releasedEvent = "source_v8_bge_model_released",
+        factory = ::createV8Holder,
+        onRelease = { holder ->
+            val stats = holder.model.cacheStats()
+            runCatching { holder.model.close() }
+            AiBridgeTrace.fields(
+                "reason" to "idle",
+                "memoryEntries" to stats.memoryEntries,
+                "memoryValueKiB" to stats.memoryValueBytes / 1024L
+            )
         }
+    )
+
+    private val v9Slot = ModelSlot(
+        createdEvent = "source_v9_novel_guard_model_created",
+        releasedEvent = "source_v9_novel_guard_model_released",
+        factory = ::createV9Holder,
+        onRelease = { holder ->
+            runCatching { holder.model.close() }
+            AiBridgeTrace.fields("reason" to "idle")
+        }
+    )
+
+    @Volatile
+    private var v9BundledCache: Boolean? = null
+
+    internal fun appContextOrNull(): Context? {
         return try {
-            block(selected.validator)
-        } finally {
-            synchronized(lock) {
-                activeUses -= 1
-                if (activeUses == 0) scheduleIdleRelease(selected)
-            }
+            App.getContext()
+        } catch (_: NullPointerException) {
+            null
         }
     }
 
-    private fun createHolder(): Holder {
-        val model = createModel()
-        return Holder(
-            model = model,
-            validator = V8SourceChapterValidator(model)
-        )
+    /** Returns true when `assets/novel-guard-v9-onnx/model_quantized.onnx` is bundled in the APK. */
+    fun isV9ModelBundled(context: Context? = null): Boolean {
+        if (context == null) {
+            v9BundledCache?.let { return it }
+        }
+        val ctx = context ?: appContextOrNull() ?: return false
+        val entries = ctx.assets?.list(V9_ASSET_DIR) ?: return false
+        val bundled = MODEL_FILE in entries
+        if (context == null) {
+            v9BundledCache = bundled
+        }
+        return bundled
     }
 
-    private fun createModel(): V8BgeSemanticModel {
-        val context = App.getContext()
-        val modelDir = File(context.filesDir, CACHE_DIR_NAME).apply { mkdirs() }
-        ensureAssetsUpToDate(context, modelDir)
-        return V8BgeSemanticModel(
+    /**
+     * Validates [request], automatically routing to [V9CognitiveChapterValidator] whenever
+     * `assets/novel-guard-v9-onnx/model_quantized.onnx` is bundled (never falling back silently to V8).
+     */
+    fun useValidator(request: V8SourceRunRequest): V8SourceRunResult {
+        return if (isV9ModelBundled()) {
+            useCognitiveValidator { validator -> validator.validate(request) }
+        } else {
+            useValidator { validator -> validator.validate(request) }
+        }
+    }
+
+    /** Executes [block] against the V8 BGE validator instance (kept until Wave 3 V9 asset cutover). */
+    fun <T> useValidator(block: (V8SourceChapterValidator) -> T): T {
+        return v8Slot.use { holder -> block(holder.validator) }
+    }
+
+    /** Executes [block] against the V9 cognitive chapter validator backed by `novel-guard-v9-onnx`. */
+    fun <T> useCognitiveValidator(block: (V9CognitiveChapterValidator) -> T): T {
+        return v9Slot.use { holder -> block(holder.validator) }
+    }
+
+    /** Validates [request] via the V9 cognitive chapter validator backed by `novel-guard-v9-onnx`. */
+    fun useCognitiveValidatorRequest(request: V8SourceRunRequest): V8SourceRunResult =
+        useCognitiveValidator { it.validate(request) }
+
+    /** Executes [block] against the single-chapter V9 ONNX [V9ChapterAnalyzer] for surgical stitching. */
+    fun <T> useChapterAnalyzer(block: (V9ChapterAnalyzer) -> T): T {
+        return v9Slot.use { holder -> block(holder.model) }
+    }
+
+    private fun createV8Holder(): V8Holder {
+        val context = requireNotNull(App.getContext()) {
+            "App context is unavailable for V8 ONNX model initialization"
+        }
+        val modelDir = File(context.filesDir, V8_CACHE_DIR_NAME).apply { mkdirs() }
+        ensureAssetsUpToDate(
+            context = context,
+            assetDir = V8_ASSET_DIR,
+            modelDir = modelDir,
+            requiredFiles = V8_REQUIRED_ASSET_FILES,
+            optionalFiles = listOf(MODEL_DATA_FILE),
+            bundleStamp = V8_ASSET_BUNDLE_STAMP
+        )
+        val model = V8BgeSemanticModel(
             modelFile = File(modelDir, MODEL_FILE),
             vocabFile = File(modelDir, VOCAB_FILE),
             maxTokens = BGE_MAX_TOKENS,
@@ -65,93 +123,182 @@ internal object SourceEngineV8BgeModelProvider {
             intraOpNumThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
             asyncDiskWrites = true
         )
-    }
-
-    private fun scheduleIdleRelease(expected: Holder) {
-        releaseFuture?.cancel(false)
-        releaseFuture = releaseExecutor.schedule(
-            {
-                val released = synchronized(lock) {
-                    if (activeUses == 0 && holder === expected) {
-                        holder = null
-                        releaseFuture = null
-                        expected
-                    } else {
-                        null
-                    }
-                }
-                released?.let { idleHolder ->
-                    val stats = idleHolder.model.cacheStats()
-                    runCatching { idleHolder.model.close() }
-                    AiBridgeTrace.event(
-                        "source_v8_bge_model_released",
-                        "global",
-                        AiBridgeTrace.fields(
-                            "reason" to "idle",
-                            "memoryEntries" to stats.memoryEntries,
-                            "memoryValueKiB" to stats.memoryValueBytes / 1024L
-                        )
-                    )
-                }
-            },
-            IDLE_RELEASE_MS,
-            TimeUnit.MILLISECONDS
+        return V8Holder(
+            model = model,
+            validator = V8SourceChapterValidator(model)
         )
     }
 
-    private fun ensureAssetsUpToDate(context: Context, modelDir: File) {
-        val stampFile = File(modelDir, ASSET_STAMP_FILE)
-        val assetEntries = runCatching { context.assets.list(ASSET_DIR)?.toSet().orEmpty() }.getOrDefault(emptySet())
-        val expectedFiles = if (assetEntries.contains(MODEL_DATA_FILE)) {
-            ASSET_FILES + MODEL_DATA_FILE
-        } else {
-            ASSET_FILES
+    private fun createV9Holder(): V9Holder {
+        val context = requireNotNull(App.getContext()) {
+            "App context is unavailable for V9 NovelGuard ONNX model initialization"
         }
+        val assetEntries = context.assets?.list(V9_ASSET_DIR)?.toSet().orEmpty()
+        check(MODEL_FILE in assetEntries && VOCAB_FILE in assetEntries) {
+            "Incomplete or missing V9 NovelGuard ONNX assets under assets/$V9_ASSET_DIR: found=$assetEntries"
+        }
+        val modelDir = File(context.filesDir, V9_CACHE_DIR_NAME).apply { mkdirs() }
+        ensureAssetsUpToDate(
+            context = context,
+            assetDir = V9_ASSET_DIR,
+            modelDir = modelDir,
+            requiredFiles = V9_REQUIRED_ASSET_FILES,
+            optionalFiles = listOf(CONFIG_FILE, MODEL_DATA_FILE),
+            bundleStamp = V9_ASSET_BUNDLE_STAMP
+        )
+        val model = V9NovelGuardModel(
+            modelFile = File(modelDir, MODEL_FILE),
+            vocabFile = File(modelDir, VOCAB_FILE),
+            intraOpNumThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+        )
+        val memoryStore = V9BookMemoryFileStore(context)
+        return V9Holder(
+            model = model,
+            memoryStore = memoryStore,
+            validator = V9CognitiveChapterValidator(
+                analyzer = model,
+                memoryStore = memoryStore
+            )
+        )
+    }
+
+    private fun ensureAssetsUpToDate(
+        context: Context,
+        assetDir: String,
+        modelDir: File,
+        requiredFiles: List<String>,
+        optionalFiles: List<String>,
+        bundleStamp: String
+    ) {
+        val stampFile = File(modelDir, ASSET_STAMP_FILE)
+        val assetEntries = context.assets.list(assetDir)?.toSet().orEmpty()
+        val missingRequired = requiredFiles.filterNot { it in assetEntries }
+        check(missingRequired.isEmpty()) {
+            "Missing required ONNX asset files in assets/$assetDir: $missingRequired"
+        }
+        val expectedFiles = requiredFiles + optionalFiles.filter { it in assetEntries }
         val hasAllFiles = expectedFiles.all { name ->
             val file = File(modelDir, name)
             file.isFile && file.length() > 0L
         }
         val stampMatches = hasAllFiles &&
             stampFile.isFile &&
-            runCatching { stampFile.readText(Charsets.UTF_8).trim() == ASSET_BUNDLE_STAMP }.getOrDefault(false)
+            runCatching { stampFile.readText(Charsets.UTF_8).trim() == bundleStamp }.getOrDefault(false)
         if (stampMatches) return
-        if (!assetEntries.contains(MODEL_DATA_FILE)) {
-            File(modelDir, MODEL_DATA_FILE).delete()
+
+        optionalFiles.filterNot { it in assetEntries }.forEach { absent ->
+            File(modelDir, absent).delete()
         }
         expectedFiles.forEach { name ->
-            copyAssetOverwrite(context, "$ASSET_DIR/$name", File(modelDir, name))
+            copyAssetOverwrite(context, "$assetDir/$name", File(modelDir, name))
         }
-        runCatching { stampFile.writeText(ASSET_BUNDLE_STAMP, Charsets.UTF_8) }
+        stampFile.writeText(bundleStamp, Charsets.UTF_8)
     }
 
     private fun copyAssetOverwrite(context: Context, assetPath: String, destination: File) {
         destination.parentFile?.mkdirs()
         val temp = File(destination.parentFile, "${destination.name}.tmp")
-        context.assets.open(assetPath).use { input ->
-            temp.outputStream().use { output -> input.copyTo(output) }
-        }
-        if (destination.exists()) destination.delete()
-        if (!temp.renameTo(destination)) {
-            temp.copyTo(destination, overwrite = true)
-            temp.delete()
+        try {
+            context.assets.open(assetPath).use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (destination.exists()) destination.delete()
+            if (!temp.renameTo(destination)) {
+                temp.copyTo(destination, overwrite = true)
+            }
+        } finally {
+            if (temp.exists()) temp.delete()
         }
     }
 
-    private const val ASSET_DIR = "bge-small-zh-v1.5-onnx"
-    private const val CACHE_DIR_NAME = "source_engine_bge_small_zh_v1_5_v3"
+    private class ModelSlot<H : Any>(
+        private val createdEvent: String,
+        private val releasedEvent: String,
+        private val factory: () -> H,
+        private val onRelease: (H) -> String
+    ) {
+        private val lock = Any()
+        private var holder: H? = null
+        private var activeUses = 0
+        private var releaseFuture: ScheduledFuture<*>? = null
+
+        fun <T> use(block: (H) -> T): T {
+            val selected = synchronized(lock) {
+                releaseFuture?.cancel(false)
+                releaseFuture = null
+                val current = holder ?: factory().also { created ->
+                    holder = created
+                    AiBridgeTrace.event(
+                        createdEvent,
+                        "global",
+                        AiBridgeTrace.fields("idleReleaseMs" to IDLE_RELEASE_MS)
+                    )
+                }
+                activeUses += 1
+                current
+            }
+            return try {
+                block(selected)
+            } finally {
+                synchronized(lock) {
+                    activeUses -= 1
+                    if (activeUses == 0) scheduleIdleRelease(selected)
+                }
+            }
+        }
+
+        private fun scheduleIdleRelease(expected: H) {
+            releaseFuture?.cancel(false)
+            releaseFuture = releaseExecutor.schedule(
+                {
+                    val released = synchronized(lock) {
+                        if (activeUses == 0 && holder === expected) {
+                            holder = null
+                            releaseFuture = null
+                            expected
+                        } else {
+                            null
+                        }
+                    }
+                    released?.let { idleHolder ->
+                        val fields = onRelease(idleHolder)
+                        AiBridgeTrace.event(releasedEvent, "global", fields)
+                    }
+                },
+                IDLE_RELEASE_MS,
+                TimeUnit.MILLISECONDS
+            )
+        }
+    }
+
+    private const val V8_ASSET_DIR = "bge-small-zh-v1.5-onnx"
+    private const val V8_CACHE_DIR_NAME = "source_engine_bge_small_zh_v1_5_v3"
     private const val EMBEDDING_CACHE_DIR_NAME = "source_engine_bge_embeddings_v3"
     private const val BGE_MAX_TOKENS = 224
+    private const val V8_ASSET_BUNDLE_STAMP = "bge-v3-real-v1.5-maxTokens224"
+
+    private const val V9_ASSET_DIR = "novel-guard-v9-onnx"
+    private const val V9_CACHE_DIR_NAME = "source_engine_novel_guard_v9"
+    private const val V9_ASSET_BUNDLE_STAMP = "novel-guard-v9-v3-stage2c-early-l1011"
+
     private const val ASSET_STAMP_FILE = ".asset_stamp"
-    private const val ASSET_BUNDLE_STAMP = "bge-v3-real-v1.5-maxTokens224"
     private const val MODEL_FILE = "model_quantized.onnx"
     private const val MODEL_DATA_FILE = "model_quantized.onnx_data"
     private const val VOCAB_FILE = "vocab.txt"
     private const val CONFIG_FILE = "config.json"
     private const val IDLE_RELEASE_MS = 60_000L
-    private val ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
 
-    private data class Holder(
+    private val V8_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
+    private val V9_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE)
+
+    private data class V8Holder(
         val model: V8BgeSemanticModel,
         val validator: V8SourceChapterValidator
+    )
+
+    private data class V9Holder(
+        val model: V9NovelGuardModel,
+        val memoryStore: V9BookMemoryFileStore,
+        val validator: V9CognitiveChapterValidator
     )
 }

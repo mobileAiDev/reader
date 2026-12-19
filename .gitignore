@@ -72,3 +72,14 @@ app/libs/
 # Local runtime and verification artifacts
 /bridge-artifacts/
 /.ai-bridge-artifacts/
+
+# Python ML environment and local training caches
+/.venv-ml/
+/ml/cache/
+/ml/checkpoints/
+/ml/data_cache/
+/ml/data_cache_clean/
+/ml/data_cache_v3/
+**/__pycache__/
+*.pyc
+

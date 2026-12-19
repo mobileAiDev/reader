@@ -7,12 +7,40 @@ import com.ldp.reader.model.bean.BookSearchResult
 import com.ldp.reader.model.bean.CollBookBean
 import com.ldp.reader.model.local.BookRepository
 import com.ldp.reader.widget.page.TxtChapter
+import java.util.concurrent.CopyOnWriteArraySet
+
+data class SourceChapterHotReplaceEvent(
+    val bookId: String?,
+    val chapterIndex: Int,
+    val chapterLink: String?,
+    val chapterTitle: String?,
+    val updatedText: String,
+    val sourceHost: String?
+)
 
 object BookContentProviderRouter {
     private const val TAG = "BookContentProvider"
 
+    private val hotReplaceListeners = CopyOnWriteArraySet<(SourceChapterHotReplaceEvent) -> Unit>()
     private val backendProvider = BackendReaderContentProvider()
-    private val sourceEngineProvider = SourceEngineReaderContentProvider()
+    private val sourceEngineProvider = SourceEngineReaderContentProvider(
+        v9ChapterHotReplacedListener = ::dispatchChapterHotReplaced,
+        enableV9ProgressivePrefixDisplay = true
+    )
+
+    fun addChapterHotReplaceListener(listener: (SourceChapterHotReplaceEvent) -> Unit) {
+        hotReplaceListeners.add(listener)
+    }
+
+    fun removeChapterHotReplaceListener(listener: (SourceChapterHotReplaceEvent) -> Unit) {
+        hotReplaceListeners.remove(listener)
+    }
+
+    private fun dispatchChapterHotReplaced(event: SourceChapterHotReplaceEvent) {
+        hotReplaceListeners.forEach { listener ->
+            listener(event)
+        }
+    }
 
     fun startLowPriorityV8Maintenance() {
         if (!SourceEngineSwitch.isEnabled()) return
@@ -132,9 +160,18 @@ object BookContentProviderRouter {
         persist: Boolean = false,
         triggerV8: Boolean = false,
         requestPriority: SourceRequestPriority = SourceRequestPriority.FOREGROUND,
-        mode: SourceContentTierMode = SourceContentTierMode.FULL
+        mode: SourceContentTierMode = SourceContentTierMode.FULL,
+        currentChapterIndex: Int = -1
     ): Boolean {
-        return prepareBookContentTierResult(bookId, collBookBean, persist, triggerV8, requestPriority, mode).isReady
+        return prepareBookContentTierResult(
+            bookId,
+            collBookBean,
+            persist,
+            triggerV8,
+            requestPriority,
+            mode,
+            currentChapterIndex
+        ).isReady
     }
 
     suspend fun prepareBookContentTierResult(
@@ -143,7 +180,8 @@ object BookContentProviderRouter {
         persist: Boolean = false,
         triggerV8: Boolean = false,
         requestPriority: SourceRequestPriority = SourceRequestPriority.FOREGROUND,
-        mode: SourceContentTierMode = SourceContentTierMode.FULL
+        mode: SourceContentTierMode = SourceContentTierMode.FULL,
+        currentChapterIndex: Int = -1
     ): SourceContentTierPrepareResult {
         val routeBookId = if (collBookBean == null) {
             routeBookIdFor(bookId)
@@ -158,8 +196,43 @@ object BookContentProviderRouter {
             persist = persist,
             triggerV8 = triggerV8 && ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled(),
             requestPriority = requestPriority,
-            mode = mode
+            mode = mode,
+            currentChapterIndex = currentChapterIndex
         )
+    }
+
+    fun updateReadingChapterFocus(
+        bookId: String?,
+        collBookBean: CollBookBean?,
+        chapterIndex: Int
+    ) {
+        if (!SourceEngineSwitch.isEnabled()) return
+        if (!ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) return
+        if (collBookBean == null && bookId.isNullOrBlank()) return
+        val routeBookId = if (collBookBean == null) {
+            routeBookIdFor(bookId)
+        } else {
+            routeBookIdFor(bookId, collBookBean)
+        }
+        if (!SourceEngineBookRoute.isBookId(routeBookId)) return
+        sourceEngineProvider.updateReadingChapterFocus(routeBookId, collBookBean, chapterIndex)
+    }
+
+    fun notifyLocalChapterCached(
+        bookId: String?,
+        collBookBean: CollBookBean?,
+        chapterLink: String? = null
+    ) {
+        if (!SourceEngineSwitch.isEnabled()) return
+        if (!ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) return
+        if (collBookBean == null && bookId.isNullOrBlank()) return
+        val routeBookId = if (collBookBean == null) {
+            routeBookIdFor(bookId)
+        } else {
+            routeBookIdFor(bookId, collBookBean)
+        }
+        if (!SourceEngineBookRoute.isBookId(routeBookId)) return
+        sourceEngineProvider.notifyLocalChapterCached(routeBookId, collBookBean, chapterLink)
     }
 
     fun isPersistedContentTierFillPending(

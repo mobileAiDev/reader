@@ -1,0 +1,305 @@
+{
+  "model_type": "novel_guard_v9",
+  "schema_version": 1,
+  "thresholds": {
+    "soup_prob_threshold": 0.25,
+    "soup_style_corroboration_max_match": 0.75,
+    "soup_unconditional_threshold": 0.92,
+    "para_contam_threshold": 0.992,
+    "cut_prob_threshold": 0.45,
+    "style_cosine_threshold": 0.05,
+    "style_match_prob_threshold": 0.1,
+    "foreign_chapter_prob_threshold": 0.99,
+    "story_anomaly_prob_threshold": 0.992,
+    "mid_splice_prob_threshold": 0.4,
+    "cut_localization_min_prob": 0.45,
+    "non_story_prob_threshold": 0.75,
+    "local_coherence_probe_min": 0.02,
+    "borderline_low": 0.35,
+    "borderline_high": 0.85,
+    "fast_seq_len": 1280,
+    "full_seq_len": 2048,
+    "max_paras": 96,
+    "joint_foreign_prob_threshold": 0.99,
+    "joint_foreign_max_style_match": 0.0,
+    "joint_foreign_max_style_cos": -1.0,
+    "joint_foreign_max_clean_prob": 0.0,
+    "cold_start_foreign_prob_threshold": 0.45,
+    "cold_start_max_clean_prob": 0.2,
+    "cold_start_local_probe_min": 0.08,
+    "foreign_log_odds_threshold": 5.5,
+    "cold_start_foreign_log_odds_threshold": 100.0
+  },
+  "calibration_metrics": {
+    "val_samples": 3600,
+    "fp32_eval_samples": 400,
+    "pt_vs_fp32_max_abs": 6.67572021484375e-06,
+    "fpr_constraint_satisfied": true,
+    "per_archetype_fpr_satisfied": true,
+    "quant_f1_drop_satisfied": true,
+    "binary_f1_drop": 0.0,
+    "macro_f1_drop": 0.004827373190014583,
+    "fp32": {
+      "binary_anomaly_f1": 0.7277936962750716,
+      "chapter_macro_f1": 0.915405000588376,
+      "clean_fpr": 0.01282051282051282,
+      "clean_contiguous_fpr": 0.020833333333333332,
+      "clean_pov_cutaway_fpr": 0.0,
+      "soup_auc": 0.9928385416666667,
+      "soup_recall": 0.8333333333333334,
+      "para_contam_auc": 0.9456557448890824,
+      "cut_recall": 0.8441558441558441,
+      "cut_mae": 2.6363636363636362
+    },
+    "int8": {
+      "binary_anomaly_f1": 0.7175718849840256,
+      "chapter_macro_f1": 0.8998891047806019,
+      "clean_fpr": 0.019230769230769232,
+      "clean_contiguous_fpr": 0.013888888888888888,
+      "clean_pov_cutaway_fpr": 0.027777777777777776,
+      "soup_auc": 0.9886604762906845,
+      "soup_recall": 0.8402777777777778,
+      "para_contam_auc": 0.9474653147091986,
+      "cut_recall": 0.7767988252569751,
+      "cut_mae": 2.311306901615272
+    },
+    "per_archetype_recall": {
+      "CLEAN_CONTIGUOUS": {
+        "total": 864,
+        "triggered": 12,
+        "rate": 0.013888888888888888
+      },
+      "CLEAN_POV_CUTAWAY": {
+        "total": 540,
+        "triggered": 15,
+        "rate": 0.027777777777777776
+      },
+      "MID_CHAPTER_SPLICE": {
+        "total": 612,
+        "triggered": 535,
+        "rate": 0.8741830065359477
+      },
+      "NON_STORY_AND_STUB": {
+        "total": 216,
+        "triggered": 216,
+        "rate": 1.0
+      },
+      "VIP_FRAGMENT_SOUP": {
+        "total": 432,
+        "triggered": 372,
+        "rate": 0.8611111111111112
+      },
+      "WHOLE_FOREIGN_CROSS_GENRE": {
+        "total": 252,
+        "triggered": 72,
+        "rate": 0.2857142857142857
+      },
+      "WHOLE_FOREIGN_SAME_AUTHOR": {
+        "total": 288,
+        "triggered": 43,
+        "rate": 0.14930555555555555
+      },
+      "WHOLE_FOREIGN_SAME_GENRE": {
+        "total": 396,
+        "triggered": 101,
+        "rate": 0.255050505050505
+      }
+    },
+    "full_chapter_val": {
+      "val_samples": 1200,
+      "fp32_eval_samples": 400,
+      "fp32": {
+        "binary_anomaly_f1": 0.7093023255813954,
+        "chapter_macro_f1": 0.8806779067648633,
+        "clean_fpr": 0.01282051282051282,
+        "clean_contiguous_fpr": 0.010416666666666666,
+        "clean_pov_cutaway_fpr": 0.016666666666666666,
+        "soup_auc": 0.9937855113636362,
+        "soup_recall": 0.9166666666666666,
+        "para_contam_auc": 0.9436049416097989,
+        "cut_recall": 0.7397260273972602,
+        "cut_mae": 1.821917808219178
+      },
+      "int8": {
+        "binary_anomaly_f1": 0.6908734052993131,
+        "chapter_macro_f1": 0.88341494539574,
+        "clean_fpr": 0.014957264957264958,
+        "clean_contiguous_fpr": 0.017361111111111112,
+        "clean_pov_cutaway_fpr": 0.011111111111111112,
+        "soup_auc": 0.987649936868687,
+        "soup_recall": 0.8611111111111112,
+        "para_contam_auc": 0.9401331835329833,
+        "cut_recall": 0.6816143497757847,
+        "cut_mae": 1.4573991031390134
+      },
+      "per_archetype_recall": {
+        "CLEAN_CONTIGUOUS": {
+          "total": 288,
+          "triggered": 5,
+          "rate": 0.017361111111111112
+        },
+        "CLEAN_POV_CUTAWAY": {
+          "total": 180,
+          "triggered": 2,
+          "rate": 0.011111111111111112
+        },
+        "MID_CHAPTER_SPLICE": {
+          "total": 204,
+          "triggered": 151,
+          "rate": 0.7401960784313726
+        },
+        "NON_STORY_AND_STUB": {
+          "total": 72,
+          "triggered": 72,
+          "rate": 1.0
+        },
+        "VIP_FRAGMENT_SOUP": {
+          "total": 144,
+          "triggered": 125,
+          "rate": 0.8680555555555556
+        },
+        "WHOLE_FOREIGN_CROSS_GENRE": {
+          "total": 84,
+          "triggered": 31,
+          "rate": 0.36904761904761907
+        },
+        "WHOLE_FOREIGN_SAME_AUTHOR": {
+          "total": 96,
+          "triggered": 13,
+          "rate": 0.13541666666666666
+        },
+        "WHOLE_FOREIGN_SAME_GENRE": {
+          "total": 132,
+          "triggered": 32,
+          "rate": 0.24242424242424243
+        }
+      },
+      "binary_f1_drop": 0.0,
+      "macro_f1_drop": 0.0015713923642312055
+    },
+    "prev_tail_present_val": {
+      "samples": 2107,
+      "int8": {
+        "binary_anomaly_f1": 0.7209876543209877,
+        "chapter_macro_f1": 0.91268315270741,
+        "clean_fpr": 0.010101010101010102,
+        "clean_contiguous_fpr": 0.00408997955010225,
+        "clean_pov_cutaway_fpr": 0.024509803921568627,
+        "soup_auc": 0.9877914313624376,
+        "soup_recall": 0.8565891472868217,
+        "para_contam_auc": 0.9593550708771224,
+        "cut_recall": 0.7709251101321586,
+        "cut_mae": 2.460352422907489
+      },
+      "per_archetype_recall": {
+        "CLEAN_CONTIGUOUS": {
+          "total": 489,
+          "triggered": 2,
+          "rate": 0.00408997955010225
+        },
+        "CLEAN_POV_CUTAWAY": {
+          "total": 204,
+          "triggered": 5,
+          "rate": 0.024509803921568627
+        },
+        "MID_CHAPTER_SPLICE": {
+          "total": 410,
+          "triggered": 359,
+          "rate": 0.875609756097561
+        },
+        "NON_STORY_AND_STUB": {
+          "total": 126,
+          "triggered": 126,
+          "rate": 1.0
+        },
+        "VIP_FRAGMENT_SOUP": {
+          "total": 258,
+          "triggered": 224,
+          "rate": 0.8682170542635659
+        },
+        "WHOLE_FOREIGN_CROSS_GENRE": {
+          "total": 160,
+          "triggered": 44,
+          "rate": 0.275
+        },
+        "WHOLE_FOREIGN_SAME_AUTHOR": {
+          "total": 179,
+          "triggered": 29,
+          "rate": 0.16201117318435754
+        },
+        "WHOLE_FOREIGN_SAME_GENRE": {
+          "total": 281,
+          "triggered": 74,
+          "rate": 0.26334519572953735
+        }
+      }
+    },
+    "cold_start_val": {
+      "clean_samples": 200,
+      "wf_samples": 200,
+      "clean_fpr": 0.02,
+      "binary_anomaly_f1": 0.2857142857142857,
+      "per_archetype_recall": {
+        "CLEAN_CONTIGUOUS": {
+          "total": 140,
+          "triggered": 1,
+          "rate": 0.007142857142857143
+        },
+        "CLEAN_POV_CUTAWAY": {
+          "total": 60,
+          "triggered": 3,
+          "rate": 0.05
+        },
+        "WHOLE_FOREIGN_CROSS_GENRE": {
+          "total": 55,
+          "triggered": 4,
+          "rate": 0.07272727272727272
+        },
+        "WHOLE_FOREIGN_SAME_AUTHOR": {
+          "total": 61,
+          "triggered": 14,
+          "rate": 0.22950819672131148
+        },
+        "WHOLE_FOREIGN_SAME_GENRE": {
+          "total": 84,
+          "triggered": 16,
+          "rate": 0.19047619047619047
+        }
+      }
+    },
+    "wf_noctx_val": {
+      "samples": 500,
+      "anom_prob_auc": 0.9285439999999999,
+      "style_match_auc": 0.9319999999999999,
+      "clean_fpr": 0.024,
+      "binary_anomaly_f1": 0.3746031746031746,
+      "per_archetype_recall": {
+        "CLEAN_CONTIGUOUS": {
+          "total": 147,
+          "triggered": 3,
+          "rate": 0.02040816326530612
+        },
+        "CLEAN_POV_CUTAWAY": {
+          "total": 103,
+          "triggered": 3,
+          "rate": 0.02912621359223301
+        },
+        "WHOLE_FOREIGN_CROSS_GENRE": {
+          "total": 68,
+          "triggered": 18,
+          "rate": 0.2647058823529412
+        },
+        "WHOLE_FOREIGN_SAME_AUTHOR": {
+          "total": 77,
+          "triggered": 15,
+          "rate": 0.19480519480519481
+        },
+        "WHOLE_FOREIGN_SAME_GENRE": {
+          "total": 105,
+          "triggered": 26,
+          "rate": 0.24761904761904763
+        }
+      }
+    }
+  }
+}

@@ -7333,51 +7333,58 @@ class SourceEngineReaderContentProviderTest {
             "$altAUrl/book/1/3.html" to "<html><body><div id=\"content\">$altABody</div></body></html>",
             "$altBUrl/book/1/3.html" to "<html><body><div id=\"content\">$altBBody</div></body></html>"
         )
-        val engine = LegadoSourceEngine(MapFetcher(responses))
-        val provider = SourceEngineReaderContentProvider(
-            engine = engine,
-            searchEngine = engine,
-            detailProbeEngine = engine,
-            sourceProvider = { sources },
-            sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
-            bookCacheFolderPath = ::testBookCacheFolderPath
-        )
-        val anchorBook = SourceBook(anchor, "轮换测试", "青石", "$anchorUrl/books/1/", "file:///cover.jpg", "", "", "第12章 试炼12")
-        val anchorChapter = SourceChapter(anchor, anchorBook, 2, "第3章 试炼3", "$anchorUrl/book/1/3.html")
-        val collBook = CollBookBean().apply {
-            set_id("source_engine_shelf_rotation-test")
-            title = "轮换测试"
-            author = "青石"
-        }
+        val cacheRoot = java.nio.file.Files.createTempDirectory("reader-v8-bypass").toFile()
+        try {
+            val engine = LegadoSourceEngine(MapFetcher(responses))
+            val provider = SourceEngineReaderContentProvider(
+                engine = engine,
+                searchEngine = engine,
+                detailProbeEngine = engine,
+                sourceProvider = { sources },
+                sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
+                bookCacheFolderPath = ::testBookCacheFolderPath,
+                wrongChapterAnalysisEnabled = { true },
+                v8MarkCacheFactory = { SourceEngineV8MarkCache { cacheRoot } }
+            )
+            val anchorBook = SourceBook(anchor, "轮换测试", "青石", "$anchorUrl/books/1/", "file:///cover.jpg", "", "", "第12章 试炼12")
+            val anchorChapter = SourceChapter(anchor, anchorBook, 2, "第3章 试炼3", "$anchorUrl/book/1/3.html")
+            val collBook = CollBookBean().apply {
+                set_id("source_engine_shelf_rotation-test")
+                title = "轮换测试"
+                author = "青石"
+            }
 
-        // 1. V8 hidden mark must bypass fast-routed chapter content and exclude anchor source
-        val markedChapter = TxtChapter().apply {
-            bookId = SourceEngineBookRoute.bookId(anchorBook)
-            link = SourceEngineBookRoute.chapterId(anchorChapter)
-            title = "第3章 试炼3"
-            start = 2L
-            sourceEngineCurrentReadRequest = true
-            sourceIntegrityState = V8ChapterMarkState.WRONG.name
-            sourceIntegrityConfidence = 0.8
-            sourceIntegrityReason = markReason("v8")
-        }
-        val contentOnMark = provider.getBookContent(markedChapter.bookId, collBook, markedChapter, 0)
-        assertFalse("V8-marked chapter must bypass polluted anchor source", contentOnMark.contains("AnchorWrongTag"))
-        assertTrue(contentOnMark.contains("AltAContentTag") || contentOnMark.contains("AltBContentTag"))
+            // 1. V8 hidden mark must bypass fast-routed chapter content and exclude anchor source
+            val markedChapter = TxtChapter().apply {
+                bookId = SourceEngineBookRoute.bookId(anchorBook)
+                link = SourceEngineBookRoute.chapterId(anchorChapter)
+                title = "第3章 试炼3"
+                start = 2L
+                sourceEngineCurrentReadRequest = true
+                sourceIntegrityState = V8ChapterMarkState.WRONG.name
+                sourceIntegrityConfidence = 0.8
+                sourceIntegrityReason = markReason("v8")
+            }
+            val contentOnMark = provider.getBookContent(markedChapter.bookId, collBook, markedChapter, 0)
+            assertFalse("V8-marked chapter must bypass polluted anchor source", contentOnMark.contains("AnchorWrongTag"))
+            assertTrue(contentOnMark.contains("AltAContentTag") || contentOnMark.contains("AltBContentTag"))
 
-        // 2. sourceIndex > 0 must bypass fast-routed chapter content and rotate across alternate sources
-        val cleanChapter = TxtChapter().apply {
-            bookId = markedChapter.bookId
-            link = markedChapter.link
-            title = "第3章 试炼3"
-            start = 2L
-            sourceEngineCurrentReadRequest = true
+            // 2. sourceIndex > 0 must bypass fast-routed chapter content and rotate across alternate sources
+            val cleanChapter = TxtChapter().apply {
+                bookId = markedChapter.bookId
+                link = markedChapter.link
+                title = "第3章 试炼3"
+                start = 2L
+                sourceEngineCurrentReadRequest = true
+            }
+            val switch1 = provider.getBookContent(cleanChapter.bookId, collBook, cleanChapter, 1)
+            val switch2 = provider.getBookContent(cleanChapter.bookId, collBook, cleanChapter, 2)
+            assertFalse(switch1.contains("AnchorWrongTag"))
+            assertFalse(switch2.contains("AnchorWrongTag"))
+            assertTrue("sourceIndex=1 and sourceIndex=2 should rotate alternates", switch1 != switch2)
+        } finally {
+            cacheRoot.deleteRecursively()
         }
-        val switch1 = provider.getBookContent(cleanChapter.bookId, collBook, cleanChapter, 1)
-        val switch2 = provider.getBookContent(cleanChapter.bookId, collBook, cleanChapter, 2)
-        assertFalse(switch1.contains("AnchorWrongTag"))
-        assertFalse(switch2.contains("AnchorWrongTag"))
-        assertTrue("sourceIndex=1 and sourceIndex=2 should rotate alternates", switch1 != switch2)
     }
 
     @Test
@@ -7647,7 +7654,8 @@ class SourceEngineReaderContentProviderTest {
             detailProbeEngine = engine,
             sourceProvider = { listOf(source) },
             sourceFinder = { source },
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            wrongChapterAnalysisEnabled = { true }
         )
         val book = SourceBook(
             source = source,
@@ -10257,7 +10265,7 @@ class SourceEngineReaderContentProviderTest {
 
     @Test
     fun concurrentLightAndFullCatalogValidationCoalesceAnchorFetchesAndReportSchema42() = runBlocking {
-        assertEquals(42, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+        assertEquals(43, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
         val baseUrl = "https://coalesce-v8.example"
         val title = "并发去重测试书"
         val author = "测试作者"

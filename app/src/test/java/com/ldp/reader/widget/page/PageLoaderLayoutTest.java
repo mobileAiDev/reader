@@ -258,7 +258,7 @@ public class PageLoaderLayoutTest {
         int categoryJob = readViewModel.indexOf("categoryJob = viewModelScope.launch");
         int sessionCatalog = readViewModel.indexOf("publishCachedReadingCatalog(bookId, collBookBean, startedAt)", categoryJob);
         int bootstrap = readViewModel.indexOf("publishReadingBootstrapCatalog(bookId, collBookBean, startedAt)", sessionCatalog);
-        int cachedMethod = readViewModel.indexOf("private fun publishCachedReadingCatalog");
+        int cachedMethod = readViewModel.indexOf("private suspend fun publishCachedReadingCatalog");
         int routerCall = readViewModel.indexOf("BookContentProviderRouter.getCachedReadingCatalog", cachedMethod);
 
         assertTrue(categoryJob > 0);

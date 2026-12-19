@@ -130,7 +130,7 @@ public class ReaderCatalogRetryContractTest {
             "src/main/java/com/ldp/reader/ui/activity/ReadViewModel.kt"
         );
         int start = viewModel.indexOf("    fun loadCategory(");
-        int end = viewModel.indexOf("    private fun publishCachedReadingCatalog(", start);
+        int end = viewModel.indexOf("    private suspend fun publishCachedReadingCatalog(", start);
         return viewModel.substring(start, end);
     }
 

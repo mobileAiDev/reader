@@ -84,8 +84,10 @@ class V8ChapterQualityGate {
 
             val edgeLine = isEdgeLine(index, lines.size)
             val narrative = isNarrativeLine(rawLine)
+            val isPaginationMarkerLine = paginationMarkerLinePattern.matches(rawLine) && !narrative
             val removeWholeLine = lineSignals.code ||
                 lineSignals.recommendation ||
+                isPaginationMarkerLine ||
                 lineSignals.nav && (edgeLine || !narrative) ||
                 lineSignals.site && (edgeLine || !narrative) ||
                 lineSignals.ad && !narrative
@@ -517,9 +519,11 @@ class V8ChapterQualityGate {
         private val inlineShellPatterns = listOf(
             Regex("""(?i)https?://\S+"""),
             Regex("""(?i)\bwww\.[\w.-]+\.\w+\S*"""),
+            Regex("""[（(]\s*第\s*\d+\s*/\s*\d+\s*页\s*[)）]"""),
             Regex("""(?:请收藏本站|请记住本站|收藏本站|最新网址[:：]?\S*|最新地址[:：]?\S*|无弹窗阅读|无广告阅读|手机阅读|app下载|下载APP|关注公众号|微信公众号|书友群[:：]?\S*|QQ群[:：]?\S*)"""),
             Regex("""(?:本章未完，?请翻页|点击下一页继续阅读|上一章|下一章|返回目录|加入书架)""")
         )
+        private val paginationMarkerLinePattern = Regex("""^.{0,45}[（(]\s*第\s*\d+\s*/\s*\d+\s*页\s*[)）]\s*$""")
 
         private val htmlScriptPattern = Regex("""(?is)<script\b.*?</script>""")
         private val htmlStylePattern = Regex("""(?is)<style\b.*?</style>""")

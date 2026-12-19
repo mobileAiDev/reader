@@ -155,6 +155,12 @@ object SourceEngineCatalogMarkRegistry {
         )
     }
 
+    @Synchronized
+    fun isRuntimeReadableContent(link: String?): Boolean {
+        if (link.isNullOrBlank()) return false
+        return runtimeContentMarksByChapterLink[link]?.state == V8ChapterMarkState.NORMAL
+    }
+
     private fun recordRuntimeContentMark(
         chapter: TxtChapter,
         sourceLabel: String,

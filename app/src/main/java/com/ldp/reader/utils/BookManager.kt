@@ -1,6 +1,7 @@
 package com.ldp.reader.utils
 
 import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.util.HashMap
 
@@ -176,6 +177,40 @@ class BookManager {
         @JvmStatic
         fun isChapterCached(folderName: String?, fileName: String?): Boolean {
             return findBookFile(folderName, fileName).exists()
+        }
+
+        @JvmStatic
+        fun readChapterText(folderName: String?, fileName: String?): String? {
+            if (folderName.isNullOrBlank() || fileName.isNullOrBlank()) return null
+            val file = findBookFile(folderName, fileName)
+            if (!file.isFile || file.length() <= 0L) return null
+            return runCatching {
+                file.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+
+        @JvmStatic
+        fun writeChapterAtomic(folderName: String?, fileName: String?, content: String): Boolean {
+            if (folderName.isNullOrBlank() || fileName.isNullOrBlank()) return false
+            val target = findBookFile(folderName, fileName)
+            val folder = target.parentFile ?: return false
+            if (!folder.exists() && !folder.mkdirs()) return false
+            val tmp = File(folder, "${target.name}.${System.nanoTime()}.tmp")
+            return try {
+                FileOutputStream(tmp).use { fos ->
+                    fos.write(content.toByteArray(Charsets.UTF_8))
+                    fos.flush()
+                }
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
         }
     }
 }

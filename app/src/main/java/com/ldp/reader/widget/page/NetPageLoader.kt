@@ -133,6 +133,16 @@ class NetPageLoader(pageView: PageView, collBook: CollBookBean) : PageLoader(pag
         return BookManager.isChapterCached(mCollBook.get_id(), cacheFileName(chapter))
     }
 
+    override fun hotReplaceCurrentChapterContent(chapterIndex: Int, updatedText: String): Boolean {
+        val applied = super.hotReplaceCurrentChapterContent(chapterIndex, updatedText)
+        if (applied && chapterIndex in mChapterList.indices) {
+            markedCurrentRefreshKey(mChapterList[chapterIndex])?.let { key ->
+                markedCurrentRefreshKeys.add(key)
+            }
+        }
+        return applied
+    }
+
     private fun cacheFileName(chapter: TxtChapter): String? {
         return SourceEngineChapterContentCacheKey.fileName(mCollBook.get_id(), chapter.title, chapter.link)
     }

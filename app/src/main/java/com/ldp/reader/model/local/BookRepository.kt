@@ -19,13 +19,8 @@ import com.ldp.reader.utils.BookIdentity
 import com.ldp.reader.utils.BookManager
 import com.ldp.reader.utils.Constant
 import com.ldp.reader.utils.FileUtils
-import com.ldp.reader.utils.IOUtils
 import com.ldp.reader.utils.StringUtils
 import io.objectbox.BoxStore
-import java.io.BufferedWriter
-import java.io.FileWriter
-import java.io.IOException
-import java.io.Writer
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal enum class ChapterCatalogWriteResult {
@@ -231,17 +226,7 @@ class BookRepository internal constructor(
         if (content == null) {
             return
         }
-        val file = BookManager.getBookFile(folderName, fileName)
-        // 获取流并存储
-        var writer: Writer? = null
-        try {
-            writer = BufferedWriter(FileWriter(file))
-            writer.write(content)
-            writer.flush()
-        } catch (e: IOException) {
-            e.printStackTrace()
-            IOUtils.close(writer)
-        }
+        BookManager.writeChapterAtomic(folderName, fileName, content)
     }
 
     fun saveBookRecord(bean: BookRecordBean) {

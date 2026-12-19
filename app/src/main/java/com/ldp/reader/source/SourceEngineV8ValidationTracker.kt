@@ -155,6 +155,25 @@ internal class SourceEngineV8ValidationTracker {
     }
 
     @Synchronized
+    fun cancelAll(cause: CancellationException): Int {
+        val matchingKeys = jobsByKey.keys.toList()
+        matchingKeys.forEach { key ->
+            jobsByKey[key]?.cancel(cause)
+            fullCatalogProgressByKey[key]?.let { record ->
+                if (record.progress.running) {
+                    fullCatalogProgressByKey[key] = record.copy(
+                        progress = record.progress.copy(phase = SourceEngineV8ScanPhase.CANCELLED)
+                    )
+                }
+            }
+            activeKeys.remove(key)
+            jobsByKey.remove(key)
+            activeBooksByKey.remove(key)
+        }
+        return matchingKeys.size
+    }
+
+    @Synchronized
     fun cancelStaleExcept(currentKey: String, cause: CancellationException): Int {
         var cancelled = 0
         val iterator = jobsByKey.entries.iterator()

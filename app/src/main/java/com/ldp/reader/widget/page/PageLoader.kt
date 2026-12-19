@@ -33,6 +33,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.StringReader
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -1798,6 +1799,58 @@ abstract class PageLoader(pageView: PageView, collBook: CollBookBean) {
     }
 
     /**
+     * Non-disruptively replaces the currently displayed chapter body with [updatedText] (for example,
+     * after background V9 suffix stitching completes), anchoring the current screen by character offset
+     * within the already-rendered healthy prefix so pages after the current page append seamlessly
+     * without jumping screens or showing modal dialogs.
+     */
+    open fun hotReplaceCurrentChapterContent(
+        chapterIndex: Int,
+        updatedText: String
+    ): Boolean {
+        if (isClose || !isChapterOpen) return false
+        if (chapterIndex != mCurChapterPos || chapterIndex !in mChapterList.indices) return false
+        if (mStatus != STATUS_FINISH) return false
+        if (updatedText.isBlank()) return false
+        val previousPages = mCurPageList?.takeIf { it.isNotEmpty() } ?: return false
+        val chapter = mChapterList[chapterIndex]
+        val currentPagePos = (mCurPage?.position ?: 0).coerceIn(0, previousPages.lastIndex)
+        val effectiveText = if (ReaderFeatureSwitches.isCleanContentEnabled()) {
+            com.ldp.reader.source.SourceEngineMetadataCleaner.cleanContent(updatedText)
+        } else {
+            updatedText
+        }
+        val repaged = hotRepageKeepingPrefixAnchor(
+            chapter = chapter,
+            updatedText = effectiveText,
+            previousPages = previousPages,
+            currentPagePosition = currentPagePos,
+            spec = capturePaginationSpec()
+        )
+        mCurPageList = repaged.pages
+        mNextPageList = null
+        mNextPageStatus = STATUS_LOADING
+        mPendingPageTurn = PendingPageTurn.NONE
+        mCancelPage = null
+        mCurPage = getCurPage(repaged.anchoredPagePosition)
+        mPageChangeListener?.onPageCountChange(repaged.pages.size)
+        preLoadNextChapter()
+        mPageView?.drawCurPage(false)
+        AiBridgeTrace.event(
+            "source_v9_hot_replace_applied",
+            collBook.title.orEmpty(),
+            AiBridgeTrace.fields(
+                "chapterIndex" to chapterIndex,
+                "chapter" to chapter.getTitle().orEmpty(),
+                "prevPages" to previousPages.size,
+                "newPages" to repaged.pages.size,
+                "anchoredPos" to repaged.anchoredPagePosition
+            )
+        )
+        return true
+    }
+
+    /**
      * 翻阅上一页
      */
     fun prev(): Boolean {
@@ -2462,6 +2515,44 @@ abstract class PageLoader(pageView: PageView, collBook: CollBookBean) {
         @JvmStatic
         fun calculateVisibleContentHeight(displayHeightPx: Int, topMarginPx: Int, bottomMarginPx: Int): Int {
             return max(0, displayHeightPx - max(0, topMarginPx) - max(0, bottomMarginPx))
+        }
+
+        internal data class HotRepageResult(
+            val pages: MutableList<TxtPage>,
+            val anchoredPagePosition: Int,
+            val prefixTextOffset: Long?
+        )
+
+        internal fun hotRepageKeepingPrefixAnchor(
+            chapter: TxtChapter,
+            updatedText: String,
+            previousPages: List<TxtPage>,
+            currentPagePosition: Int,
+            spec: ReaderChapterPaginationSpec
+        ): HotRepageResult {
+            val anchor = ReaderPaginationReflowPolicy.captureConfigurationAnchor(
+                chapterOrdinal = chapter.start.toInt(),
+                chapterLink = chapter.link,
+                chapterTitle = chapter.title,
+                pages = previousPages,
+                currentPagePosition = currentPagePosition
+            )
+            val rawPages = ReaderChapterPaginator.paginate(
+                chapter = chapter,
+                reader = BufferedReader(StringReader(updatedText)),
+                spec = spec
+            )
+            val normalizedPages = normalizeLoadedChapterPages(rawPages).pages
+            val anchoredPos = if (anchor != null) {
+                ReaderPaginationReflowPolicy.restorePagePosition(anchor, normalizedPages)
+            } else {
+                0
+            }.coerceIn(0, normalizedPages.lastIndex)
+            return HotRepageResult(
+                pages = normalizedPages,
+                anchoredPagePosition = anchoredPos,
+                prefixTextOffset = anchor?.chapterTextOffset
+            )
         }
     }
 }

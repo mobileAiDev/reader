@@ -1657,7 +1657,8 @@ data class V8SourceRunRequest(
     val chapters: List<V8ChapterInput>,
     val markableChapterIndexes: Set<Int>? = null,
     val contextChapterIndexes: Set<Int> = emptySet(),
-    val diagnosticSink: V8DiagnosticSink = V8DiagnosticSink.None
+    val diagnosticSink: V8DiagnosticSink = V8DiagnosticSink.None,
+    val memorySourceKey: String? = null
 )
 
 data class V8SourceRunResult(

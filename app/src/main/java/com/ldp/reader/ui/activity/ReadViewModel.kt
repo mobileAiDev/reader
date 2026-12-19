@@ -12,6 +12,7 @@ import com.ldp.reader.model.local.BookRepository
 import com.ldp.reader.source.AiBridgeTrace
 import com.ldp.reader.source.BookContentProviderRouter
 import com.ldp.reader.source.ReaderFeatureSwitches
+import com.ldp.reader.source.SourceChapterHotReplaceEvent
 import com.ldp.reader.source.SourceEngineBookRoute
 import com.ldp.reader.source.SourceEngineCachedCatalogMigration
 import com.ldp.reader.source.SourceEngineChapterContentCacheKey
@@ -91,8 +92,12 @@ class ReadViewModel : ViewModel() {
     private val _categories = MutableLiveData<CategoryResult>()
     private val _chapterFinishedEvents = MutableLiveData<Boolean>()
     private val _chapterErrorEvents = MutableLiveData<Int>()
+    private val _chapterHotReplaceEvents = MutableLiveData<SourceChapterHotReplaceEvent>()
     private val _v8AnalysisStatus = MutableLiveData<V8AnalysisStatus>()
     private var chapterErrorVersion = 0
+    private val hotReplaceListener: (SourceChapterHotReplaceEvent) -> Unit = { event ->
+        handleChapterHotReplaced(event)
+    }
     private var categoryJob: Job? = null
     private var currentChapterKey: String? = null
     private var currentChapterJob: Job? = null
@@ -109,13 +114,29 @@ class ReadViewModel : ViewModel() {
     private var lastV8EnsureBookKey: String? = null
     private var lastV8EnsureAtMs: Long = 0L
     private var bookIdInBiquge: String? = ""
+    private var currentReadingChapterIndex: Int = -1
     private val catalogPublicationGate = ReaderCatalogPublicationGate()
     private var activeCatalogSession: ReaderCatalogPublicationGate.Session? = null
 
     val categories: LiveData<CategoryResult> = _categories
     val chapterFinishedEvents: LiveData<Boolean> = _chapterFinishedEvents
     val chapterErrorEvents: LiveData<Int> = _chapterErrorEvents
+    val chapterHotReplaceEvents: LiveData<SourceChapterHotReplaceEvent> = _chapterHotReplaceEvents
     val v8AnalysisStatus: LiveData<V8AnalysisStatus> = _v8AnalysisStatus
+
+    init {
+        BookContentProviderRouter.addChapterHotReplaceListener(hotReplaceListener)
+    }
+
+    fun onReadingChapterChanged(
+        bookId: String?,
+        collBookBean: CollBookBean?,
+        chapterIndex: Int
+    ) {
+        if (chapterIndex < 0) return
+        currentReadingChapterIndex = chapterIndex
+        BookContentProviderRouter.updateReadingChapterFocus(bookId, collBookBean, chapterIndex)
+    }
 
     fun loadCategory(
         bookId: String?,
@@ -607,7 +628,8 @@ class ReadViewModel : ViewModel() {
                     persist = true,
                     triggerV8 = true,
                     requestPriority = SourceRequestPriority.BACKGROUND,
-                    mode = SourceContentTierMode.CATALOG_FULL_SCAN
+                    mode = SourceContentTierMode.CATALOG_FULL_SCAN,
+                    currentChapterIndex = currentReadingChapterIndex
                 )
                 publishFullCatalogV8Progress(bookId, collBookBean, reason, ready)
                 waitForFullCatalogV8Validation(bookId, collBookBean, reason, ready, startedAt)
@@ -789,7 +811,8 @@ class ReadViewModel : ViewModel() {
                     persist = true,
                     triggerV8 = ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled(),
                     requestPriority = SourceRequestPriority.BACKGROUND,
-                    mode = SourceContentTierMode.READING_LIGHT
+                    mode = SourceContentTierMode.READING_LIGHT,
+                    currentChapterIndex = currentReadingChapterIndex
                 )
                 waitForBackgroundV8Validation(bookId, collBookBean, reason, ready, startedAt)
             } catch (error: CancellationException) {
@@ -866,6 +889,7 @@ class ReadViewModel : ViewModel() {
     }
 
     override fun onCleared() {
+        BookContentProviderRouter.removeChapterHotReplaceListener(hotReplaceListener)
         categoryJob?.cancel()
         currentChapterJob?.cancel()
         currentChapterJob = null
@@ -960,7 +984,8 @@ class ReadViewModel : ViewModel() {
                         persist = persistToShelf,
                         triggerV8 = ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled(),
                         requestPriority = SourceRequestPriority.BACKGROUND,
-                        mode = SourceContentTierMode.READING_LIGHT
+                        mode = SourceContentTierMode.READING_LIGHT,
+                        currentChapterIndex = currentReadingChapterIndex
                     )
                 } catch (error: CancellationException) {
                     throw error
@@ -1396,6 +1421,11 @@ class ReadViewModel : ViewModel() {
                             chapterCacheFileName(request.bookId, request.title, request.bookChapter.link),
                             content
                         )
+                        BookContentProviderRouter.notifyLocalChapterCached(
+                            request.bookId,
+                            request.sourceBook,
+                            request.bookChapter.link
+                        )
                         Log.e("+chapterBody", "title${request.title} $content")
                         AiBridgeTrace.state(
                             "source_read_chapter_saved",
@@ -1513,6 +1543,31 @@ class ReadViewModel : ViewModel() {
             )
         )
         return migration.chapters
+    }
+
+    private fun handleChapterHotReplaced(event: SourceChapterHotReplaceEvent) {
+        val targetBookId = bookIdInBiquge?.takeIf { it.isNotBlank() }
+            ?: activeV8Book?.get_id()?.takeIf { it.isNotBlank() }
+            ?: activeV8BookId
+        val matchesBook = event.bookId.isNullOrBlank() ||
+            event.bookId == targetBookId ||
+            event.bookId == activeV8BookId ||
+            event.bookId == activeV8Book?.bookIdInBiquge
+        if (!matchesBook) return
+        viewModelScope.launch {
+            val cacheBookId = event.bookId?.takeIf { it.isNotBlank() } ?: targetBookId
+            val cacheName = chapterCacheFileName(cacheBookId, event.chapterTitle, event.chapterLink)
+            if (!cacheBookId.isNullOrBlank() && !cacheName.isNullOrBlank()) {
+                withContext(Dispatchers.IO) {
+                    BookRepository.getInstance().saveChapterInfo(
+                        cacheBookId,
+                        cacheName,
+                        event.updatedText
+                    )
+                }
+            }
+            _chapterHotReplaceEvents.value = event
+        }
     }
 
     private fun chapterCacheFileName(bookId: String?, title: String?, link: String?): String? {
