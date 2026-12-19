@@ -57,9 +57,9 @@ All author normalization across crawling, dataset building, and surgical sanitiz
 ### 2.3 Dataset Merge, Split & Shingle Deduplication (`build_dataset.py`)
 - **Zero `__anon_*` Exemption**: `__anon_*` fallback keys are completely removed. `load_and_merge_books` raises `ValueError` if any book still has an empty canonical author or `canonical_author == norm_title`.
 - **100% Author-Disjoint Train/Val Split**: `split_train_val_books` groups all books by `author_key = canonical_author.lower()` with no `__anon_` bypasses and asserts `train_authors & val_authors == ∅` and `train_titles & val_titles == ∅`.
-- **Frozen Test Set Exclusion**: Zero title overlap against `corpus_holdout_100.json`, `corpus_widespan_40.json`, `kouwen_real_full_tail.json`, and `real_pirate_samples.json`.
+- **Frozen Test Set Exclusion**: Zero title overlap against `corpus_holdout_100.json`, `corpus_widespan_40.json`, `kouwen_real_full_tail.json`, and `real_wrong_chapter_samples`.
 - **Zero Same-Book / Cross-Book Duplicate Shingles**:
-  - Inside-book deduplication combines punctuation-stripped prefix hashing (`re.sub(r"[^\u4e00-\u9fffa-zA-Z0-9]", "", joined)[:220]`) with shift-invariant winnowing (`k=24, w=32`, rejecting chapters with `>= 6` shared shingles and `>= 0.45` min-overlap ratio) — eliminating comma-stripped duplicates (`《连城诀》` pos 12–17), anti-piracy repeats (`《四嫁》` pos 12–14, `《忍冬》` pos 11), and duplicate chapters (`《我真没想重生啊》` pos 22–23, `《骄阳似我》` pos 2–3).
+  - Inside-book deduplication combines punctuation-stripped prefix hashing (`re.sub(r"[^\u4e00-\u9fffa-zA-Z0-9]", "", joined)[:220]`) with shift-invariant winnowing (`k=24, w=32`, rejecting chapters with `>= 6` shared shingles and `>= 0.45` min-overlap ratio) — eliminating comma-stripped duplicates (`《连城诀》` pos 12–17), repeated-chapter artifacts (`《四嫁》` pos 12–14, `《忍冬》` pos 11), and duplicate chapters (`《我真没想重生啊》` pos 22–23, `《骄阳似我》` pos 2–3).
   - Cross-book winnowing (`>= 8` shared shingles across first 8 chapters) catches alternate-title or chapter-shifted duplicate books (`《隋乱》` vs `《家园》`, `《三生道诀》` vs `《最强弃少》`, `《民国谍影》` vs `《谍影风云》`).
 
 ### 2.4 Pure-Blood Donor Invariants
@@ -129,7 +129,7 @@ Using character n-gram TF-IDF + length/punctuation surface features evaluated un
 
 `Qwen2.5-7B-Instruct-4bit` (`distill_teacher.py`) computes token-aligned orthogonal compression gains (`G_book = H_noctx - H_book`, `G_local = H_prior - H_noctx`, `G_total = G_local + G_book`) and layer `14–24` specialist attention probe summaries (`r_book`, `r_local`, `r_sink`, boundary `min_G_total`) over `teacher_core.jsonl`:
 - **Where Gate 3 Excels**:
-  - Multi-book `VIP_SOUP`: `0.999` OOF attention (`r_local` / `r_local - r_sink`) and `1.000` `G_local` AUC on synthetic soup; `1.000` zero-shot AUC on segregated live pirate soup (`real_pirate_samples.json`), catching **99.9%+** of fragment-soup and fourth-wall/spoof anomalies (`《佳期如梦》` spoof stories, `《光明纪元》` pos 17 ticket note + soup, `《我的征途是星辰大海》` pos 13 leave note + song lyrics).
+  - Multi-book `VIP_SOUP`: `0.999` OOF attention (`r_local` / `r_local - r_sink`) and `1.000` `G_local` AUC on synthetic soup; `1.000` zero-shot AUC on segregated live fragment-soup (`real_wrong_chapter_samples`), catching **99.9%+** of fragment-soup and fourth-wall/spoof anomalies (`《佳期如梦》` spoof stories, `《光明纪元》` pos 17 ticket note + soup, `《我的征途是星辰大海》` pos 13 leave note + song lyrics).
   - `HALF_SPLICE`: `1.000` AUC and `0.00` paragraph MAE via boundary `argmin G_total`.
 - **Empirical Limits (Why Gate 1 + Quarantine Remain Mandatory)**:
   - **Coherent same-genre / same-domain book swaps and bundled sequels** (e.g., `《四嫁》` wrong female-emperor chapters `木挽心/凤驰云`, `《大漠苍狼》` coherent fake sequel, `《大江大河》` bundled sequel `艰难的制造`) retain intact intra-chapter narrative cohesion (`G_local ~ +1.12` bits/token, normal `r_local` and `r_sink`). When early anchors are weak or stylistically similar, Gate 3 alone can miss coherent swaps.
@@ -171,7 +171,7 @@ Tracked every validation checkpoint on `val.jsonl`:
    - Enforces **`clean_fpr <= 0.02`** (`max_clean_fpr = 0.02`) under exact `V9CognitiveChapterValidator` decision rules.
    - Enforces **`quant_f1_drop < 0.005`** (`< 0.5%` drop from FP32 to INT8 on both `binary_anomaly_f1` and `chapter_macro_f1`).
 3. **Blind Release & Cross-Platform Parity**:
-   - After final threshold freeze, run once on strictly segregated blind test sets (`corpus_holdout_100.json`, `corpus_widespan_40.json`, `kouwen_real_full_tail.json`, `real_pirate_samples.json`) and verify all 5 cross-platform ONNX/Tokenizer/Desensitizer/`NV9M` parity gates in [V9_CROSS_PLATFORM_ONNX_CONTRACT.md](file:///Users/macbook/Documents/project/reader/docs/V9_CROSS_PLATFORM_ONNX_CONTRACT.md#L489-L512).
+   - After final threshold freeze, run once on strictly segregated blind test sets (`corpus_holdout_100.json`, `corpus_widespan_40.json`, `kouwen_real_full_tail.json`, `real_wrong_chapter_samples`) and verify all 5 cross-platform ONNX/Tokenizer/Desensitizer/`NV9M` parity gates in [V9_CROSS_PLATFORM_ONNX_CONTRACT.md](file:///Users/macbook/Documents/project/reader/docs/V9_CROSS_PLATFORM_ONNX_CONTRACT.md#L489-L512).
 
 ---
 

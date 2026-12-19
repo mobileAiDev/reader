@@ -1,7 +1,7 @@
 # V9 Wave 1 Mechanistic Probe Report (`Qwen2.5-7B-Instruct-4bit` MLX)
 
 **Date**: 2026-12-15  
-**Scope & Zero-Leakage Guarantee**: All probe development, entity masking, and evaluations ran strictly offline on [probe_dataset.json](file:///Users/macbook/Documents/project/reader/ml/probes/probe_dataset.json) built exclusively from DEV corpora [corpus_200.json](file:///Users/macbook/.gemini/antigravity/brain/47b61b96-5187-4266-86c2-6f153c73a550/scratch/bge_eval/corpus_200.json) and [corpus_multigenre.json](file:///Users/macbook/.gemini/antigravity/brain/47b61b96-5187-4266-86c2-6f153c73a550/scratch/bge_eval/corpus_multigenre.json). Zero holdout or widespan files (`corpus_holdout_100.json`, `corpus_widespan_40.json`) were accessed or tuned on. A strictly segregated observational zero-shot check on [real_pirate_samples.json](file:///Users/macbook/.gemini/antigravity/brain/47b61b96-5187-4266-86c2-6f153c73a550/scratch/v6_live_eval/real_pirate_samples.json) (`15` live pirate soup + `10` live clean control chapters) is reported separately in Section 7.
+**Scope & Zero-Leakage Guarantee**: All probe development, entity masking, and evaluations ran strictly offline on [probe_dataset.json](file:///Users/macbook/Documents/project/reader/ml/probes/probe_dataset.json) built exclusively from DEV corpora [corpus_200.json](file:///Users/macbook/.gemini/antigravity/brain/47b61b96-5187-4266-86c2-6f153c73a550/scratch/bge_eval/corpus_200.json) and [corpus_multigenre.json](file:///Users/macbook/.gemini/antigravity/brain/47b61b96-5187-4266-86c2-6f153c73a550/scratch/bge_eval/corpus_multigenre.json). Zero holdout or widespan files (`corpus_holdout_100.json`, `corpus_widespan_40.json`) were accessed or tuned on. A strictly segregated observational zero-shot check on `real_wrong_chapter_samples` (`15` live fragment-soup + `10` live clean control chapters) is reported separately in Section 7.
 
 ---
 
@@ -9,7 +9,7 @@
 
 **VERDICT: GO (`PASS` — Exceeds `ROC-AUC >= 0.80` Wave 1 Gate across all core detection tasks)**
 
-Using `mlx-lm` on `Qwen2.5-7B-Instruct-4bit` (`28` layers, `d = 3584`, `28` query heads / `4` KV heads, Apple M1 Pro 32 GB), decomposed LLM compression gains (`G_book`, `G_local`) and 5-fold out-of-fold (OOF) mechanistic attention head probes (`r_book`, `r_local`, `r_sink`) decisively clear the `0.80` ROC-AUC threshold on every target failure mode—including zero-cast POV cutaways (`0.880–0.958`), 1st-person chapters (`1.000`), mid-chapter splices (`1.000` AUC, `0.00` paragraph cut-point MAE), and VIP multi-book paragraph soup (`0.999–1.000` synthetic, `1.000` zero-shot live pirate).
+Using `mlx-lm` on `Qwen2.5-7B-Instruct-4bit` (`28` layers, `d = 3584`, `28` query heads / `4` KV heads, Apple M1 Pro 32 GB), decomposed LLM compression gains (`G_book`, `G_local`) and 5-fold out-of-fold (OOF) mechanistic attention head probes (`r_book`, `r_local`, `r_sink`) decisively clear the `0.80` ROC-AUC threshold on every target failure mode—including zero-cast POV cutaways (`0.880–0.958`), 1st-person chapters (`1.000`), mid-chapter splices (`1.000` AUC, `0.00` paragraph cut-point MAE), and multi-book fragment soup (`0.999–1.000` synthetic, `1.000` zero-shot live wrong-chapter).
 
 | Target Discrimination / Localization Task | Paradigm 1 (Titans/TTT) | Paradigm 2 (Attn Heads OOF) | Paradigm 3 (Compression + CP) | Paradigm 4 (Masked Style) | Gate (`>= 0.80`) |
 |---|---:|---:|---:|---:|---|
@@ -22,7 +22,7 @@ Using `mlx-lm` on `Qwen2.5-7B-Instruct-4bit` (`28` layers, `d = 3584`, `28` quer
 | *Obs. Zero-Shot*: Live `REAL_VIP_SOUP` (15) vs Clean (10) | — | **`1.000`** (`r_local`, `r_sink`) | **`0.987`** (`G_local`), **`1.000`** (`G_local_tail`) | — | *Segregated Check* |
 
 ### Key Mechanistic Insights for Wave 2 Architecture
-1. **Orthogonal Compression Decomposition Resolves Whole-Foreign Confounding**: Naive whole-chapter `mean(G_total) = mean(H_prior - H_book)` fails on `WHOLE_FOREIGN` (`0.583` AUC vs POV cutaways) because paragraphs `p_1..p_{T-1}` inside a coherent foreign chapter still compress each other (`G_local = 1.122` bits/token). Separating **`G_book = H_noctx - H_book`** (pure book-context compression gain) from **`G_local = H_prior - H_noctx`** (intra-chapter discourse coherence) cleanly decouples **wrong-book chapters** (`G_book < 0`, `0.910–1.000` AUC) from **VIP paragraph soup** (`G_local -> 0`, `1.000` AUC).
+1. **Orthogonal Compression Decomposition Resolves Whole-Foreign Confounding**: Naive whole-chapter `mean(G_total) = mean(H_prior - H_book)` fails on `WHOLE_FOREIGN` (`0.583` AUC vs POV cutaways) because paragraphs `p_1..p_{T-1}` inside a coherent foreign chapter still compress each other (`G_local = 1.122` bits/token). Separating **`G_book = H_noctx - H_book`** (pure book-context compression gain) from **`G_local = H_prior - H_noctx`** (intra-chapter discourse coherence) cleanly decouples **wrong-book chapters** (`G_book < 0`, `0.910–1.000` AUC) from **fragment soup** (`G_local -> 0`, `1.000` AUC).
 2. **Sparse Specialist Heads Exist in Qwen2.5-7B Layers 14–24**: Across `11 × 28 = 308` probed heads, a distinct subset of **World Retrieval Heads** (led by `L19H2`, `L22H6`, `L22H5`, `L22H3`) attend from the test chapter back to `ctx` (`d' = 2.52–3.02`), whereas **Local Coherence / Sink Heads** (led by `L16H27`, `L22H9`, `L19H4`, `L20H24`) shift mass sharply from `p_{t-1..t-2}` onto the opening attention sink `[0..4)` whenever discourse breaks (`d' = 4.66–5.95`, `r_local = 0.074` vs `0.212`, `r_sink = 0.405` vs `0.238`).
 3. **Boundary Impulse Localizes Splices Better Than Cumulative Mean-Shift**: In `HALF_SPLICE`, Book B paragraphs immediately start compressing each other after `k*`, causing step-mean CUSUM on `G_book` to drift (`MAE = 3.20` paras). In contrast, the transition boundary itself creates a sharp negative impulse in `G_total(p_{k*})` and `r_local(p_{k*})`, yielding **`MAE = 0.00` paragraphs (`20/20` exact)** via `argmin G_total` and **`MAE = 0.25` (`19/20` within ±1)** via `argmin r_local`.
 4. **Style Alone (`[人物]/[地点]` Masked) Is Helpful But Insufficient on Same-Genre POV Cutaways**: Masking character and location names preserves `0.851` AUC overall and `0.915` on 1st-person chapters, but drops `POV_CUTAWAY vs WHOLE_FOREIGN` from `0.910` to `0.698` (`0.620` same-genre vs `0.775` cross-genre). Thus Wave 2 student distillation must preserve full semantic/retrieval signals rather than relying purely on delexicalized syntax.
@@ -49,7 +49,7 @@ Each sample pairs a multi-chapter context `ctx` (`~820` chars across the 4 prece
 | `WHOLE_FOREIGN` | 20 | `10` same-genre + `10` cross-genre clean chapters from different books/authors. |
 | `HALF_SPLICE` | 20 | `10` same-genre + `10` cross-genre splices at exact ground-truth paragraph index `k* in [3..9]` (`T in [12..13]`). |
 | `VIP_SOUP` | 15 | `10` prefix-hooked (`3–5` native opening lines + `10–12` single-line foreign snippets) + `5` pure multi-book soup (`15` distinct donor books). |
-| *Segregated Observational* | 25 | `15 REAL_VIP_SOUP` (`我在修仙界万古长青` ch 544–550, `成尊` ch 156–162 & 164) + `10 REAL_CLEAN_CONTROL` (`叩问仙道` + 5 control titles) from `real_pirate_samples.json`. |
+| *Segregated Observational* | 25 | `15 REAL_VIP_SOUP` (`我在修仙界万古长青` ch 544–550, `成尊` ch 156–162 & 164) + `10 REAL_CLEAN_CONTROL` (`叩问仙道` + 5 control titles) from `real_wrong_chapter_samples`. |
 
 ---
 
@@ -99,7 +99,7 @@ During the single `book` prefill pass, explicit causal attention weights for tes
 | `WHOLE_FOREIGN` (20) | **0.1186** | **0.2122** | 0.2601 |
 | `VIP_SOUP` (15) | 0.1407 | **0.0736** | **0.4048** |
 
-- **VIP Soup Detection (OOF)**: `r_local` AUC = **`0.9990`** (`r_sink` AUC = **`0.9971`**, `r_local - r_sink` AUC = **`0.9990`** vs Coherent; `0.9987` vs Clean only). Even prefix-hooked synthetic soup (`n_prefix = 3..5`) drops to `r_local = 0.088`, `r_sink = 0.384`.
+- **Fragment Soup Detection (OOF)**: `r_local` AUC = **`0.9990`** (`r_sink` AUC = **`0.9971`**, `r_local - r_sink` AUC = **`0.9990`** vs Coherent; `0.9987` vs Clean only). Even prefix-hooked synthetic soup (`n_prefix = 3..5`) drops to `r_local = 0.088`, `r_sink = 0.384`.
 - **POV Cutaway vs Foreign (OOF)**: Top-8 World Retrieval `r_book` achieves **`0.880`** AUC on `CLEAN_POV_CUTAWAY vs WHOLE_FOREIGN` (`0.880` against both same-genre and cross-genre foreign subsets!) and **`0.948`** across `ALL_CLEAN vs WHOLE_FOREIGN`. Meanwhile `r_local` gives `0.448` AUC between POV Cutaway (`0.2124`) and Whole Foreign (`0.2122`), confirming mechanistic orthogonality: `r_book` tracks long-range book identity while `r_local / r_sink` tracks inter-paragraph continuity.
 - **Half-Splice Attention Localization**: Global cross-quadrant drop on the `T × T` matrix reaches `0.708` AUC (`MAE = 3.70` paras) because local heads naturally decay beyond `t - 2`. Measuring the **minimum paragraph local attention `argmin r_local[t]`** raises `HALF_SPLICE` localization to **`MAE = 0.25` paragraphs (`95%` within ±1, `AUC = 0.897`)**, while `max r_sink[t]` detects splices at **`AUC = 0.974`**.
 
@@ -162,14 +162,14 @@ Sample-scoped regex/frame entity masking replaced character names (`[人物]`) a
 
 ---
 
-## 7. Segregated Zero-Shot Observational Check (`real_pirate_samples.json`)
+## 7. Segregated Zero-Shot Observational Check (`real_wrong_chapter_samples`)
 
 Strictly held apart from the `105`-sample benchmark above, we ran the exact same `Qwen2.5-7B-Instruct-4bit` compression and Top-8 attention head probes zero-shot on **`15 REAL_VIP_SOUP`** chapters (`我在修仙界万古长青` ch 544–550, `成尊` ch 156–162 & 164) vs **`10 REAL_CLEAN_CONTROL`** chapters (`叩问仙道` ch 146/148/150/153/156 + `盗墓笔记` ch 544, `难哄` ch 4, `杉杉来吃` ch 17, `我的徒弟都是大反派` ch 18, `香蜜沉沉烬如霜` ch 8):
 
 - **Attention Probes (Zero-Shot Transfer of DEV Top-8 Heads)**:
   - `r_local`: **`AUC = 1.000`** (`0.0847` soup mean `[0.052..0.113]` vs `0.1822` clean control `[0.144..0.205]`, zero overlap!).
   - `r_sink`: **`AUC = 1.000`** (`0.4122` soup mean `[0.386..0.475]` vs `0.2519` clean control `[0.218..0.285]`, zero overlap!).
-  - `r_local - r_sink`: **`AUC = 1.000`** (Fig. 2C). `r_book`: `AUC = 0.693` (`0.172` vs `0.213`, expected since pirate soup starts with 3–8 genuine prefix lines of the target book!).
+  - `r_local - r_sink`: **`AUC = 1.000`** (Fig. 2C). `r_book`: `AUC = 0.693` (`0.172` vs `0.213`, expected since fragment-soup starts with 3–8 genuine prefix lines of the target book!).
 - **Compression Gain**:
   - `G_local`: **`AUC = 0.9867`** (`0.488` soup vs `1.105` clean).
   - `tail_half G_local`: **`AUC = 1.000`** (`[-0.012..+0.334]` soup vs `[+0.668..+1.694]` clean, zero overlap!).

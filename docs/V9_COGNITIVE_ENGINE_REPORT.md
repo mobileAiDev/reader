@@ -53,7 +53,7 @@ Calibrated strictly on validation data (`ml/data_cache_v3/val_full_chapter.jsonl
 | **Probe A** (Frozen `Blind-1000` + `Complete-150`) | `80 + 8` | `2,425` | `89.86%` | `0.6144` | `8.24%` | `7.85%` (`1.41/4.30/12.83/12.95%`) | `45.83%` (`11/24`) | `100.0%` (`55/55`) / `0.09p` | `1060.8 / 1079.4 / 1175.7 ms` |
 | **Probe B** (Clean `Blind-v2` + `Complete-v2`) | `80 + 8` | `2,044` | `94.28%` | `0.7636` | `2.36%` | `1.23%` (`2.11/0.62/1.53/0.62%`) | `70.83%` (`17/24`) | `98.31%` (`58/59`) / `0.17p` | `1061.5 / 1085.8 / 1215.5 ms` |
 
-- Note on Probe A: raw frozen corpora include known pirate-soup chapters and truncated `wxscs.com` chapters; stratified Probe A Tier 2 clean-novel Complete-150 (`8b / 1,565 chs`) reached `0.96%` clean FPR, and live-pirate soup recall was `100.0%` (Complete `116/116`, Blind `24/24`).
+- Note on Probe A: raw frozen corpora include known fragment-soup chapters and truncated `wxscs.com` chapters; stratified Probe A Tier 2 clean-novel Complete-150 (`8b / 1,565 chs`) reached `0.96%` clean FPR, and live wrong-chapter soup recall was `100.0%` (Complete `116/116`, Blind `24/24`).
 - Probe B first-80 slice contained `0` `wxscs.com` chapters; full-scale coverage of all `628` `wxscs.com` books was run in Wave C below.
 
 ---
@@ -158,7 +158,7 @@ All tiers stay well below the `1,200 MB` 8 GB-phone safety ceiling (peak PSS `74
 
 ## 7. Known Limitations & Next Phase (Commit 2)
 
-1. **Isolated single-chapter same-author/same-genre foreign swaps** remain conservative (`14.9%–28.6%` recall in validation; `17.8%` single-source cold-start Ch.800 recall) to protect legitimate POV cutaways (`0.41%` contiguous clean FPR). Real pirate sources fail in contiguous tail clusters or soup/splice bursts where V9 is strongest (`79.2%–100%`).
+1. **Isolated single-chapter same-author/same-genre foreign swaps** remain conservative (`14.9%–28.6%` recall in validation; `17.8%` single-source cold-start Ch.800 recall) to protect legitimate POV cutaways (`0.41%` contiguous clean FPR). Real noisy book sources fail in contiguous tail clusters or soup/splice bursts where V9 is strongest (`79.2%–100%`).
 2. **Sequential full-book scanning latency**: scanning a `1,500`-chapter book sequentially at `~1.1s/ch` takes ~27 minutes. **Commit 2** will refactor scheduling around V9's actual strengths via `V9DynamicProbePlanner`:
    - `P0` foreground read priority → `P1` probe bundle (anchors + focus window + mid/tail micro-windows + dense tail) → `P2` silent full-book cache from back to front.
    - Read-only `CleanBaselineSnapshot` isolation (`initialSnapshotOverride` + `persistSnapshot`) so jump/binary/expand probes never pollute book memory.
