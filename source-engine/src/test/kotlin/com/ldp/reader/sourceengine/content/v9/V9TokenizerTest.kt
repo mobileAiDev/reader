@@ -62,8 +62,12 @@ class V9TokenizerTest {
     @Test
     fun matchesPythonGoldenTokenizerCasesBitForBitAt1280And4096() {
         val tokenizer = loadProductionTokenizer()
-        val goldenFile = resolveMlFile("golden_tokenizer_cases.json")
-        val payload = goldenFile.reader(Charsets.UTF_8).use { reader ->
+        val goldenFile = listOf(
+            File("ml/model/golden_tokenizer_cases.json"),
+            File("../ml/model/golden_tokenizer_cases.json")
+        ).firstOrNull { it.isFile }
+        org.junit.Assume.assumeTrue("Local golden_tokenizer_cases.json not present", goldenFile != null)
+        val payload = goldenFile!!.reader(Charsets.UTF_8).use { reader ->
             Gson().fromJson(reader, GoldenPayload::class.java)
         }
         assertEquals(12_000, payload.vocabSize)

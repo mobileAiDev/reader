@@ -77,11 +77,16 @@ app/libs/
 /.venv-ml/
 /ml/cache/
 /ml/checkpoints/
-/ml/data_cache/
-/ml/data_cache_clean/
-/ml/data_cache_v3/
+/ml/data_cache*/
 **/__pycache__/
 *.pyc
+
+# Local datasets, novel-excerpt golden fixtures, and probe dump JSONs (never commit)
+/ml/probes/probe_dataset.json
+/ml/probes/probe_results_*.json
+/ml/data/golden_entity_cases.json
+/ml/model/golden_tokenizer_cases.json
+/ml/teacher/compare_7b_3b_50.json
 
 # Externalized V9 ONNX weights (hosted via GitHub Release; fetch with scripts/fetch_v9_model.sh)
 /app/src/main/assets/novel-guard-v9-onnx/model_quantized.onnx

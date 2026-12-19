@@ -1,8 +1,8 @@
 # Reader
 
-Reader 是一款主打 **纯端侧离线认知引擎（`NovelGuardNet` 12 层双向 RoPE Transformer + ONNX Runtime `1.26.0`）** 的 Android 阅读器项目。我们将传统“静态文本相似度分类”重构为 **离线大模型逆向蒸馏 + 单次全章注意力机制探针 + 单书在线记忆 + 段落级跨源基因缝合**，所有推理、诊断、切点定位与坏段修补均在手机本地完成，无需云端大模型推理。
+Reader 是一款主打 **纯端侧离线认知引擎（`NovelGuardNet` 12 层双向 RoPE Transformer + ONNX Runtime `1.26.0`）** 的 Android 阅读器项目。我们将传统“黑盒文本分类 / 静态向量相似度”彻底反转，采用 **“逆练 Transformer”** 的思路——不丢弃模型内部的注意力矩阵，而是**反向利用注意力断层、汇聚坍缩与跨段回看骤降等物理现象**，结合单书在线记忆与段落级跨源基因缝合，在手机本地实现低误报错章识别与无感自愈。
 
-> **核心思路一句话概括**：先用 **`Qwen2.5-7B-Instruct`** 逆向探查真正负责“认全书 / 判连贯 / 抓碎片”的稀疏专职注意力头并分解信息论压缩增益，再将这套机制蒸馏进一颗 **12 层双向 RoPE Transformer**（`NovelGuardNet`）——在单次前向推理中直接抽出 **216 维六区域注意力探针**，配合单书快权重记忆与三态状态机，实现低误报识别与无感跨源段落级自愈。
+> **核心思路一句话概括**：常规用法只取 Transformer 最后一层输出做分类，而我们**“逆练”自注意力机制本身**——直接把顶层 `layers.9..11`（`3 × 12 = 36` 个注意力头）的 **六区域注意力分布与一阶差分（`216` 维探针）** 当作错章、拼接与碎片汤的“心电图”：注意力无处安放倒向 `[SINK]` 就是防盗碎片汤，相邻段回看瞬间断崖就是半章拼接切口，文风与剧情双槽失联就是异书入侵，后向注意力重新连通就是合法支线汇合。
 
 ---
 
@@ -11,7 +11,7 @@ Reader 是一款主打 **纯端侧离线认知引擎（`NovelGuardNet` 12 层双
 ```mermaid
 flowchart TD
     A["1. 下载缓存与推理解耦 (P0 前台优先 / P1 探针包 / P2 全本倒序静默缓存)"] --> B["2. V9DynamicProbePlanner 自适应动态探针 (短书全扫 / 长书早停与 A-B-C 扩张)"]
-    B --> C["3. NovelGuardNet 12L 双向 RoPE Transformer (单次全章前向 + 216 维注意力探针)"]
+    B --> C["3. 逆练 NovelGuardNet 12L Transformer (单次全章前向 + 216 维注意力断层探针)"]
     C --> D["4. 单书在线认知层 (Titans 快权重 + HippoRAG 图扩散 + 三态状态机)"]
     D -- "MAIN (确认主线)" --> E["更新 40-54 KB 本地 .nv9m 记忆快照"]
     D -- "SUSPENDED_BRANCH (支线暂挂)" --> F["隔离待定栈，等待后文实体汇合回溯转正"]
@@ -23,66 +23,62 @@ flowchart TD
 
 ---
 
-## 核心亮点：逆向蒸馏 Transformer 骨干与专职注意力头
+## 核心亮点：逆练 Transformer——反向利用注意力断层机制
 
-### 1. 离线教师逆向探针（`Qwen2.5-7B-Instruct` → 端侧 12L 学生模型）
+### 1. 为什么叫“逆练”？
 
-我们在 `Qwen2.5-7B-Instruct-4bit`（MLX，28 层、3584 维、28 Query 头）第 `14..24` 层共 **`11 × 28 = 308` 个注意力头** 上跑完了机制可解释性探针实验（详见 [docs/V9_MECHANISTIC_PROBE_REPORT.md](docs/V9_MECHANISTIC_PROBE_REPORT.md)），同时将上下文压缩增益正交拆解为两项：
+传统 NLP 错章检测把 Transformer 当作黑盒编码器：只拿最终池化向量算余弦相似度，却扔掉了模型前向过程中信息密度最高的 **中间注意力拓扑**。这在真实网文里极易踩坑——比如同题材外书和正常“切配角视角”在句表相似度上很难区分，而半章拼接或防盗碎片汤又会被整章池化平均掉。
 
-- **全书归属增益**：`G_book = H_noctx - H_book`（剔除章内自压缩后，前文记忆对当前段的净压缩收益，专门抓“整章换书”）；
-- **章内连贯增益**：`G_local = H_prior - H_noctx`（段与段之间的局部叙事连贯性，专门抓“VIP 防盗碎片汤”与“半章硬切口”）。
+**`NovelGuardNet` 反其道而行之**：直接把 Transformer 的 **“注意力失效与断层行为”** 变成一等判据，在单次前向推理中直接读取顶层 **`layers.9, 10, 11`（`3 × 12 = 36` 个注意力头）** 从每段 **`<PARA>` 锚点 Token** 发出的 **六区域注意力质量分布（`3 × 12 × 6 = 216` 维）**，不导出 `L × L` 大矩阵，零额外显存爆炸即可捕获 **四大逆向注意力信号**：
 
-严格 5 折按书分组交叉验证（OOF）表明，大模型内部确实存在 **三组高度正交的稀疏专职注意力头**：
-
-| 专职注意力头类别 | `Qwen2.5-7B` 实测 Top-8 `(层, 头)` | 单头 ROC-AUC | Fisher `d'` | 核心分工与机制行为 |
-| :--- | :--- | :---: | :---: | :--- |
-| **世界指代检索头**（World Retrieval / `r_book`） | `L19H2`, `L22H6`, `L22H5`, `L22H3`, `L14H21`, `L15H26`, `L18H23`, `L16H12` | `0.961–0.978` | `2.52–3.02` | 从当前章跨长距离回看历史 `ctx` 槽位；即使“零熟人切配角视角”仍显著高于整章外书（`0.880` OOF AUC） |
-| **局部叙事连贯头**（Local Coherence / `r_local`） | `L16H27`, `L22H9`, `L19H4`, `L20H24`, `L19H25`, `L18H22`, `L19H16`, `L21H23` | `0.999–1.000` | `4.66–5.08` | 紧盯相邻前 `1..2` 段；一旦遇到多书碎片汤或半章拼接切口，该指标瞬间骤降（`argmin r_local` 切点误差仅 `0.25` 段） |
-| **注意力汇聚坍缩头**（Attention Sink / `r_sink`） | `L16H27`, `L17H22`, `L16H4`, `L18H19`, `L18H16`, `L22H9`, `L19H25`, `L20H24` | `0.997–1.000` | `4.44–5.95` | 当句子彼此失去语义关联时，把大量注意力质量“倾倒”给序列首部 `[SINK]`（真实线上盗版集零样本 `AUC = 1.000`） |
-
-*(随后由离线教师蒸馏管线 `ml/teacher/distill_teacher.py` 将 `G_book / G_local` 软标签、切点冲击与段落级污染曲线蒸馏至端侧学生模型。)*
+| 逆练注意力机制 | 观测通道与目标区域 | 反向利用的物理现象 | 专治的真实错章场景 |
+| :--- | :--- | :--- | :--- |
+| **1. 注意力汇聚坍缩** | `r_sink`（`pos 0` `[SINK]` 槽） | 正常文本总能找到语义锚点；一旦遭遇乱序拼接，注意力“无处安放”，被迫把多余质量倾倒至序列首部 `[SINK]` | **VIP 防盗碎片汤、多书乱序拼凑** |
+| **2. 局部连贯断崖与一阶差分切口** | `r_local_prev`（`p_{t-1..t-2}`）+ `r_prefix`（`p_{<t}`）+ **`probe_t - probe_{t-1}`** | 正常叙事的相邻段回看能量平滑稳定；一旦跨入拼接污染段，局部回看质量瞬间骤断，相邻探针差分直接形成尖锐脉冲 | **半章硬截断拼接、精确到段/字的手术刀切口**（误差仅 `3–9` 字） |
+| **3. 全书双轨记忆回看断层** | `r_style`（`pos 1..8 M_style`）+ `r_plot`（`pos 9..24 M_plot` + `prev_tail`） | 将全书文风底色与剧情记忆钉在 25 个不旋转前缀槽；异书入侵会触发文风+剧情双重断层，而正常切视角时 `r_style` 与 `r_local_prev` 依然稳健 | **整章外书入侵 vs 合法切配角视角/新地图** |
+| **4. 双向后向汇合反照** | `r_local_next`（当前章 `p_{>t}` 及可选 `next`） | 利用双向 Transformer 的后向注意力通道：即便章节前半段全是陌生角色，只要后文接回主线，后向注意力会反向照亮前文段落 | **防止把合理伏笔铺垫与群像支线误杀成错章** |
 
 ### 2. 端侧学生模型 `NovelGuardNet` 规格
 
-学生模型基于无偏置 **12 层双向 RoFormerV2** 改造（[ml/model/novel_guard_net.py](ml/model/novel_guard_net.py)、[ml/train/train_student.py](ml/train/train_student.py)），以 **选择性混合精度 INT8** 导出为自包含 ONNX：
+模型基于无偏置 **12 层双向 RoFormerV2** 改造（[ml/model/novel_guard_net.py](ml/model/novel_guard_net.py)、[ml/train/train_student.py](ml/train/train_student.py)），以 **选择性混合精度 INT8** 导出为自包含 ONNX：
 
 | 规格项 | 参数值 | 设计说明 |
 | :--- | :--- | :--- |
 | 骨干架构 | 12 层无偏置双向 `RoFormerV2` | `hidden_size = 768`、`12` 注意力头（`head_dim = 64`）、`intermediate_size = 3072`、无参 FP32 安全 `RMSNorm` |
 | 位置编码与长窗口 | 纯实数 **NTK-RoPE**（`base = 100000.0`, `max_pos = 4096`） | 分块 Q-chunked Attention（`chunk_size = 512`），适配 ONNX 与移动端有界显存 |
 | 词表与输入打包 | 字符级中文词表（`vocab_size = 12,000`） | 自适应窗口：`fast_seq_len = 1280` / 边界二次重算 `full_seq_len = 2048`（最多 `96` 段） |
-| 混合精度量化 | **`layers.0..9` INT8 + `layers.10..11` FP32** | 体积 `174.74 MiB`（`183,224,187 B`）；保住顶层 2 层 FP32 实现 **量化二分类 F1 掉点 `0.00`** |
+| 混合精度量化 | **`layers.0..9` INT8 + `layers.10..11` FP32** | 体积 `174.74 MiB`（`183,224,187 B`）；保住顶层 2 层探针层 FP32 实现 **量化二分类 F1 掉点 `0.00`** |
 | 推理运行时 | `onnxruntime-android:1.26.0`（`arm64-v8a`） | `OptLevel.ALL_OPT`，最多 `4` 线程；空闲 **60 秒**（`IDLE_RELEASE_MS = 60_000L`）自动释放 Native 内存 |
 
 ### 3. 25 个不旋转前缀记忆槽（Prefix Memory Tokens）
 
 为了彻底打破传统滑窗“跨几百章就失忆”的物理限制，我们在序列最前端拼入 **25 个不施加 RoPE 旋转** 的固定记忆槽（与正文通过 `segment_ids` 严格区分：`1=prev_tail`, `2=current`, `3=next`）：
 
-- **`pos 0`（1 槽）**：`[SINK]` 全局注意力汇聚槽（由预训练 `[CLS]` 向量初始化）；
+- **`pos 0`（1 槽）**：`[SINK]` 全局注意力汇聚槽（由预训练 `[CLS]` 向量初始化，专门承接失焦/碎片坍缩质量）；
 - **`pos 1..8`（8 槽）**：`M_style` 文风记忆槽（`8 × 384`，独立 `mem_dim = 384`；Kotlin 端采用 **双开书锚点永久钉固 + 6 槽环形轮转**）；
 - **`pos 9..24`（16 槽）**：`M_plot` 剧情记忆槽（`16 × 384`，持久化跨章世界观、人物与设定表征）。
 
 ---
 
-## 前向内部注意力探针与四大联合任务头
+## 前向内部六区域探针与四大联合任务头
 
-### 1. 零 `L × L` 矩阵导出的 216 维六区域注意力探针
+### 1. 零 `L × L` 矩阵导出的 216 维探针明细
 
-传统做法导出 `L × L` 注意力矩阵会导致内存爆炸。`NovelGuardNet` 直接在 **前向计算内部**（学生顶层 `layers.9, 10, 11`，共 `3 × 12 = 36` 个注意力头），仅以每段的 **`<PARA>` 锚点 Token** 作为 Query，在线汇总投向 **6 个结构化区域** 的注意力质量，输出紧凑的 **`[B, P, 216]`** 机制探针特征（`3 层 × 12 头 × 6 区域 = 216` 维）：
+在前向计算内部，顶层 `layers.9, 10, 11`（`3 × 12 = 36` 个注意力头）仅对每段 `<PARA>` 锚点 Token 实时汇总投向以下 **6 个结构化区域** 的注意力权重之和，输出紧凑张量 **`[B, P, 216]`**：
 
 | 探针区域 | 对应 Token 范围 | 捕获的注意力现象 |
 | :--- | :--- | :--- |
 | `r_sink` | `pos 0`（`[SINK]`） | 叙事失焦、防盗乱码与碎片汤引发的汇聚坍缩率 |
 | `r_style` | `pos 1..8`（`M_style`） | 当前段向本书恒定笔触记忆槽的回看强度 |
-| `r_plot` | `pos 9..24`（`M_plot`）+ `prev_tail`（`seg=1`） | 跨长程剧情与前章尾衔接的检索回看率（世界指代头） |
+| `r_plot` | `pos 9..24`（`M_plot`）+ `prev_tail`（`seg=1`） | 跨长程剧情与前章尾衔接的检索回看率 |
 | `r_local_prev` | 当前章 `p_{t-1}, p_{t-2}` | 相邻上文的局部叙事连贯率，对碎片汤与切口断崖最敏感 |
 | `r_local_next` | 当前章 `p_{>t}`（及可选 `next`） | 双向 Transformer 的**后向汇合注意力**——后文接回主线可提前照亮前文新视角 |
 | `r_prefix` | 当前章 `p_{<t}` 全部上文 | 跨象限前缀注意力回看总质量，用于识别中段换书导致的上下文断层 |
 
 ### 2. 四大任务头（单次 ONNX 前向输出 11 个张量）
 
-1. **文风一致性头（`style_vec`, `style_match`）**：输出 128 维 L2 归一化文风向量与匹配 logit（训练期挂载梯度反转层 GRL 书本/题材对抗头 `book_adv_head` / `genre_adv_head` 剥离显式噪声，推理期零开销剔除）。
-2. **段落级与整章多任务检测头（`para_contam_logits`, `para_gain_pred`, `para_probe_summary`, `chapter_logits`, `soup_logit`）**：将每段隐藏态 `768` 维 + 注意力探针 `216` 维 + 记忆余弦统计 `6` 维拼接后送入 **双层 1D-CNN（`kernel = 3, 5`）**，同步预测逐段污染概率、蒸馏压缩增益曲线、3 维探针摘要、整章 5 分类（正常连续 / 整章外书 / 半章拼接 / VIP 碎片汤 / 非正文占位）以及碎片汤指数。
+1. **文风一致性头（`style_vec`, `style_match`）**：输出 128 维 L2 归一化文风向量与匹配 logit（训练期挂载梯度反转层 GRL 对抗分支剥离显式噪声，推理期零开销剔除）。
+2. **段落级与整章多任务检测头（`para_contam_logits`, `para_gain_pred`, `para_probe_summary`, `chapter_logits`, `soup_logit`）**：将每段隐藏态 `768` 维 + 注意力探针 `216` 维 + 记忆余弦统计 `6` 维拼接后送入 **双层 1D-CNN（`kernel = 3, 5`）**，同步预测逐段污染概率、信息连续性预测曲线、3 维探针摘要、整章 5 分类（正常连续 / 整章外书 / 半章拼接 / VIP 碎片汤 / 非正文占位）以及碎片汤指数。
 3. **切点指针头（`cut_logits`，含索引 `P` 的 `NO_CUT` 槽）**：将 `h_t`、隐状态一阶差分 **`h_t - h_{t-1}`** 与 **216 维注意力探针一阶差分 `probe_t - probe_{t-1}`** 拼接输入 MLP，精准捕捉半章缝合那一刻的注意力跃变切口。
 4. **门控记忆更新与快权重嵌入头（`mem_style_next`, `mem_plot_next`, `ttt_embed`）**：使用双路 GRU 门控残差网络在固定 `384` 维空间内生成下一章 `M_style` / `M_plot` 候选记忆，并输出供端侧 Titans 在线测试时更新使用的 `128` 维 `ttt_embed`。
 
@@ -142,10 +138,8 @@ flowchart TD
 - **模型资产与拉取脚本**：
   - [app/src/main/assets/novel-guard-v9-onnx/](app/src/main/assets/novel-guard-v9-onnx/)（`config.json`, `vocab.txt`, `model_manifest.json`）
   - [scripts/fetch_v9_model.sh](scripts/fetch_v9_model.sh)
-- **离线教师探针、蒸馏与训练管线**：[ml/](ml/)
-  - `ml/probes/`：`Qwen2.5-7B` 机制探针与热力图脚本（`mechanistic_probe.py`, `plot_probes.py`）
-  - `ml/teacher/`：教师压缩增益与软标签蒸馏（`distill_teacher.py`）
-  - `ml/model/`：`NovelGuardNet` 12L 骨干、6 区域注意力探针、ONNX 混合精度量化导出（`novel_guard_net.py`, `export_onnx.py`）
+- **模型结构、训练与量化导出**：[ml/](ml/)
+  - `ml/model/`：`NovelGuardNet` 12L 骨干、6 区域注意力断层探针、ONNX 混合精度量化导出（`novel_guard_net.py`, `export_onnx.py`）
   - `ml/train/`：两阶段训练与 Gate 5 阈值校准（`train_student.py`, `calibrate.py`）
 - **Kotlin 核心引擎（`source-engine`）**：[source-engine/src/main/kotlin/com/ldp/reader/sourceengine/content/v9/](source-engine/src/main/kotlin/com/ldp/reader/sourceengine/content/v9/)
   - `V9NovelGuardModel.kt` / `V9Tokenizer.kt`：纯 Kotlin 分词与 ONNX 推理封装
@@ -160,7 +154,6 @@ flowchart TD
   - `SourceEngineReaderContentProvider.kt`（独立 `p2RequestScope` 生命周期与前台诊断复用）
 - **技术报告文档**：
   - [docs/V9_COGNITIVE_ENGINE_REPORT.md](docs/V9_COGNITIVE_ENGINE_REPORT.md)（完整验证、量化、Wave C 盲测、真机与 Commit 2 报告）
-  - [docs/V9_MECHANISTIC_PROBE_REPORT.md](docs/V9_MECHANISTIC_PROBE_REPORT.md)（`Qwen2.5-7B` 机制可解释性注意力头探针报告）
   - [docs/V9_CROSS_PLATFORM_ONNX_CONTRACT.md](docs/V9_CROSS_PLATFORM_ONNX_CONTRACT.md)（跨平台 ONNX 输入输出张量契约）
 
 ---

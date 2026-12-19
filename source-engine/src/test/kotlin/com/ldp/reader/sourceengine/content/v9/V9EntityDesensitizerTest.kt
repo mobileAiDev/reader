@@ -98,8 +98,9 @@ class V9EntityDesensitizerTest {
         val file = listOf(
             File("ml/data/golden_entity_cases.json"),
             File("../ml/data/golden_entity_cases.json")
-        ).first { it.isFile }
-        val payload = file.reader(Charsets.UTF_8).use { reader ->
+        ).firstOrNull { it.isFile }
+        org.junit.Assume.assumeTrue("Local golden_entity_cases.json not present", file != null)
+        val payload = file!!.reader(Charsets.UTF_8).use { reader ->
             Gson().fromJson(reader, GoldenEntityPayload::class.java)
         }
         assertEquals(100, payload.cases.size)
