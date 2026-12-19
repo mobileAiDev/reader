@@ -119,6 +119,22 @@ data class V9BookMemorySnapshot(
         }
     }
 
+    /** Returns an isolated deep copy safe to reuse across read-only probe executions. */
+    fun deepCopy(): V9BookMemorySnapshot {
+        return V9BookMemorySnapshot(
+            memStyle = memStyle.copyOf(),
+            memPlot = memPlot.copyOf(),
+            styleCentroid = styleCentroid.copyOf(),
+            tttState = tttState.copyState(),
+            hippoGraph = V9HippoGraphSnapshot(
+                nodes = hippoGraph.nodes.toList(),
+                edges = hippoGraph.edges.toList()
+            ),
+            confirmedChapterCount = confirmedChapterCount,
+            lastConfirmedChapterIndex = lastConfirmedChapterIndex
+        )
+    }
+
     /** Serializes this snapshot to a compact `"NV9M"` v1 binary payload. */
     fun toBytes(): ByteArray {
         val rawPayload = encodePayload()

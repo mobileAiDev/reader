@@ -1077,4 +1077,279 @@ class V9DecoupledCacheInferenceTest {
             map[bookKey] = snapshot.toBytes()
         }
     }
+
+    @Test
+    fun longBookHealthyEarlyStopsAndP2SilentlyCachesAllChaptersBackToFront() = runBlocking {
+        val cacheDir = tempFolder.newFolder("dyn_healthy_cache")
+        val markDir = tempFolder.newFolder("dyn_healthy_marks")
+        val baseUrl = "https://dyn-healthy.example"
+        val source = buildBookSource("动态早停源", baseUrl)
+        val title = "太虚剑尊"
+        val author = "青羽"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 160)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val fetchedChapterIndexes = CopyOnWriteArrayList<Int>()
+        val chapterRegex = Regex("""/book/1/(\d+)\.html$""")
+        val fetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                chapterRegex.find(request.url)?.groupValues?.get(1)?.toIntOrNull()?.let { oneBased ->
+                    fetchedChapterIndexes.add(oneBased - 1)
+                }
+                val body = responses[request.url] ?: error("Unexpected HTTP fetch: ${request.url}")
+                return HttpResponse(request.url, body)
+            }
+        }
+        val engine = LegadoSourceEngine(fetcher)
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzeCount = AtomicInteger(0)
+        val analyzer = buildKeywordV9Analyzer(onAnalyze = { analyzeCount.incrementAndGet() })
+
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            canonicalCatalogLoader = { EngineResult.Success(resolved.catalog) },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val summary = provider.run {
+            prepareBookContentTierResult(
+                routeId,
+                collBook,
+                persist = true,
+                triggerV8 = true,
+                requestPriority = SourceRequestPriority.BACKGROUND,
+                mode = SourceContentTierMode.CATALOG_FULL_SCAN
+            )
+            withTimeout(25_000L) {
+                while (fullCatalogV8ProgressForBook(routeId, collBook)?.completed != true) {
+                    delay(20L)
+                }
+            }
+            // Wait for detached P2 full-book silent cache to finish all 160 chapters on disk.
+            withTimeout(25_000L) {
+                while (chapters.any { ch -> !netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile }) {
+                    delay(25L)
+                }
+            }
+            fullCatalogV8ProgressForBook(routeId, collBook)
+        }
+        assertTrue("Long healthy book must complete: $summary", summary?.completed == true)
+        assertEquals(0, summary?.wrong)
+        assertTrue("Expected dynamic probe early-stop <= 75 analyze calls, got ${analyzeCount.get()}", analyzeCount.get() <= 75)
+        // Confirm P2 silent cache downloaded all 160 chapters back-to-front after P1 finished.
+        assertEquals(160, chapters.count { ch -> netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile })
+        val p1 = com.ldp.reader.sourceengine.content.v9.V9DynamicProbePlanner(
+            chapters.mapIndexed { pos, ch ->
+                com.ldp.reader.sourceengine.content.v9.V9ChapterDescriptor(pos, ch.index, ch.name)
+            }
+        ).initialP1RequiredPositions().toSet()
+        val nonP1Order = fetchedChapterIndexes.filter { it !in p1 }
+        assertTrue("Non-P1 P2 chapters must trend back-to-front: first=${nonP1Order.first()} last=${nonP1Order.last()}", nonP1Order.first() > nonP1Order.last())
+    }
+
+    @Test
+    fun longBookTailRotPreemptsUrgentWindowsAndPinpointsFirstBad110() = runBlocking {
+        val cacheDir = tempFolder.newFolder("dyn_rot_cache")
+        val markDir = tempFolder.newFolder("dyn_rot_marks")
+        val baseUrl = "https://dyn-rot.example"
+        val source = buildBookSource("动态烂尾源", baseUrl)
+        val title = "玄天剑录"
+        val author = "沧海"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 160)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        val overrides = (110 until 160).associateWith { idx ->
+            listOf(
+                "林渊提着青钢剑沿着山道缓步前行，第${idx + 1}章青石阶上浮现晨雾与灵阵微光，四周古松迎风作响。",
+                "苏晴在偏殿石壁前轻轻拂去尘埃，看见护宗剑纹逐渐亮起温和灵光，连带整座偏殿阵法稳步运转。",
+                "赛博空间警报红灯频闪，艾伦拔出电磁脉冲枪冲出金属空间站走廊，高能激光束撕裂合金舱门。",
+                "装甲机甲编队立即封锁轨道船坞与量子反应堆大厅，星舰雷达在寂静深空中持续扫描敌方巡洋舰。",
+                "机甲核心反应炉开始过载倒计时，指挥官命令舰队迅速撤离太空舱室所有隔离闸门与动力甲板。",
+                "艾伦顺着金属管道潜入底层燃料库，窗外星云翻涌，电磁脉冲枪的蓝光映亮了整条钢铁通道。"
+            ).joinToString("\n")
+        }
+        val responses = buildBookResponses(baseUrl, title, author, chapters, chapterOverrides = overrides)
+        val engine = LegadoSourceEngine(mapFetcher(responses))
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzer = buildKeywordV9Analyzer()
+
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            canonicalCatalogLoader = { EngineResult.Success(resolved.catalog) },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        provider.prepareBookContentTierResult(
+            routeId,
+            collBook,
+            persist = true,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.BACKGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        withTimeout(25_000L) {
+            while (provider.fullCatalogV8ProgressForBook(routeId, collBook)?.completed != true) {
+                delay(20L)
+            }
+        }
+        val txtChapters = chapters.map { ch ->
+            TxtChapter().apply {
+                this.title = ch.name
+                link = SourceEngineBookRoute.chapterId(ch)
+            }
+        }
+        SourceEngineCatalogMarkRegistry.applyTo(txtChapters)
+        val progress = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        assertTrue("Tail rot scan must complete: $progress", progress?.completed == true)
+        val wrongIndexes = txtChapters.indices.filter { txtChapters[it].sourceIntegrityState == V8ChapterMarkState.WRONG.name }
+        val nonNormalIndexes = txtChapters.indices.filter {
+            val st = txtChapters[it].sourceIntegrityState
+            st != null && st != V8ChapterMarkState.NORMAL.name
+        }
+        assertEquals(
+            "wrong=$wrongIndexes nonNormal=${nonNormalIndexes.map { it to txtChapters[it].sourceIntegrityState }} progress=$progress",
+            50,
+            progress?.wrong
+        )
+        assertFalse(
+            "ch109 must remain clean, got ${txtChapters[109].sourceIntegrityState}",
+            txtChapters[109].sourceIntegrityState == V8ChapterMarkState.WRONG.name
+        )
+        assertEquals(V8ChapterMarkState.WRONG.name, txtChapters[110].sourceIntegrityState)
+        assertEquals(V8ChapterMarkState.WRONG.name, txtChapters[159].sourceIntegrityState)
+    }
+
+    @Test
+    fun foregroundRepairReusesCachedParagraphDiagnosticWithoutDuplicateAnalyzeCall() = runBlocking {
+        val cacheDir = tempFolder.newFolder("diag_reuse_cache")
+        val markDir = tempFolder.newFolder("diag_reuse_marks")
+        val baseUrl = "https://diag-reuse.example"
+        val source = buildBookSource("诊断复用源", baseUrl)
+        val title = "长生问道"
+        val author = "云舟"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 10)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        val ch6 = chapters[6]
+        val ch7 = chapters[7]
+        chapters.forEach { ch ->
+            val text = if (ch.index == 7) buildSplicedBody(ch.index) else buildCleanBody(ch.index)
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, ch, text)
+        }
+        val altSource = buildBookSource("备用净源", "https://alt-reuse.example")
+        val altChapters = buildSourceChapters(altSource, "https://alt-reuse.example", title, author, count = 10)
+        val altOverrides = mapOf(7 to buildAlternateContinuationBody(7))
+        val responses = buildBookResponses(baseUrl, title, author, chapters, mapOf(7 to buildSplicedBody(7))) +
+            buildBookResponses("https://alt-reuse.example", title, author, altChapters, altOverrides)
+        val engine = LegadoSourceEngine(mapFetcher(responses))
+        val memStore = InMemoryV9BookMemoryStore()
+        val primaryTextsAnalyzed = CopyOnWriteArrayList<String>()
+        val baseAnalyzer = buildKeywordV9Analyzer()
+        val spyAnalyzer = object : V9ChapterAnalyzer {
+            override val thresholds = baseAnalyzer.thresholds
+            override fun analyzeChapter(
+                prevTail: String?,
+                paragraphs: List<String>,
+                nextHead: String?,
+                memStyleIn: FloatArray,
+                memPlotIn: FloatArray,
+                maxSeqLen: Int,
+                allowFullResolutionRetry: Boolean
+            ): V9ChapterAnalysis {
+                primaryTextsAnalyzed.add(paragraphs.joinToString("\n"))
+                return baseAnalyzer.analyzeChapter(prevTail, paragraphs, nextHead, memStyleIn, memPlotIn, maxSeqLen, allowFullResolutionRetry)
+            }
+        }
+
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source, altSource) },
+            sourceFinder = { url -> if (url.startsWith("https://alt-reuse.example")) altSource else source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            canonicalCatalogLoader = { EngineResult.Success(resolved.catalog) },
+            v8CrossSourceAltBookProvider = { _, _, _ -> listOf(altChapters.first().book) },
+            v9AnalyzerProvider = { block -> block(spyAnalyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val scanSummary = provider.runLocalCacheOnlyV9InferenceForResolvedBook(resolved, routeId, collBook)
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, scanSummary.phase)
+        primaryTextsAnalyzed.clear()
+
+        // Reading clean MAIN chapter ch6 should reuse cached diagnostic -> 0 analyzeChapter calls.
+        val cleanTxt = TxtChapter().apply {
+            start = 6L
+            this.title = ch6.name
+            link = SourceEngineBookRoute.chapterId(ch6)
+            sourceEngineCurrentReadRequest = true
+            sourceIntegrityState = V8ChapterMarkState.NORMAL.name
+        }
+        provider.getBookContent(shelfBookId, collBook, cleanTxt, sourceIndex = 0)
+        assertEquals("Clean chapter must reuse cached diagnostic with 0 ONNX calls", 0, primaryTextsAnalyzed.size)
+
+        // Reading CIRCUIT_BROKEN ch7 should reuse cached paraContamProbs/cutParaIndex without re-analyzing primary polluted text.
+        val badTxt = TxtChapter().apply {
+            start = 7L
+            this.title = ch7.name
+            link = SourceEngineBookRoute.chapterId(ch7)
+            sourceEngineCurrentReadRequest = true
+            sourceIntegrityState = V8ChapterMarkState.WRONG.name
+            sourceIntegrityConfidence = 0.94
+            sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
+        }
+        val repaired = provider.getBookContent(shelfBookId, collBook, badTxt, sourceIndex = 0)
+        assertTrue("Expected surgical repair output, got: $repaired", repaired.contains("林渊") && !repaired.contains("电磁脉冲枪"))
+        assertTrue(
+            "Primary polluted ch7 text must NOT be re-analyzed when cached diagnostic exists",
+            primaryTextsAnalyzed.none { it.contains("电磁脉冲枪") }
+        )
+    }
 }

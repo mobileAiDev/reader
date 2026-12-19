@@ -33,14 +33,50 @@ internal class SourceEngineLocalChapterDownloader(
         val disabled: Boolean = false
     )
 
-    fun buildPriorityOrder(storyChapters: List<SourceChapter>, focusChapterIndex: Int): List<Int> {
+    fun buildPriorityOrder(
+        storyChapters: List<SourceChapter>,
+        focusChapterIndex: Int,
+        p1ProbePositions: List<Int> = emptyList(),
+        urgentPositions: Collection<Int> = emptyList()
+    ): List<Int> {
         if (storyChapters.isEmpty()) return emptyList()
         val ordered = LinkedHashSet<Int>(storyChapters.size)
-        // Wave 1: early book anchors for cold-start style/memory bootstrapping.
-        for (pos in 0 until minOf(EARLY_ANCHOR_COUNT, storyChapters.size)) {
+        val useDynamicLayout = p1ProbePositions.isNotEmpty() || urgentPositions.isNotEmpty()
+        if (!useDynamicLayout) {
+            // Legacy short-book order: Wave 1 early anchors (0..4), Wave 2 focus window, Wave 3 ascending.
+            for (pos in 0 until minOf(EARLY_ANCHOR_COUNT, storyChapters.size)) {
+                ordered.add(pos)
+            }
+            addFocusWindow(ordered, storyChapters, focusChapterIndex)
+            for (pos in storyChapters.indices) {
+                ordered.add(pos)
+            }
+            return ordered.toList()
+        }
+
+        // Dynamic long-book order: urgent expansion -> P1 probe bundle -> focus window -> P2 back-to-front.
+        for (pos in urgentPositions) {
+            if (pos in storyChapters.indices) {
+                ordered.add(pos)
+            }
+        }
+        for (pos in p1ProbePositions) {
+            if (pos in storyChapters.indices) {
+                ordered.add(pos)
+            }
+        }
+        addFocusWindow(ordered, storyChapters, focusChapterIndex)
+        for (pos in storyChapters.lastIndex downTo 0) {
             ordered.add(pos)
         }
-        // Wave 2: active reading focus window (immediate prev context, current..+8, prev-2).
+        return ordered.toList()
+    }
+
+    private fun addFocusWindow(
+        ordered: LinkedHashSet<Int>,
+        storyChapters: List<SourceChapter>,
+        focusChapterIndex: Int
+    ) {
         val focusPos = if (focusChapterIndex >= 0) {
             storyChapters.indexOfFirst { it.index == focusChapterIndex }
                 .takeIf { it >= 0 }
@@ -60,11 +96,6 @@ internal class SourceEngineLocalChapterDownloader(
                 ordered.add(focusPos - 2)
             }
         }
-        // Wave 3: remaining chapters in sequential ascending order.
-        for (pos in storyChapters.indices) {
-            ordered.add(pos)
-        }
-        return ordered.toList()
     }
 
     suspend fun downloadBookChapters(
@@ -72,7 +103,10 @@ internal class SourceEngineLocalChapterDownloader(
         storyChapters: List<SourceChapter>,
         cacheBookIds: List<String>,
         focusChapterIndexProvider: () -> Int,
-        onChaptersAvailableOnDisk: () -> Unit
+        onChaptersAvailableOnDisk: () -> Unit,
+        p1ProbePositions: List<Int> = emptyList(),
+        urgentPositionsProvider: () -> Collection<Int> = { emptyList() },
+        onPositionsFailed: (Collection<Int>) -> Unit = {}
     ): DownloadSummary {
         if (!wrongChapterAnalysisEnabled()) {
             return DownloadSummary(
@@ -141,7 +175,13 @@ internal class SourceEngineLocalChapterDownloader(
             }
 
             val focusIndex = focusChapterIndexProvider()
-            val priorityOrder = buildPriorityOrder(storyChapters, focusIndex)
+            val urgentPositions = urgentPositionsProvider()
+            val priorityOrder = buildPriorityOrder(
+                storyChapters = storyChapters,
+                focusChapterIndex = focusIndex,
+                p1ProbePositions = p1ProbePositions,
+                urgentPositions = urgentPositions
+            )
             val batchPositions = ArrayList<Int>(BATCH_SIZE)
             var discoveredOnDisk = false
 
@@ -194,6 +234,7 @@ internal class SourceEngineLocalChapterDownloader(
 
             var batchSaved = 0
             var batchFailed = 0
+            val batchFailedPositions = ArrayList<Int>()
             for (pos in batchPositions) {
                 pendingPositions.remove(pos)
                 val chapter = storyChapters[pos]
@@ -212,16 +253,21 @@ internal class SourceEngineLocalChapterDownloader(
                         } else {
                             failed += 1
                             batchFailed += 1
+                            batchFailedPositions.add(pos)
                         }
                     }
                     else -> {
                         failed += 1
                         batchFailed += 1
+                        batchFailedPositions.add(pos)
                     }
                 }
             }
 
-            if (batchSaved > 0) {
+            if (batchFailedPositions.isNotEmpty()) {
+                onPositionsFailed(batchFailedPositions)
+            }
+            if (batchSaved > 0 || batchFailedPositions.isNotEmpty()) {
                 onChaptersAvailableOnDisk()
             }
 

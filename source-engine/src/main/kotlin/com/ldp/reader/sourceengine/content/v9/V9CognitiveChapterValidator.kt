@@ -118,7 +118,11 @@ class V9CognitiveChapterValidator(
     }
 
     /** Validates [request] and returns full cognitive results, diagnostics, and updated book memory snapshot. */
-    fun validateCognitive(request: V8SourceRunRequest): V9CognitiveRunResult {
+    fun validateCognitive(
+        request: V8SourceRunRequest,
+        initialSnapshotOverride: V9BookMemorySnapshot? = null,
+        persistSnapshotOverride: Boolean? = null
+    ): V9CognitiveRunResult {
         val startedAtMs = System.currentTimeMillis()
         request.diagnosticSink.record(
             v8DiagnosticLine(
@@ -146,7 +150,7 @@ class V9CognitiveChapterValidator(
         val consistentReferences = selectEvenlySpaced(rawReferences, config.maxReferenceChapters)
 
         val memoryKey = bookMemoryKey(request)
-        val loadedSnapshot = memoryStore?.load(memoryKey)
+        val loadedSnapshot = initialSnapshotOverride?.deepCopy() ?: memoryStore?.load(memoryKey)
         val branchMachine = if (loadedSnapshot != null && loadedSnapshot.confirmedChapterCount > 0) {
             V9ThreeStateBranchMachine.fromSnapshot(
                 snapshot = loadedSnapshot,
@@ -410,7 +414,8 @@ class V9CognitiveChapterValidator(
         val finalSnapshot = branchMachine.toSnapshot()
         val snapshotBytes = finalSnapshot.toBytes()
         val memBytes = snapshotBytes.size
-        if (config.persistMemorySnapshot && memoryStore != null && finalSnapshot.confirmedChapterCount > 0) {
+        val shouldPersistSnapshot = persistSnapshotOverride ?: config.persistMemorySnapshot
+        if (shouldPersistSnapshot && memoryStore != null && finalSnapshot.confirmedChapterCount > 0) {
             memoryStore.save(memoryKey, finalSnapshot)
         }
         diagnosticsByIndex.keys.toList().forEach { idx ->

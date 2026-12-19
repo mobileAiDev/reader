@@ -6,8 +6,10 @@ import com.ldp.reader.sourceengine.content.v8.V8BgeSemanticModel
 import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
+import com.ldp.reader.sourceengine.content.v9.V9BookMemorySnapshot
 import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalyzer
 import com.ldp.reader.sourceengine.content.v9.V9CognitiveChapterValidator
+import com.ldp.reader.sourceengine.content.v9.V9CognitiveRunResult
 import com.ldp.reader.sourceengine.content.v9.V9NovelGuardModel
 import java.io.File
 import java.util.concurrent.Executors
@@ -94,6 +96,22 @@ internal object SourceEngineV8BgeModelProvider {
     /** Validates [request] via the V9 cognitive chapter validator backed by `novel-guard-v9-onnx`. */
     fun useCognitiveValidatorRequest(request: V8SourceRunRequest): V8SourceRunResult =
         useCognitiveValidator { it.validate(request) }
+
+    /**
+     * Validates [request] via [V9CognitiveChapterValidator.validateCognitive], optionally running
+     * from an isolated [initialSnapshotOverride] without persisting back to disk.
+     */
+    fun useCognitiveValidatorRun(
+        request: V8SourceRunRequest,
+        initialSnapshotOverride: V9BookMemorySnapshot? = null,
+        persistSnapshotOverride: Boolean? = null
+    ): V9CognitiveRunResult = useCognitiveValidator { validator ->
+        validator.validateCognitive(
+            request = request,
+            initialSnapshotOverride = initialSnapshotOverride,
+            persistSnapshotOverride = persistSnapshotOverride
+        )
+    }
 
     /** Executes [block] against the single-chapter V9 ONNX [V9ChapterAnalyzer] for surgical stitching. */
     fun <T> useChapterAnalyzer(block: (V9ChapterAnalyzer) -> T): T {

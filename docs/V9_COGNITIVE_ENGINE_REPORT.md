@@ -161,3 +161,56 @@ All tiers stay well below the `1,200 MB` 8 GB-phone safety ceiling (peak PSS `74
    - `P0` foreground read priority → `P1` probe bundle (anchors + focus window + mid/tail micro-windows + dense tail) → `P2` silent full-book cache from back to front.
    - Read-only `CleanBaselineSnapshot` isolation (`initialSnapshotOverride` + `persistSnapshot`) so jump/binary/expand probes never pollute book memory.
    - Reuse cached `V9ParagraphDiagnostic` cut/contam metadata in foreground repair and eliminate redundant inference on healthy books via Round-2 early stop (`~55–65` chapters for clean `1,000+` chapter books).
+
+---
+
+## 8. Commit 2: Dynamic Probe Planner, P1/P2 Full-Book Silent Cache & Foreground Diagnostic Reuse
+
+### 8.1 Architecture Changes
+
+1. **Read-only baseline snapshot isolation**:
+   - `V9BookMemorySnapshot.deepCopy()`: isolated tensor/graph copy safe across repeated jump/binary/expand probes.
+   - `V9CognitiveChapterValidator.validateCognitive(request, initialSnapshotOverride, persistSnapshotOverride)`: allows probe windows to evaluate against a frozen `CleanBaselineSnapshot` without mutating caller memory or overwriting disk snapshots.
+   - `SourceEngineV8BgeModelProvider.useCognitiveValidatorRun(...)`: exposes the override-aware validator entry point.
+2. **Adaptive long-book planner (`V9DynamicProbePlanner.kt`)**:
+   - Short-book bypass (`< 80` chapters) keeps full sequential scanning unchanged.
+   - Phase 0 safe-zone baseline (`<= 8` anchors, skipping leading prologue/notice titles) builds and persists the clean baseline snapshot.
+   - Round 1 schedules up to 2 catalog title anomaly windows, active reading focus window, mid sentinel (`55%N`), mid-tail outposts (`N-180, N-110, N-65`), and dense tail block (`N-24..N-1`).
+   - Round 2 extends dense tail backwards (`N-48..N-25`) when Round 1 is clean and early-stops healthy within `<= 75` evaluated chapters.
+   - Three expansion strategies on `HARD_BAD` (`WRONG`/`BAD_EXTRACTION`) or `>= 2` consecutive `SUSPENDED_BRANCH`/`INCONCLUSIVE` chapters:
+     - **A (`INTERIOR_TAIL_ROT`)**: `+8` chapter cushion before dense tail (escalates to B if cushion alarms).
+     - **B (`THROUGH_TAIL_ROT`)**: exponential back-jump (`80 → 160 → 320 → 640`) → binary search to `<= 16` → local sequential sweep. Bracket extrapolation marks gaps `<= 120` only when zero verified `NORMAL` exists inside.
+     - **C (`INTERIOR_SANDWICH`)**: bidirectional expansion (`8 → 16`, max `32`/side) stopping on `>= 4` consecutive verified `NORMAL` chapters.
+3. **P1/P2 decoupled full-book silent cache (`SourceEngineLocalChapterDownloader.kt`)**:
+   - Preserves exact legacy order (`0..4 → focus → ascending`) when `p1ProbePositions` and `urgentPositions` are empty.
+   - For long books (`>= 80`), downloads `urgentPositions → p1ProbePositions → focus window → P2 full-book back-to-front (lastIndex downTo 0)`, with `onPositionsFailed` waking inference immediately on permanently failed fetches.
+4. **Dynamic probe engine, detached P2 job, and foreground diagnostic reuse**:
+   - `SourceEngineV9LocalInferenceEngine.kt`: waits for P1 pack on disk, freezes Phase 0 baseline snapshot, executes windows with `persistSnapshotOverride = false`, synthesizes bracket-extrapolated tail-rot `WRONG` marks, and saves `targetChapterIndexes = orderedTargetIndexes` on final dynamic-probe completion so subsequent app restarts hit `CACHE_HIT` in `0 ms`.
+   - `SourceEngineReaderContentProvider.kt`: launches detached P2 silent download on `v8BackgroundScope` using `CoroutineStart.LAZY`, dedicated `p2RequestScope`, and `invokeOnCompletion` cleanup; cancels cleanly on superseded epoch, `cancelV8ValidationForBook`, `CACHE_HIT`, or `CANCELLED`. Caches `v9ParagraphDiagnostics` per `(sourceBookKey, chapterIndex)` and reuses them in `runV9ChapterSurgicalRepair` (`MAIN` skips with 0 ONNX calls; `CIRCUIT_BROKEN` builds `V9RepairPlan` without re-analyzing primary polluted text).
+
+### 8.2 Unit Test & Release Build Verification
+
+Command: `./gradlew :source-engine:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --offline --max-workers=2` → **`BUILD SUCCESSFUL` in `2m 13s`**.
+
+| Suite / Artifact | Verified Result |
+| :--- | :--- |
+| `:source-engine:test` | **`438` tests, `0` failed, `16` skipped** (incl. 8 new `V9DynamicProbePlannerTest` cases + `cleanBaselineSnapshotOverrideStaysReadOnlyAndUnpersisted`) |
+| `:app:testDebugUnitTest` | **`1,674` tests, `0` failed, `1` skipped** (incl. 160-ch healthy early stop + P2 back-to-front full cache, 160-ch tail-rot `firstBad=110`, foreground `V9ParagraphDiagnostic` reuse with 0 duplicate `analyzeChapter` calls) |
+| `app-debug.apk` | `367,319,738` B (`350.30 MiB`), `0` BGE entries |
+| `app-release.apk` | `216,261,973` B (`206.24 MiB`, `+32,768` B vs Commit 1), `0` BGE entries |
+
+### 8.3 Live `2,477`-Chapter Dynamic Probe E2E on `b46093e6` (`PKR110`, `SM8750`)
+
+- **Setup**: installed updated `app-debug.apk` via `ai-app-bridge` (`Success` in `10s`), cleared only stale `source_engine_v8_marks` (bookshelf/settings/model cache preserved), launched `MainActivity` cold (`729 ms`).
+- **Book**: `《凡人修仙传》` (`忘语`, `文桑小说（优）@http://www.wensang.net`), `2,477` raw catalog chapters (`2,451` filtered story chapters).
+- **Execution Timeline (`10:24:41.163` → `10:25:58.040`, total `76.88 s`)**:
+  - **Phase 0 Baseline**: `8` anchors (`markable=0`), `confirmed=8`, `47,315 B`, `10,182 ms`.
+  - **Round 1 Radar**: `6` micro-windows (`1278..1279`, `1408..1409`, `1424..1425`, `2380..2381`, `2451..2452`, `2496..2497`) all `NORMAL / MAIN`; dense tail (`2537..2560`, `24` markable + `1` ctx) caught `2537` (`第十一卷 真仙降临 第两千四百二十三章 群强之陨`, `WRONG`, `style_mismatch`, `conf=0.9117`, `soup=0.0053`), `2538..2560` all `NORMAL / MAIN`.
+  - **Strategy B Binary Search + Local Sweep** (triggered because `2537` sat at the left edge of `tailDense`): `2517..2518` (`NORMAL`, `4,543 ms`), `2527..2528` (`NORMAL`, `4,610 ms`), `2529..2536` (`NORMAL`, `10,235 ms`).
+- **Verified Evidence**:
+  - **Total markable chapters evaluated**: **`48`** (`47 NORMAL`, `1 WRONG` at `2537`; `+8` baseline anchors = `56` scored out of `2,451` story chapters, **`~97.3%` compute reduction** vs full sequential scan).
+  - **Read-only baseline isolation confirmed on device**: persisted `.nv9m` snapshot stayed at exact Phase 0 baseline size **`47,315 B`** (`files/source_engine_book_memory_v9/293743258b7f...nv9m`), while individual probe windows transiently reported `48,418–53,018 B` without overwriting disk.
+  - **Mark cache persistence**: `source_engine_v8_marks/0cdf07a8996296ede8c35cd68bf0cce3.json` (`232,114 B`, `schemaVersion=43`, `targetChapterIndexes.size = 2,451` for `0 ms` restart `CACHE_HIT`).
+  - **P2 local disk cache**: `28,352 KB` (`~27.7 MiB`) present under `source_engine_shelf_d1dc341a7123651a`.
+  - **Stability & memory**: `TOTAL PSS = 619,817 KB` (`605.3 MiB`), `SWAP PSS = 43 KB`, `logcat -d -b crash` **empty** (`0` crashes).
+

@@ -2092,4 +2092,86 @@ class V9CognitiveChapterValidatorTest {
         )
         assertTrue(coldBorderlineEval.observation.stylePasses)
     }
+
+    @Test
+    fun cleanBaselineSnapshotOverrideStaysReadOnlyAndUnpersisted() {
+        val store = InMemoryStore()
+        val mainStyle = unitVec(0)
+        val foreignStyle = unitVec(64)
+        val analyzer = FakeV9Analyzer { paragraphs, _, _ ->
+            val joined = paragraphs.joinToString("\n")
+            if (joined.contains("外书")) {
+                defaultAnalysis(
+                    paraCount = paragraphs.size,
+                    styleVec = foreignStyle,
+                    tttEmbed = foreignStyle,
+                    chapterClass = V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN,
+                    styleMatchLogit = -3.0f,
+                    rBook = 0.02f,
+                    rLocal = 0.05f
+                )
+            } else {
+                defaultAnalysis(
+                    paraCount = paragraphs.size,
+                    styleVec = mainStyle,
+                    tttEmbed = mainStyle,
+                    chapterClass = V9ChapterAnalysis.CHAPTER_CLASS_CLEAN_CONTIGUOUS,
+                    styleMatchLogit = 2.5f,
+                    rBook = 0.35f,
+                    rLocal = 0.45f
+                )
+            }
+        }
+        fun cleanBody(idx: Int): String = (1..6).joinToString("\n") { p ->
+            "林渊提着青钢剑沿着青云宗山道缓步前行，第${idx + 1}章第${p}段苏晴在石阶旁查看古老护山剑纹灵光与灵阵流转，松风阵阵吹过山谷显得格外宁静。"
+        }
+        fun foreignBody(idx: Int): String = (1..6).joinToString("\n") { p ->
+            "外书主角驾驶装甲机甲冲出空间站泊位，第${idx + 1}章第${p}段电磁脉冲枪与等离子主炮在星际战场上激烈交火，指挥官冷声下达跃迁撤离指令。"
+        }
+        val validator = V9CognitiveChapterValidator(analyzer = analyzer, memoryStore = store)
+        val baselineChapters = listOf(
+            V8ChapterInput(0, "第1章", cleanBody(0)),
+            V8ChapterInput(1, "第2章", cleanBody(1))
+        )
+        val baselineReq = V8SourceRunRequest(
+            title = "快照隔离测试",
+            author = "作者甲",
+            sourceKey = "源A@https://a.example",
+            chapters = baselineChapters,
+            markableChapterIndexes = emptySet(),
+            contextChapterIndexes = setOf(0, 1)
+        )
+        val baselineRes = validator.validateCognitive(
+            request = baselineReq,
+            initialSnapshotOverride = V9BookMemorySnapshot.empty(),
+            persistSnapshotOverride = true
+        )
+        val frozen = baselineRes.memorySnapshot.deepCopy()
+        val frozenBytesBefore = frozen.toBytes()
+        val persistedBefore = store.data.toMap()
+
+        val probeReq = V8SourceRunRequest(
+            title = "快照隔离测试",
+            author = "作者甲",
+            sourceKey = "源A@https://a.example",
+            chapters = listOf(
+                V8ChapterInput(50, "第51章", cleanBody(50)),
+                V8ChapterInput(51, "第52章", foreignBody(51))
+            ),
+            markableChapterIndexes = setOf(50, 51),
+            contextChapterIndexes = emptySet()
+        )
+        val probeRes = validator.validateCognitive(
+            request = probeReq,
+            initialSnapshotOverride = frozen,
+            persistSnapshotOverride = false
+        )
+        assertEquals(V8ChapterMarkState.NORMAL, probeRes.runResult.marks.first { it.chapterIndex == 50 }.state)
+        assertEquals(V8ChapterMarkState.WRONG, probeRes.runResult.marks.first { it.chapterIndex == 51 }.state)
+        assertTrue(
+            "Caller's frozen snapshot must remain byte-for-byte unchanged",
+            frozenBytesBefore.contentEquals(frozen.toBytes())
+        )
+        assertEquals("persistSnapshotOverride=false must not touch memoryStore", persistedBefore, store.data)
+    }
 }

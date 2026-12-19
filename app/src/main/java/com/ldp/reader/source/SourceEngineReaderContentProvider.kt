@@ -49,8 +49,13 @@ import com.ldp.reader.sourceengine.content.v9.V9BookMemoryStore
 import com.ldp.reader.sourceengine.content.v9.V9BranchState
 import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalysis
 import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalyzer
+import com.ldp.reader.sourceengine.content.v9.V9ChapterDescriptor
 import com.ldp.reader.sourceengine.content.v9.V9CognitiveChapterValidator
+import com.ldp.reader.sourceengine.content.v9.V9CognitiveRunResult
 import com.ldp.reader.sourceengine.content.v9.V9CrossSourceVerifier
+import com.ldp.reader.sourceengine.content.v9.V9DynamicProbePlanner
+import com.ldp.reader.sourceengine.content.v9.V9ModelThresholds
+import com.ldp.reader.sourceengine.content.v9.V9ParagraphDiagnostic
 import com.ldp.reader.sourceengine.content.v9.V9RepairAction
 import com.ldp.reader.sourceengine.content.v9.V9SeamVerification
 import com.ldp.reader.sourceengine.content.v9.V9StitchResult
@@ -243,6 +248,10 @@ class SourceEngineReaderContentProvider internal constructor(
     private val v8MaintenanceStarted = AtomicBoolean(false)
     private var v8MaintenanceJob: Job? = null
     private val v8ChapterMarks = Collections.synchronizedMap(mutableMapOf<String, Map<Int, V8ChapterMarkResult>>())
+    private val v9ParagraphDiagnostics = ConcurrentHashMap<String, ConcurrentHashMap<Int, V9ParagraphDiagnostic>>()
+    private val activeP2DownloadJobsByBook = ConcurrentHashMap<String, Job>()
+    @Volatile
+    private var cachedV9Thresholds: V9ModelThresholds? = null
     private val v8SharedProbeLock = Any()
     private val v8SharedProbeCache = object : LinkedHashMap<String, V8CachedProbeEntry>(256, 0.75f, true) {}
     private var v8SharedProbeChars = 0
@@ -291,7 +300,8 @@ class SourceEngineReaderContentProvider internal constructor(
             runV9Validator = ::runV9ValidatorForDecoupledInference,
             v9MemoryStoreProvider = ::resolvedV9MemoryStore,
             v8MarkCacheProvider = { v8MarkCache },
-            inferenceSemaphore = v8ValidationSemaphore
+            inferenceSemaphore = v8ValidationSemaphore,
+            runV9CognitiveValidator = ::runV9CognitiveValidatorForDecoupledInference
         )
     }
 
@@ -8421,8 +8431,29 @@ class SourceEngineReaderContentProvider internal constructor(
         val wakeChannel = Channel<Unit>(Channel.CONFLATED)
         val downloadDone = AtomicBoolean(false)
         val sourceKey = sourceLabel(resolved.book)
+        val bookKey = sourceBookKey(resolved.book)
         val memorySourceKey = v9MemorySourceKey(resolved.book)
         val diagnosticSink = V8DiagnosticSink { line -> traceV8Diagnostic(resolved, line) }
+        val initialFocusIndex = resolveReadingFocusChapterIndex(focusKeys)
+        val useDynamicProbe = V9DynamicProbePlanner.shouldUseDynamicProbe(storyChapters.size)
+        val p1ProbePositions = if (useDynamicProbe) {
+            val descriptors = storyChapters.mapIndexed { pos, ch ->
+                V9ChapterDescriptor(position = pos, chapterIndex = ch.index, title = ch.name)
+            }
+            val focusPos = if (initialFocusIndex >= 0) {
+                storyChapters.indexOfFirst { it.index == initialFocusIndex }
+                    .takeIf { it >= 0 }
+                    ?: initialFocusIndex.takeIf { it in storyChapters.indices }
+            } else {
+                null
+            }
+            V9DynamicProbePlanner(descriptors, focusPosition = focusPos).initialP1RequiredPositions()
+        } else {
+            emptyList()
+        }
+        val urgentLock = Any()
+        val urgentPositions = LinkedHashSet<Int>()
+        val failedPositions = Collections.synchronizedSet(HashSet<Int>())
 
         AiBridgeTrace.event(
             "source_catalog_v8_epoch_running",
@@ -8431,33 +8462,57 @@ class SourceEngineReaderContentProvider internal constructor(
                 "trigger" to reason,
                 "source" to sourceKey,
                 "chapters" to storyChapters.size,
+                "dynamicProbe" to useDynamicProbe,
+                "p1Size" to p1ProbePositions.size,
                 "maxConcurrent" to V8_VALIDATION_MAX_CONCURRENT_EPOCHS,
                 "scope" to "v9_decoupled_local_cache",
-                "strategy" to "decoupled_download_then_local_v9",
+                "strategy" to if (useDynamicProbe) "dynamic_probe_p1_p2_full_cache" else "decoupled_download_then_local_v9",
                 "networkPriority" to SourceRequestPriority.BACKGROUND.name.lowercase()
             )
         )
 
         registerLocalInferenceWakeChannel(focusKeys, wakeChannel)
         try {
-            coroutineScope {
-                val downloadJob = launch {
+            if (useDynamicProbe) {
+                // Cancel any previous detached P2 silent download for the same book before starting a new epoch.
+                activeP2DownloadJobsByBook.remove(bookKey)?.cancel(CancellationException("superseded_v9_p2_download"))
+                val p2RequestScope = newSourceRequestScope(
+                    operation = "v9-p2-download",
+                    key = resolved.detail.name,
+                    parent = null,
+                    priority = SourceRequestPriority.BACKGROUND
+                )
+                val downloadJob = v8BackgroundScope.launch(start = CoroutineStart.LAZY) {
                     try {
-                        withContext(sourceRequestContext(v8RequestScope)) {
+                        withContext(sourceRequestContext(p2RequestScope)) {
                             localChapterDownloader.downloadBookChapters(
                                 resolved = resolved,
                                 storyChapters = storyChapters,
                                 cacheBookIds = cacheBookIds,
                                 focusChapterIndexProvider = { resolveReadingFocusChapterIndex(focusKeys) },
-                                onChaptersAvailableOnDisk = { wakeChannel.trySend(Unit) }
+                                onChaptersAvailableOnDisk = { wakeChannel.trySend(Unit) },
+                                p1ProbePositions = p1ProbePositions,
+                                urgentPositionsProvider = {
+                                    synchronized(urgentLock) { urgentPositions.toList() }
+                                },
+                                onPositionsFailed = { failed ->
+                                    failedPositions.addAll(failed)
+                                }
                             )
                         }
                     } finally {
+                        cancelSourceRequests(p2RequestScope)
                         downloadDone.set(true)
                         wakeChannel.trySend(Unit)
                         wakeChannel.close()
                     }
                 }
+                activeP2DownloadJobsByBook[bookKey] = downloadJob
+                downloadJob.invokeOnCompletion {
+                    activeP2DownloadJobsByBook.remove(bookKey, downloadJob)
+                }
+                downloadJob.start()
+
                 val summary = try {
                     runLocalCacheOnlyV9InferenceInternal(
                         waterfall = waterfall,
@@ -8473,7 +8528,12 @@ class SourceEngineReaderContentProvider internal constructor(
                         wakeChannel = wakeChannel,
                         downloadDone = downloadDone,
                         reason = reason,
-                        diagnosticSink = diagnosticSink
+                        diagnosticSink = diagnosticSink,
+                        focusChapterIndex = initialFocusIndex,
+                        requestPriorityDownload = { missing ->
+                            synchronized(urgentLock) { urgentPositions.addAll(missing) }
+                        },
+                        failedDownloadPositionsProvider = { failedPositions.toSet() }
                     )
                 } catch (t: Throwable) {
                     if (downloadJob.isActive) {
@@ -8488,12 +8548,65 @@ class SourceEngineReaderContentProvider internal constructor(
                         downloadJob.cancel()
                     }
                 }
-                downloadJob.join()
+                // For COMPLETED long books, leave P2 full-book silent cache running in v8BackgroundScope.
+            } else {
+                coroutineScope {
+                    val downloadJob = launch {
+                        try {
+                            withContext(sourceRequestContext(v8RequestScope)) {
+                                localChapterDownloader.downloadBookChapters(
+                                    resolved = resolved,
+                                    storyChapters = storyChapters,
+                                    cacheBookIds = cacheBookIds,
+                                    focusChapterIndexProvider = { resolveReadingFocusChapterIndex(focusKeys) },
+                                    onChaptersAvailableOnDisk = { wakeChannel.trySend(Unit) }
+                                )
+                            }
+                        } finally {
+                            downloadDone.set(true)
+                            wakeChannel.trySend(Unit)
+                            wakeChannel.close()
+                        }
+                    }
+                    val summary = try {
+                        runLocalCacheOnlyV9InferenceInternal(
+                            waterfall = waterfall,
+                            resolved = resolved,
+                            storyChapters = storyChapters,
+                            cacheBookIds = cacheBookIds,
+                            cacheIdentity = cacheIdentity,
+                            validationKey = validationKey,
+                            trackerKey = trackerKey,
+                            validationJob = validationJob,
+                            sourceKey = sourceKey,
+                            memorySourceKey = memorySourceKey,
+                            wakeChannel = wakeChannel,
+                            downloadDone = downloadDone,
+                            reason = reason,
+                            diagnosticSink = diagnosticSink
+                        )
+                    } catch (t: Throwable) {
+                        if (downloadJob.isActive) {
+                            downloadJob.cancel()
+                        }
+                        throw t
+                    }
+                    if (summary.phase == SourceEngineV8ScanPhase.CACHE_HIT ||
+                        summary.phase == SourceEngineV8ScanPhase.CANCELLED
+                    ) {
+                        if (downloadJob.isActive) {
+                            downloadJob.cancel()
+                        }
+                    }
+                    downloadJob.join()
+                }
             }
         } finally {
-            downloadDone.set(true)
             unregisterLocalInferenceWakeChannel(focusKeys, wakeChannel)
-            wakeChannel.close()
+            if (!useDynamicProbe) {
+                downloadDone.set(true)
+                wakeChannel.close()
+            }
         }
     }
 
@@ -8543,8 +8656,12 @@ class SourceEngineReaderContentProvider internal constructor(
         wakeChannel: ReceiveChannel<Unit>,
         downloadDone: AtomicBoolean,
         reason: String,
-        diagnosticSink: V8DiagnosticSink
+        diagnosticSink: V8DiagnosticSink,
+        focusChapterIndex: Int = -1,
+        requestPriorityDownload: (Collection<Int>) -> Unit = {},
+        failedDownloadPositionsProvider: () -> Set<Int> = { emptySet() }
     ): SourceEngineV9LocalInferenceEngine.InferenceSummary {
+        val bookKey = sourceBookKey(resolved.book)
         return v9LocalInferenceEngine.inferFromLocalCache(
             resolved = resolved,
             storyChapters = storyChapters,
@@ -8554,6 +8671,16 @@ class SourceEngineReaderContentProvider internal constructor(
             memorySourceKey = memorySourceKey,
             wakeChannel = wakeChannel,
             downloadDone = downloadDone,
+            focusChapterIndex = focusChapterIndex,
+            requestPriorityDownload = requestPriorityDownload,
+            failedDownloadPositionsProvider = failedDownloadPositionsProvider,
+            onDiagnosticsUpdated = { updated ->
+                if (updated.isNotEmpty()) {
+                    v9ParagraphDiagnostics
+                        .computeIfAbsent(bookKey) { ConcurrentHashMap() }
+                        .putAll(updated)
+                }
+            },
             onMarksUpdated = { marks, coveredIndexes ->
                 val hasDecisive = marks.any { it.state != V8ChapterMarkState.INCONCLUSIVE }
                 if (hasDecisive) {
@@ -8718,25 +8845,63 @@ class SourceEngineReaderContentProvider internal constructor(
     }
 
     private fun runV9ValidatorForDecoupledInference(request: V8SourceRunRequest): V8SourceRunResult {
+        return runV9CognitiveValidatorForDecoupledInference(request, null, null).runResult
+    }
+
+    private fun runV9CognitiveValidatorForDecoupledInference(
+        request: V8SourceRunRequest,
+        initialSnapshotOverride: V9BookMemorySnapshot? = null,
+        persistSnapshotOverride: Boolean? = null
+    ): V9CognitiveRunResult {
         v9Validator?.let { customV9Validator ->
-            return customV9Validator(request)
+            val runResult = customV9Validator(request)
+            val memKey = V9CognitiveChapterValidator.buildBookMemoryKey(
+                sourceKey = request.memorySourceKey?.takeIf { it.isNotBlank() } ?: request.sourceKey,
+                title = request.title,
+                author = request.author
+            )
+            val snapshot = initialSnapshotOverride?.deepCopy()
+                ?: runCatching { resolvedV9MemoryStore()?.load(memKey) }.getOrNull()
+                ?: V9BookMemorySnapshot.empty()
+            return V9CognitiveRunResult(
+                runResult = runResult,
+                diagnosticsByChapterIndex = emptyMap(),
+                memorySnapshot = snapshot
+            )
         }
         if (v8Validator !== DEFAULT_V8_VALIDATOR) {
-            return v8Validator(request)
+            return V9CognitiveRunResult(
+                runResult = v8Validator(request),
+                diagnosticsByChapterIndex = emptyMap(),
+                memorySnapshot = V9BookMemorySnapshot.empty()
+            )
         }
         if (SourceEngineV8BgeModelProvider.isV9ModelBundled()) {
-            return SourceEngineV8BgeModelProvider.useCognitiveValidatorRequest(request)
+            return SourceEngineV8BgeModelProvider.useCognitiveValidatorRun(
+                request = request,
+                initialSnapshotOverride = initialSnapshotOverride,
+                persistSnapshotOverride = persistSnapshotOverride
+            )
         }
         if (v9AnalyzerProvider != null) {
             val analyzerResult = withV9Analyzer { analyzer ->
+                cachedV9Thresholds = analyzer.thresholds
                 V9CognitiveChapterValidator(
                     analyzer = analyzer,
                     memoryStore = resolvedV9MemoryStore()
-                ).validate(request)
+                ).validateCognitive(
+                    request = request,
+                    initialSnapshotOverride = initialSnapshotOverride,
+                    persistSnapshotOverride = persistSnapshotOverride
+                )
             }
             if (analyzerResult != null) return analyzerResult
         }
-        return v8Validator(request)
+        return V9CognitiveRunResult(
+            runResult = v8Validator(request),
+            diagnosticsByChapterIndex = emptyMap(),
+            memorySnapshot = V9BookMemorySnapshot.empty()
+        )
     }
 
     private fun resolveChapterCacheBookIds(
@@ -11794,7 +11959,11 @@ class SourceEngineReaderContentProvider internal constructor(
         }.getOrNull()
         val sourceBookKeys = linkedSetOf<String>()
         route?.let { payload ->
-            sourceBookKeys += SourceEngineBookRoute.sourceBookKey(payload)
+            val key = SourceEngineBookRoute.sourceBookKey(payload)
+            sourceBookKeys += key
+            activeP2DownloadJobsByBook.remove(key)?.cancel(
+                CancellationException("cancelV8ValidationForBook:$reason")
+            )
         }
         return v8ValidationTracker.cancelBook(
             sourceBookKeys = sourceBookKeys,
@@ -12365,10 +12534,18 @@ class SourceEngineReaderContentProvider internal constructor(
     private fun <R> withV9Analyzer(block: (V9ChapterAnalyzer) -> R): R? {
         val provider = v9AnalyzerProvider
         if (provider != null) {
-            return provider.invoke { analyzer -> block(analyzer) } as R?
+            return provider.invoke { analyzer ->
+                cachedV9Thresholds = analyzer.thresholds
+                block(analyzer)
+            } as R?
         }
         if (!SourceEngineV8BgeModelProvider.isV9ModelBundled()) return null
-        return runCatching { SourceEngineV8BgeModelProvider.useChapterAnalyzer(block) }.getOrNull()
+        return runCatching {
+            SourceEngineV8BgeModelProvider.useChapterAnalyzer { analyzer ->
+                cachedV9Thresholds = analyzer.thresholds
+                block(analyzer)
+            }
+        }.getOrNull()
     }
 
     private fun resolvedV9MemoryStore(): V9BookMemoryStore? {
@@ -12429,6 +12606,134 @@ class SourceEngineReaderContentProvider internal constructor(
             currentBookChapter = bookChapter,
             targetChapterIndex = chapter.index - 1
         )?.takeLast(V9CognitiveChapterValidator.DEFAULT_CONTEXT_SNIPPET_CHARS)
+
+        val cachedDiag = v9ParagraphDiagnostics[sourceBookKey(chapter.book)]?.get(chapter.index)
+            ?.takeIf { it.paraContamProbs.size == paragraphs.size }
+        if (cachedDiag != null) {
+            if (!forceHiddenRepair && cachedDiag.branchState != V9BranchState.CIRCUIT_BROKEN) {
+                AiBridgeTrace.event(
+                    "source_v9_foreground_repair_diag_reused",
+                    bookTitle,
+                    AiBridgeTrace.fields(
+                        "chapter" to chapter.index,
+                        "branch" to cachedDiag.branchState.name,
+                        "action" to "skip_clean"
+                    )
+                )
+                return null
+            }
+            if (cachedDiag.branchState == V9BranchState.CIRCUIT_BROKEN) {
+                val v9Thresholds = cachedV9Thresholds ?: withV9Analyzer { it.thresholds } ?: V9ModelThresholds()
+                val hasContamRun = V9CognitiveChapterValidator.maxContiguousContamRun(
+                    cachedDiag.paraContamProbs,
+                    v9Thresholds.paraContamThreshold
+                ) >= maxOf(2, paragraphs.size / 4)
+                val effectiveParaContamProbs = if (cachedDiag.cutParaIndex != null || hasContamRun) {
+                    cachedDiag.paraContamProbs
+                } else {
+                    FloatArray(paragraphs.size)
+                }
+                val stitcher = V9SurgicalChapterStitcher(V9StitcherConfig.fromThresholds(v9Thresholds))
+                val repairPlan = stitcher.planRepair(
+                    paragraphs = paragraphs,
+                    paraContamProbs = effectiveParaContamProbs,
+                    cutParaIndex = cachedDiag.cutParaIndex,
+                    soupIndex = cachedDiag.soupProb,
+                    chapterState = V9BranchState.CIRCUIT_BROKEN
+                )
+                AiBridgeTrace.event(
+                    "source_v9_foreground_repair_diag_reused",
+                    bookTitle,
+                    AiBridgeTrace.fields(
+                        "chapter" to chapter.index,
+                        "branch" to cachedDiag.branchState.name,
+                        "action" to repairPlan.action.name,
+                        "cut" to cachedDiag.cutParaIndex
+                    )
+                )
+                if (repairPlan.action == V9RepairAction.NONE) {
+                    return null
+                }
+                val prefixEnd = repairPlan.healthyPrefixEndPara
+                val healthyPrefixText = if (
+                    repairPlan.action == V9RepairAction.SUFFIX_GRAFT &&
+                    prefixEnd != null &&
+                    prefixEnd in 3..paragraphs.size
+                ) {
+                    paragraphs.subList(0, prefixEnd).joinToString("\n")
+                } else {
+                    null
+                }
+                val hotReplaceListener = v9ChapterHotReplacedListener
+                val canProgressivelyStreamPrefix = enableV9ProgressivePrefixDisplay &&
+                    hotReplaceListener != null &&
+                    bookChapter.sourceEngineCurrentReadRequest &&
+                    repairPlan.action == V9RepairAction.SUFFIX_GRAFT &&
+                    healthyPrefixText != null
+                if (canProgressivelyStreamPrefix) {
+                    val targetBookId = sourceBook.get_id()?.takeIf { it.isNotBlank() } ?: bookId
+                    v8BackgroundScope.launch {
+                        val asyncOutcome = executeV9AlternateStitch(
+                            stitcher = stitcher,
+                            paragraphs = paragraphs,
+                            repairPlan = repairPlan,
+                            chapter = chapter,
+                            sourceBook = sourceBook,
+                            bookChapter = bookChapter,
+                            memStyleIn = memStyleIn,
+                            memPlotIn = memPlotIn,
+                            prevTail = prevTail
+                        ) ?: return@launch
+                        val stitched = asyncOutcome.stitchResult.stitchedText ?: return@launch
+                        if (asyncOutcome.stitchResult.status == V9StitchStatus.SUFFIX_GRAFTED ||
+                            asyncOutcome.stitchResult.status == V9StitchStatus.REPLACED_WHOLE_CHAPTER
+                        ) {
+                            finalizeRepairedChapter(
+                                bookId = targetBookId,
+                                sourceBook = sourceBook,
+                                bookChapter = bookChapter,
+                                stitchedText = stitched,
+                                outcome = asyncOutcome,
+                                hotReplaceListener = hotReplaceListener
+                            )
+                        }
+                    }
+                    return V9SurgicalRepairOutcome(
+                        repaired = true,
+                        text = healthyPrefixText!!,
+                        progressivePrefix = true
+                    )
+                }
+                val syncOutcome = executeV9AlternateStitch(
+                    stitcher = stitcher,
+                    paragraphs = paragraphs,
+                    repairPlan = repairPlan,
+                    chapter = chapter,
+                    sourceBook = sourceBook,
+                    bookChapter = bookChapter,
+                    memStyleIn = memStyleIn,
+                    memPlotIn = memPlotIn,
+                    prevTail = prevTail
+                ) ?: return null
+                val stitched = syncOutcome.stitchResult.stitchedText
+                return if ((syncOutcome.stitchResult.status == V9StitchStatus.SUFFIX_GRAFTED ||
+                        syncOutcome.stitchResult.status == V9StitchStatus.REPLACED_WHOLE_CHAPTER) &&
+                    stitched != null
+                ) {
+                    finalizeRepairedChapter(
+                        bookId = bookId,
+                        sourceBook = sourceBook,
+                        bookChapter = bookChapter,
+                        stitchedText = stitched,
+                        outcome = syncOutcome,
+                        hotReplaceListener = null
+                    )
+                    V9SurgicalRepairOutcome(repaired = true, text = stitched, progressivePrefix = false)
+                } else {
+                    null
+                }
+            }
+        }
 
         val inspection = withV9Analyzer { analyzer ->
             val analysis = analyzer.analyzeChapter(
