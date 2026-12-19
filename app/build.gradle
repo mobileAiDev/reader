@@ -229,3 +229,54 @@ dependencies {
 //    releaseImplementation "io.github.didi.dokit:dokitx-no-op:${do_kit}"
 
 }
+
+def verifyV9ModelAsset = tasks.register('verifyV9ModelAsset') {
+    group = 'verification'
+    description = 'Verifies externalized V9 ONNX model asset against model_manifest.json (auto-fetches when online).'
+    doLast {
+        def assetDir = file('src/main/assets/novel-guard-v9-onnx')
+        def manifestFile = new File(assetDir, 'model_manifest.json')
+        if (!manifestFile.isFile()) {
+            throw new GradleException("Missing V9 model manifest: ${manifestFile}")
+        }
+        def manifest = new groovy.json.JsonSlurper().parse(manifestFile)
+        def modelFile = new File(assetDir, manifest.fileName as String)
+        def expectedSize = (manifest.sizeBytes as Number).longValue()
+        def expectedSha = (manifest.sha256 as String).trim().toLowerCase()
+        def computeSha256 = { File f ->
+            def md = java.security.MessageDigest.getInstance('SHA-256')
+            f.withInputStream { is ->
+                byte[] buf = new byte[1024 * 1024]
+                int n
+                while ((n = is.read(buf)) > 0) {
+                    md.update(buf, 0, n)
+                }
+            }
+            md.digest().encodeHex().toString()
+        }
+        def matchesManifest = { ->
+            modelFile.isFile() && modelFile.length() == expectedSize && computeSha256(modelFile) == expectedSha
+        }
+        if (!matchesManifest()) {
+            if (gradle.startParameter.offline) {
+                throw new GradleException(
+                    "V9 model asset missing or checksum mismatch (${modelFile}). Run ./scripts/fetch_v9_model.sh online before building offline."
+                )
+            }
+            def fetchScript = rootProject.file('scripts/fetch_v9_model.sh')
+            logger.lifecycle("Fetching V9 model asset via ${fetchScript}...")
+            def proc = ['bash', fetchScript.absolutePath].execute(null, rootProject.projectDir)
+            proc.waitForProcessOutput(System.out, System.err)
+            if (proc.exitValue() != 0 || !matchesManifest()) {
+                throw new GradleException(
+                    "Failed to fetch/verify V9 model asset (${modelFile}). Run ./scripts/fetch_v9_model.sh manually."
+                )
+            }
+        }
+        logger.lifecycle("Verified V9 model asset: ${modelFile.name} (${expectedSize} bytes, sha256=${expectedSha.take(12)}...)")
+    }
+}
+
+tasks.matching { it.name == 'mergeDebugAssets' || it.name == 'mergeReleaseAssets' }.configureEach {
+    dependsOn(verifyV9ModelAsset)
+}

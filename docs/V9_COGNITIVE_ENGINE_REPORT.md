@@ -152,6 +152,8 @@ All tiers stay well below the `1,200 MB` 8 GB-phone safety ceiling (peak PSS `74
 
 `unzip -l` verified both `app-debug.apk` and `app-release.apk` contain zero `bge-small-zh-v1.5-onnx` files and only `assets/novel-guard-v9-onnx/{model_quantized.onnx, config.json, vocab.txt}`.
 
+> **Externalized Model Hosting (Plan A)**: To keep the Git history lightweight and under GitHub's 100 MiB file limit, `app/src/main/assets/novel-guard-v9-onnx/model_quantized.onnx` (`183,224,187` bytes / `174.74 MiB`, SHA-256 `9d485921622334637d95f5c1b808740015674b51dfded249b51631c44515302c`) is `.gitignore`d and hosted on GitHub Release tag `v9-model-v3-stage2c-early-l1011` (`mobileAiDev/reader`). Metadata lives in `model_manifest.json`; run `./scripts/fetch_v9_model.sh` to download and verify locally (Gradle `:app:verifyV9ModelAsset` checks SHA-256 before `mergeDebugAssets` / `mergeReleaseAssets` and auto-fetches when online).
+
 ---
 
 ## 7. Known Limitations & Next Phase (Commit 2)

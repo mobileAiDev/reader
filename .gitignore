@@ -83,3 +83,7 @@ app/libs/
 **/__pycache__/
 *.pyc
 
+# Externalized V9 ONNX weights (hosted via GitHub Release; fetch with scripts/fetch_v9_model.sh)
+/app/src/main/assets/novel-guard-v9-onnx/model_quantized.onnx
+/app/src/main/assets/novel-guard-v9-onnx/model_quantized.onnx_data
+

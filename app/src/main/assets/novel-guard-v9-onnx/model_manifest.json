@@ -1,0 +1,9 @@
+{
+  "bundleStamp": "novel-guard-v9-v3-stage2c-early-l1011",
+  "fileName": "model_quantized.onnx",
+  "sizeBytes": 183224187,
+  "sha256": "9d485921622334637d95f5c1b808740015674b51dfded249b51631c44515302c",
+  "repo": "mobileAiDev/reader",
+  "releaseTag": "v9-model-v3-stage2c-early-l1011",
+  "downloadUrl": "https://github.com/mobileAiDev/reader/releases/download/v9-model-v3-stage2c-early-l1011/model_quantized.onnx"
+}
