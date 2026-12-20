@@ -25,7 +25,8 @@ object BookContentProviderRouter {
     private val backendProvider = BackendReaderContentProvider()
     private val sourceEngineProvider = SourceEngineReaderContentProvider(
         v9ChapterHotReplacedListener = ::dispatchChapterHotReplaced,
-        enableV9ProgressivePrefixDisplay = true
+        enableV9ProgressivePrefixDisplay = true,
+        v8MaintenanceLifecycleListener = SourceEngineMaintenanceService.lifecycleListener
     )
 
     fun addChapterHotReplaceListener(listener: (SourceChapterHotReplaceEvent) -> Unit) {

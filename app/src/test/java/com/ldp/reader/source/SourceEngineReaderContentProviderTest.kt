@@ -10265,7 +10265,7 @@ class SourceEngineReaderContentProviderTest {
 
     @Test
     fun concurrentLightAndFullCatalogValidationCoalesceAnchorFetchesAndReportSchema42() = runBlocking {
-        assertEquals(43, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+        assertEquals(45, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
         val baseUrl = "https://coalesce-v8.example"
         val title = "并发去重测试书"
         val author = "测试作者"

@@ -2,6 +2,7 @@ package com.ldp.reader.sourceengine.content.v9
 
 import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
+import com.ldp.reader.sourceengine.content.v8.V8ChapterQualityType
 import kotlin.math.max
 import kotlin.math.min
 
@@ -25,6 +26,7 @@ enum class V9ProbeStage {
     EXPAND_BACK_JUMP,
     EXPAND_BINARY_SEARCH,
     EXPAND_LOCAL_SWEEP,
+    EXPAND_TAIL_GAP_SWEEP,
     EXPAND_INTERIOR_LEFT,
     EXPAND_INTERIOR_RIGHT
 }
@@ -50,7 +52,8 @@ data class V9DynamicProbeConfig(
     val interiorExpandFollowupStep: Int = 16,
     val interiorExpandMaxPerSide: Int = 32,
     val maxTitleAnomalyWindows: Int = 2,
-    val maxEvaluatedChapters: Int = 140,
+    val maxEvaluatedChapters: Int = 240,
+    val tailRotSweepWindow: Int = 160,
     val maxBracketExtrapolationGap: Int = 120,
     val backJumpInitialStep: Int = 80,
     val backJumpMaxStep: Int = 640
@@ -64,6 +67,7 @@ data class V9DynamicProbeConfig(
         require(binarySearchStopSpan >= 2) { "binarySearchStopSpan must be >= 2" }
         require(interiorCleanStopRun >= 1) { "interiorCleanStopRun must be >= 1" }
         require(maxEvaluatedChapters >= 16) { "maxEvaluatedChapters must be >= 16" }
+        require(tailRotSweepWindow >= 0) { "tailRotSweepWindow must be >= 0" }
         require(maxBracketExtrapolationGap >= 0) { "maxBracketExtrapolationGap must be >= 0" }
         require(backJumpInitialStep >= 1) { "backJumpInitialStep must be >= 1" }
         require(backJumpMaxStep >= backJumpInitialStep) { "backJumpMaxStep must be >= backJumpInitialStep" }
@@ -139,6 +143,7 @@ class V9DynamicProbePlanner(
 
     private val outcomes = HashMap<Int, OutcomeKind>()
     private val recordedMarkStates = HashMap<Int, V8ChapterMarkState>()
+    private val unavailablePositions = HashSet<Int>()
     private val seenPositions = LinkedHashSet<Int>()
     private val triggeredStrategies = LinkedHashSet<V9ProbeStrategy>()
 
@@ -148,9 +153,13 @@ class V9DynamicProbePlanner(
     private var done = false
     private var capHit = false
 
-    // Strategy A state (interior tail rot cushion).
+    // Strategy A state (interior tail rot cushion + honest tail-gap sweep).
     private var tailCushionDispatched = false
     private var tailCushionDone = false
+    private var tailCushionStartPos = 0
+    private var tailCushionEndExclusive = 0
+    private var tailGapSweepActive = false
+    private var tailGapSweepDone = false
 
     // Strategy B state (through-tail back-jump + binary search + local sweep).
     private var tailThroughActive = false
@@ -158,7 +167,7 @@ class V9DynamicProbePlanner(
     private var tailRotKnownCleanPos: Int? = null
     private var backJumpStep = config.backJumpInitialStep
     private var localSweepDone = false
-    private var activeBackJumpPos: Int? = null
+    private var activeBackJumpRange: Pair<Int, Int>? = null
     private var activeBinaryRange: Pair<Int, Int>? = null
     private var activeLocalSweepRange: IntRange? = null
 
@@ -212,18 +221,36 @@ class V9DynamicProbePlanner(
     fun recordOutcome(
         position: Int,
         markState: V8ChapterMarkState,
-        branchState: V9BranchState? = null
+        branchState: V9BranchState? = null,
+        qualityType: V8ChapterQualityType? = null
     ) {
         if (position !in chapters.indices) return
         seenPositions.add(position)
         recordedMarkStates[position] = markState
-        outcomes[position] = classifyOutcome(markState, branchState)
+        outcomes[position] = classifyOutcome(markState, branchState, qualityType)
     }
 
-    /** Records that a non-markable context chapter position was consumed during inference. */
+    /** Records that a position could not be read/downloaded so it is not retried or billed to the cap. */
+    fun markUnavailable(position: Int) {
+        if (position in chapters.indices) {
+            unavailablePositions.add(position)
+        }
+    }
+
+    /** Records that a non-markable context chapter position was actually read and consumed during inference. */
     fun recordContextPosition(position: Int) {
         if (position in chapters.indices) {
             seenPositions.add(position)
+        }
+    }
+
+    private fun refreshWindowContexts(windows: List<V9ProbeWindow>): List<V9ProbeWindow> {
+        return windows.mapNotNull { window ->
+            if (window.isBaseline) return@mapNotNull window
+            val markable = window.markablePositions.filter { it !in outcomes && it !in unavailablePositions }
+            if (markable.isEmpty()) return@mapNotNull null
+            val ctx = usableContextBefore(markable.first(), requireNonAlarm = true)
+            window.copy(contextPosition = ctx, markablePositions = markable)
         }
     }
 
@@ -241,15 +268,12 @@ class V9DynamicProbePlanner(
 
         if (!baselineDispatched) {
             baselineDispatched = true
-            val window = baselineWindow()
-            seenPositions.addAll(window.allRequiredPositions)
-            return listOf(window)
+            return listOf(baselineWindow())
         }
 
         if (!round1Dispatched) {
             round1Dispatched = true
-            val capped = capWindows(round1Plan)
-            capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
+            val capped = capWindows(refreshWindowContexts(round1Plan))
             if (capped.isNotEmpty()) return capped
         }
 
@@ -257,10 +281,24 @@ class V9DynamicProbePlanner(
             val next = nextThroughTailWindows()
             if (next.isNotEmpty()) {
                 val capped = capWindows(next)
-                if (capped.isNotEmpty()) {
-                    capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                    return capped
-                }
+                if (capped.isNotEmpty()) return capped
+                done = true
+                return emptyList()
+            }
+            val gapNext = nextTailGapSweepWindows()
+            if (gapNext.isNotEmpty()) {
+                val capped = capWindows(gapNext)
+                if (capped.isNotEmpty()) return capped
+            }
+            done = true
+            return emptyList()
+        }
+
+        if (tailGapSweepActive) {
+            val gapNext = nextTailGapSweepWindows()
+            if (gapNext.isNotEmpty()) {
+                val capped = capWindows(gapNext)
+                if (capped.isNotEmpty()) return capped
             }
             done = true
             return emptyList()
@@ -268,16 +306,21 @@ class V9DynamicProbePlanner(
 
         if (tailCushionDispatched && !tailCushionDone) {
             tailCushionDone = true
-            val cushionStart = max(0, tailDenseStart - config.tailCushionSize)
-            val cushionAlarms = (cushionStart until tailDenseStart).filter { isAlarmPosition(it) }
+            val cushionAlarms = (tailCushionStartPos until tailCushionEndExclusive).filter { isAlarmPosition(it) }
             if (cushionAlarms.isNotEmpty()) {
                 activateThroughTailRot(cushionAlarms.min())
                 val next = nextThroughTailWindows()
-                val capped = capWindows(next)
-                if (capped.isNotEmpty()) {
-                    capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                    return capped
+                if (next.isNotEmpty()) {
+                    val capped = capWindows(next)
+                    if (capped.isNotEmpty()) return capped
+                    done = true
+                    return emptyList()
                 }
+            }
+            val gapNext = nextTailGapSweepWindows()
+            if (gapNext.isNotEmpty()) {
+                val capped = capWindows(gapNext)
+                if (capped.isNotEmpty()) return capped
             }
             done = true
             return emptyList()
@@ -286,15 +329,12 @@ class V9DynamicProbePlanner(
         if (sandwichActive) {
             val next = nextSandwichWindows()
             val capped = capWindows(next)
-            if (capped.isNotEmpty()) {
-                capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                return capped
-            }
+            if (capped.isNotEmpty()) return capped
             done = true
             return emptyList()
         }
 
-        // Inspect Round 1 (and Round 2 if dispatched) results for alarms.
+        // Inspect Round 1 (and Round 2 if dispatched) results for confirmed alarms.
         val tailAlarmPositions = (tailDenseStart until total).filter { isAlarmPosition(it) }
         val round2ExtendStart = max(0, tailDenseStart - config.round2TailExtendSize)
         val round2TailAlarms = if (round2Dispatched) {
@@ -324,45 +364,46 @@ class V9DynamicProbePlanner(
                 val seedBad = (outpostAlarms + earliestTailAlarm).min()
                 activateThroughTailRot(seedBad)
                 val next = nextThroughTailWindows()
-                val capped = capWindows(next)
-                if (capped.isNotEmpty()) {
-                    capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                    return capped
+                if (next.isNotEmpty()) {
+                    val capped = capWindows(next)
+                    if (capped.isNotEmpty()) return capped
+                    done = true
+                    return emptyList()
+                }
+                val gapNext = nextTailGapSweepWindows()
+                if (gapNext.isNotEmpty()) {
+                    val capped = capWindows(gapNext)
+                    if (capped.isNotEmpty()) return capped
                 }
                 done = true
                 return emptyList()
             }
 
-            // Strategy A: interior tail rot — left edge of dense tail block is clean.
+            // Strategy A: interior tail rot — inspect a short cushion strictly left of the active tail edge.
             triggeredStrategies.add(V9ProbeStrategy.INTERIOR_TAIL_ROT)
-            if (round2Dispatched) {
-                // Round 2 already scanned the 24 chapters preceding tailDenseStart; confirm directly.
-                done = true
-                return emptyList()
-            }
             tailCushionDispatched = true
-            val cushionStart = max(0, tailDenseStart - config.tailCushionSize)
-            val cushionPositions = (cushionStart until tailDenseStart).filter { it !in outcomes }
+            tailCushionEndExclusive = tailWindowLeftEdge
+            tailCushionStartPos = max(0, tailWindowLeftEdge - config.tailCushionSize)
+            val cushionPositions = (tailCushionStartPos until tailCushionEndExclusive)
+                .filter { it !in outcomes && it !in unavailablePositions }
             if (cushionPositions.isEmpty()) {
                 tailCushionDone = true
+                val gapNext = nextTailGapSweepWindows()
+                if (gapNext.isNotEmpty()) {
+                    val capped = capWindows(gapNext)
+                    if (capped.isNotEmpty()) return capped
+                }
                 done = true
                 return emptyList()
             }
-            val cushionCtx = if (cushionPositions.first() > 0 && !isAlarmPosition(cushionPositions.first() - 1)) {
-                cushionPositions.first() - 1
-            } else {
-                null
-            }
+            val cushionCtx = usableContextBefore(cushionPositions.first(), requireNonAlarm = true)
             val window = V9ProbeWindow(
                 stage = V9ProbeStage.EXPAND_TAIL_CUSHION,
                 contextPosition = cushionCtx,
                 markablePositions = cushionPositions
             )
             val capped = capWindows(listOf(window))
-            if (capped.isNotEmpty()) {
-                capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                return capped
-            }
+            if (capped.isNotEmpty()) return capped
             done = true
             return emptyList()
         }
@@ -372,60 +413,36 @@ class V9DynamicProbePlanner(
             activateSandwich(interiorAlarms)
             val next = nextSandwichWindows()
             val capped = capWindows(next)
-            if (capped.isNotEmpty()) {
-                capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                return capped
-            }
+            if (capped.isNotEmpty()) return capped
             done = true
             return emptyList()
         }
 
         if (!round2Dispatched && round2Plan.isNotEmpty()) {
             round2Dispatched = true
-            val capped = capWindows(round2Plan)
-            if (capped.isNotEmpty()) {
-                capped.forEach { seenPositions.addAll(it.allRequiredPositions) }
-                return capped
-            }
+            val capped = capWindows(refreshWindowContexts(round2Plan))
+            if (capped.isNotEmpty()) return capped
         }
 
         done = true
         return emptyList()
     }
 
-    /** Produces the final verification summary without extrapolating across any verified NORMAL. */
+    /** Produces the final summary strictly from actually evaluated chapters (never extrapolating unprobed gaps). */
     fun buildSummary(): V9ProbeSummary {
         val verifiedNormal = LinkedHashSet<Int>()
         val verifiedBad = LinkedHashSet<Int>()
         for (pos in 0 until total) {
             when {
                 outcomes[pos] == OutcomeKind.NORMAL -> verifiedNormal.add(pos)
-                isAlarmPosition(pos) -> verifiedBad.add(pos)
+                outcomes[pos] == OutcomeKind.HARD_BAD -> verifiedBad.add(pos)
             }
         }
 
-        val extrapolatedBad = LinkedHashSet<Int>()
-        if (V9ProbeStrategy.THROUGH_TAIL_ROT in triggeredStrategies && verifiedBad.isNotEmpty()) {
-            val sortedBad = verifiedBad.sorted()
-            for (i in 0 until sortedBad.lastIndex) {
-                val left = sortedBad[i]
-                val right = sortedBad[i + 1]
-                val gap = right - left - 1
-                if (gap in 1..config.maxBracketExtrapolationGap) {
-                    val hasNormalInside = ((left + 1) until right).any { it in verifiedNormal }
-                    if (!hasNormalInside) {
-                        for (pos in (left + 1) until right) {
-                            if (pos !in outcomes && pos !in verifiedNormal) {
-                                extrapolatedBad.add(pos)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        val allBad = (verifiedBad + extrapolatedBad).sorted()
-        val earlyStoppedHealthy = triggeredStrategies.isEmpty() && allBad.isEmpty()
+        // Unverified bracket extrapolation is disabled: on real devices it produced ~95% of all FPs
+        // (e.g. turning VIP previews and legitimate late arcs into hundreds of WRONG badges).
+        val extrapolatedBad = emptySet<Int>()
+        val earlyStoppedHealthy = triggeredStrategies.isEmpty() && verifiedBad.isEmpty()
         return V9ProbeSummary(
             evaluatedChapterCount = seenPositions.size,
             earlyStoppedHealthy = earlyStoppedHealthy,
@@ -433,7 +450,7 @@ class V9DynamicProbePlanner(
             verifiedNormalPositions = verifiedNormal,
             verifiedBadPositions = verifiedBad,
             extrapolatedBadPositions = extrapolatedBad,
-            firstBadPosition = allBad.firstOrNull(),
+            firstBadPosition = verifiedBad.minOrNull(),
             maxEvaluatedCapHit = capHit
         )
     }
@@ -454,29 +471,31 @@ class V9DynamicProbePlanner(
 
     private fun nextThroughTailWindows(): List<V9ProbeWindow> {
         // Absorb results from the previous step if any.
-        activeBackJumpPos?.let { jumpStart ->
-            activeBackJumpPos = null
-            val jumpAlarms = (jumpStart..min(total - 1, jumpStart + 1)).filter { isAlarmPosition(it) }
+        activeBackJumpRange?.let { (start, end) ->
+            activeBackJumpRange = null
+            val range = start..end
+            val jumpAlarms = range.filter { isAlarmPosition(it) }
+            val evaluated = range.filter { it in outcomes }
+            val allClean = evaluated.isNotEmpty() && evaluated.all { outcomes[it] == OutcomeKind.NORMAL }
             if (jumpAlarms.isNotEmpty()) {
                 val earliest = jumpAlarms.min()
                 tailRotKnownBadPos = min(tailRotKnownBadPos ?: earliest, earliest)
-            } else if ((jumpStart..min(total - 1, jumpStart + 1)).any { outcomes[it] == OutcomeKind.NORMAL }) {
-                val cleanRight = (jumpStart..min(total - 1, jumpStart + 1))
-                    .filter { outcomes[it] == OutcomeKind.NORMAL }
-                    .max()
+            } else if (allClean) {
+                val cleanRight = evaluated.max()
                 tailRotKnownCleanPos = max(tailRotKnownCleanPos ?: cleanRight, cleanRight)
             }
         }
         activeBinaryRange?.let { (start, end) ->
             activeBinaryRange = null
-            val alarms = (start..end).filter { isAlarmPosition(it) }
+            val range = start..end
+            val alarms = range.filter { isAlarmPosition(it) }
+            val evaluated = range.filter { it in outcomes }
+            val allClean = evaluated.isNotEmpty() && evaluated.all { outcomes[it] == OutcomeKind.NORMAL }
             if (alarms.isNotEmpty()) {
                 val earliest = alarms.min()
                 tailRotKnownBadPos = min(tailRotKnownBadPos ?: earliest, earliest)
-            } else if ((start..end).any { outcomes[it] == OutcomeKind.NORMAL }) {
-                val cleanRight = (start..end)
-                    .filter { outcomes[it] == OutcomeKind.NORMAL }
-                    .max()
+            } else if (allClean) {
+                val cleanRight = evaluated.max()
                 tailRotKnownCleanPos = max(tailRotKnownCleanPos ?: cleanRight, cleanRight)
             }
         }
@@ -515,11 +534,12 @@ class V9DynamicProbePlanner(
                 // Next jump crosses the known clean bound — switch straight to binary search.
                 backJumpStep = config.backJumpMaxStep + 1
             } else {
-                val markable = (target..min(total - 1, target + 1)).filter { it !in outcomes }
+                val markable = (target..min(total - 1, target + 1))
+                    .filter { it !in outcomes && it !in unavailablePositions }
                 backJumpStep = min(backJumpStep * 2, config.backJumpMaxStep + 1)
                 if (markable.isNotEmpty()) {
-                    val ctx = (markable.first() - 1).takeIf { it >= 0 && !isAlarmPosition(it) }
-                    activeBackJumpPos = markable.first()
+                    val ctx = usableContextBefore(markable.first(), requireNonAlarm = true)
+                    activeBackJumpRange = markable.first() to markable.last()
                     return listOf(
                         V9ProbeWindow(
                             stage = V9ProbeStage.EXPAND_BACK_JUMP,
@@ -537,7 +557,8 @@ class V9DynamicProbePlanner(
         // If back-jump hit 0 without finding any clean chapter, sweep a bounded prefix near 0.
         if (finalClean == null) {
             val sweepEnd = min(finalBad - 1, config.binarySearchStopSpan - 1)
-            val sweepPositions = (0..max(0, sweepEnd)).filter { it !in outcomes }
+            val sweepPositions = (0..max(0, sweepEnd))
+                .filter { it !in outcomes && it !in unavailablePositions }
             if (sweepPositions.isEmpty()) {
                 localSweepDone = true
                 return emptyList()
@@ -556,9 +577,11 @@ class V9DynamicProbePlanner(
         val span = finalBad - finalClean
         if (span > config.binarySearchStopSpan) {
             val mid = finalClean + (span / 2)
-            val rawMid = listOf(mid, mid + 1).filter { it in (finalClean + 1) until finalBad && it !in outcomes }
+            val rawMid = listOf(mid, mid + 1).filter {
+                it in (finalClean + 1) until finalBad && it !in outcomes && it !in unavailablePositions
+            }
             if (rawMid.isNotEmpty()) {
-                val ctx = (rawMid.first() - 1).takeIf { it >= 0 && !isAlarmPosition(it) }
+                val ctx = usableContextBefore(rawMid.first(), requireNonAlarm = true)
                 activeBinaryRange = rawMid.first() to rawMid.last()
                 return listOf(
                     V9ProbeWindow(
@@ -571,12 +594,13 @@ class V9DynamicProbePlanner(
         }
 
         // Phase B3: Local sequential sweep across the narrow bracket (finalClean + 1 .. finalBad - 1).
-        val sweepPositions = ((finalClean + 1) until finalBad).filter { it !in outcomes }
+        val sweepPositions = ((finalClean + 1) until finalBad)
+            .filter { it !in outcomes && it !in unavailablePositions }
         if (sweepPositions.isEmpty()) {
             localSweepDone = true
             return emptyList()
         }
-        val sweepCtx = (sweepPositions.first() - 1).takeIf { it >= 0 && !isAlarmPosition(it) }
+        val sweepCtx = usableContextBefore(sweepPositions.first(), requireNonAlarm = true)
         activeLocalSweepRange = sweepPositions.first()..sweepPositions.last()
         return listOf(
             V9ProbeWindow(
@@ -585,6 +609,50 @@ class V9DynamicProbePlanner(
                 markablePositions = sweepPositions
             )
         )
+    }
+
+    private fun nextTailGapSweepWindows(): List<V9ProbeWindow> {
+        // Without blind extrapolation, once tail rot is confirmed we honestly evaluate unprobed holes
+        // inside the tail-rot window (prioritizing the last tailRotSweepWindow chapters first) so
+        // consecutive wrong clusters have no unprobed gaps and scattered tail rot is caught.
+        if (tailGapSweepDone || config.tailRotSweepWindow <= 0) return emptyList()
+        tailGapSweepActive = true
+        val tailStart = max(0, total - config.tailRotSweepWindow)
+        var chunk = firstContiguousUnprobedChunk(tailStart until total, maxChunkSize = 32)
+        if (chunk.isEmpty() && tailThroughActive) {
+            val bracketStart = (tailRotKnownCleanPos ?: -1) + 1
+            if (bracketStart in 0 until tailStart) {
+                chunk = firstContiguousUnprobedChunk(bracketStart until tailStart, maxChunkSize = 32)
+            }
+        }
+        if (chunk.isEmpty()) {
+            tailGapSweepDone = true
+            return emptyList()
+        }
+        val ctx = usableContextBefore(chunk.first(), requireNonAlarm = true)
+        return listOf(
+            V9ProbeWindow(
+                stage = V9ProbeStage.EXPAND_TAIL_GAP_SWEEP,
+                contextPosition = ctx,
+                markablePositions = chunk
+            )
+        )
+    }
+
+    private fun firstContiguousUnprobedChunk(range: IntRange, maxChunkSize: Int): List<Int> {
+        val chunk = ArrayList<Int>(maxChunkSize)
+        var prev = -1
+        for (pos in range) {
+            if (pos in outcomes || pos in unavailablePositions) {
+                if (chunk.isNotEmpty()) break
+                continue
+            }
+            if (chunk.isNotEmpty() && pos != prev + 1) break
+            chunk.add(pos)
+            prev = pos
+            if (chunk.size >= maxChunkSize) break
+        }
+        return chunk
     }
 
     private fun shouldContinueBackJump(cleanPos: Int, badPos: Int): Boolean {
@@ -620,12 +688,12 @@ class V9DynamicProbePlanner(
             } else {
                 val start = max(0, sandwichLeftCursor - actualStep + 1)
                 val end = sandwichLeftCursor
-                val positions = (start..end).filter { it !in outcomes }
+                val positions = (start..end).filter { it !in outcomes && it !in unavailablePositions }
                 sandwichLeftCursor = start - 1
                 sandwichLeftSteps += 1
                 sandwichExpandedLeft += (end - start + 1)
                 if (positions.isNotEmpty()) {
-                    val ctx = (positions.first() - 1).takeIf { it >= 0 && !isAlarmPosition(it) }
+                    val ctx = usableContextBefore(positions.first(), requireNonAlarm = true)
                     windows.add(
                         V9ProbeWindow(
                             stage = V9ProbeStage.EXPAND_INTERIOR_LEFT,
@@ -652,13 +720,13 @@ class V9DynamicProbePlanner(
             } else {
                 val start = sandwichRightCursor
                 val end = min(total - 1, sandwichRightCursor + actualStep - 1)
-                val positions = (start..end).filter { it !in outcomes }
+                val positions = (start..end).filter { it !in outcomes && it !in unavailablePositions }
                 sandwichRightCursor = end + 1
                 sandwichRightSteps += 1
                 sandwichExpandedRight += (end - start + 1)
                 if (positions.isNotEmpty()) {
-                    // Never pass a known bad chapter as prevTail into right-side expansion.
-                    val ctx = (positions.first() - 1).takeIf { it >= 0 && !isAlarmPosition(it) }
+                    // Never pass a known bad or ordinal-discontinuous chapter as prevTail.
+                    val ctx = usableContextBefore(positions.first(), requireNonAlarm = true)
                     windows.add(
                         V9ProbeWindow(
                             stage = V9ProbeStage.EXPAND_INTERIOR_RIGHT,
@@ -745,11 +813,13 @@ class V9DynamicProbePlanner(
 
         val lastOpening = anchors.maxOrNull() ?: 0
         val safeStart = max(lastOpening + 1, (total * 0.05).toInt())
+        val tailReserve = config.tailDenseSize + config.round2TailExtendSize + 6
         val safeEnd = if (total - 300 > safeStart + 10) {
             min((total * 0.50).toInt(), total - 300)
         } else {
-            val tailReserve = config.tailDenseSize + config.round2TailExtendSize + 6
-            max(safeStart, min((total * 0.50).toInt(), total - tailReserve))
+            // Keep baseline anchors strictly in the early portion of medium books (80..315 chs)
+            // so a 50-150 ch bad tail cannot contaminate baseline memory.
+            max(safeStart, minOf((total * 0.25).toInt(), 80, max(safeStart, total - tailReserve)))
         }
 
         val remainingSlots = config.baselineMaxAnchors - anchors.size
@@ -777,7 +847,7 @@ class V9DynamicProbePlanner(
             val markable = (clampedStart until min(total, clampedStart + count))
                 .filter { it !in scheduled }
             if (markable.isEmpty()) return
-            val ctx = (markable.first() - 1).takeIf { it >= 0 }
+            val ctx = usableContextBefore(markable.first(), requireNonAlarm = false)
             scheduled.addAll(markable)
             windows.add(V9ProbeWindow(stage = stage, contextPosition = ctx, markablePositions = markable))
         }
@@ -809,7 +879,7 @@ class V9DynamicProbePlanner(
         // 5) Tail dense block [N - tailDenseSize .. N - 1] with single prevTail context chapter.
         val tailMarkable = (tailDenseStart until total).filter { it !in scheduled }
         if (tailMarkable.isNotEmpty()) {
-            val tailCtx = (tailMarkable.first() - 1).takeIf { it >= 0 }
+            val tailCtx = usableContextBefore(tailMarkable.first(), requireNonAlarm = false)
             scheduled.addAll(tailMarkable)
             windows.add(
                 V9ProbeWindow(
@@ -831,7 +901,7 @@ class V9DynamicProbePlanner(
             it !in baselinePositions && it !in round1Markables
         }
         if (markable.isEmpty()) return emptyList()
-        val ctx = (markable.first() - 1).takeIf { it >= 0 }
+        val ctx = usableContextBefore(markable.first(), requireNonAlarm = false)
         return listOf(
             V9ProbeWindow(
                 stage = V9ProbeStage.ROUND2_TAIL_EXTEND,
@@ -844,15 +914,32 @@ class V9DynamicProbePlanner(
     private fun detectTitleAnomalyPositions(): List<Int> {
         if (config.maxTitleAnomalyWindows <= 0 || total < 10) return emptyList()
         val baselineMax = baselinePositions.maxOrNull() ?: 0
+        val ordinals = chapters.map { normalizer.normalize(it.title).ordinal }
+        // Detect descending catalogs (e.g. yunqi.qq.com) so every chapter isn't flagged as a regression.
+        var ascSteps = 0
+        var descSteps = 0
+        var lastOrd: Int? = null
+        for (ord in ordinals) {
+            if (ord == null) continue
+            val prev = lastOrd
+            if (prev != null) {
+                when {
+                    ord > prev -> ascSteps += 1
+                    ord < prev -> descSteps += 1
+                }
+            }
+            lastOrd = ord
+        }
+        val descendingCatalog = descSteps > ascSteps && descSteps >= 5
         val candidates = ArrayList<Int>()
         var prevOrd: Int? = null
         for (pos in chapters.indices) {
-            val ord = normalizer.normalize(chapters[pos].title).ordinal ?: continue
+            val ord = ordinals[pos] ?: continue
             val previous = prevOrd
             if (previous != null) {
-                val isRegression = ord < previous
+                val isRegression = if (descendingCatalog) ord > previous else ord < previous
                 val isDuplicate = ord == previous
-                val isLargeJump = ord - previous > 5
+                val isLargeJump = if (descendingCatalog) previous - ord > 5 else ord - previous > 5
                 val inSafeMiddle = pos > baselineMax + 2 && pos + 1 < tailDenseStart
                 if ((isRegression || isDuplicate || isLargeJump) && inSafeMiddle) {
                     if (candidates.none { kotlin.math.abs(it - pos) < 16 }) {
@@ -908,29 +995,57 @@ class V9DynamicProbePlanner(
         return accepted
     }
 
-    private fun classifyOutcome(markState: V8ChapterMarkState, branchState: V9BranchState?): OutcomeKind {
+    private fun classifyOutcome(
+        markState: V8ChapterMarkState,
+        branchState: V9BranchState?,
+        qualityType: V8ChapterQualityType?
+    ): OutcomeKind {
         return when {
             markState == V8ChapterMarkState.WRONG || markState == V8ChapterMarkState.BAD_EXTRACTION -> {
                 OutcomeKind.HARD_BAD
             }
+            qualityType == V8ChapterQualityType.TOO_SHORT_UNCERTAIN ||
+                qualityType == V8ChapterQualityType.MIXED_EXTRACTION_UNCERTAIN ||
+                markState == V8ChapterMarkState.NON_STORY -> {
+                OutcomeKind.NEUTRAL
+            }
             markState == V8ChapterMarkState.INCONCLUSIVE || branchState == V9BranchState.SUSPENDED_BRANCH -> {
                 OutcomeKind.SOFT_SUSPICIOUS
             }
-            markState == V8ChapterMarkState.NON_STORY -> OutcomeKind.NEUTRAL
             else -> OutcomeKind.NORMAL
         }
     }
 
-    private fun isAlarmPosition(pos: Int): Boolean {
-        val kind = outcomes[pos] ?: return false
-        if (kind == OutcomeKind.HARD_BAD) return true
-        if (kind == OutcomeKind.SOFT_SUSPICIOUS) {
-            return outcomes[pos - 1] == OutcomeKind.SOFT_SUSPICIOUS ||
-                outcomes[pos + 1] == OutcomeKind.SOFT_SUSPICIOUS ||
-                outcomes[pos - 1] == OutcomeKind.HARD_BAD ||
-                outcomes[pos + 1] == OutcomeKind.HARD_BAD
+    private fun usableContextBefore(firstMarkablePos: Int, requireNonAlarm: Boolean): Int? {
+        val ctxPos = firstMarkablePos - 1
+        if (ctxPos !in chapters.indices || firstMarkablePos !in chapters.indices) return null
+        if (ctxPos in unavailablePositions) return null
+        if (requireNonAlarm) {
+            val existing = outcomes[ctxPos]
+            if (existing != null && existing != OutcomeKind.NORMAL) return null
+            if (isAlarmPosition(ctxPos)) return null
         }
-        return false
+        val prevDesc = chapters[ctxPos]
+        val curDesc = chapters[firstMarkablePos]
+        return if (
+            V9CognitiveChapterValidator.areChaptersOrdinalContiguous(
+                prevTitle = prevDesc.title,
+                prevIndex = prevDesc.chapterIndex,
+                currentTitle = curDesc.title,
+                currentIndex = curDesc.chapterIndex,
+                normalizer = normalizer
+            )
+        ) {
+            ctxPos
+        } else {
+            null
+        }
+    }
+
+    private fun isAlarmPosition(pos: Int): Boolean {
+        // Only confirmed HARD_BAD outcomes trigger escalation; INCONCLUSIVE / VIP previews / SUSPENDED_BRANCH
+        // must never be promoted into wrong-chapter alarms.
+        return outcomes[pos] == OutcomeKind.HARD_BAD
     }
 
     companion object {

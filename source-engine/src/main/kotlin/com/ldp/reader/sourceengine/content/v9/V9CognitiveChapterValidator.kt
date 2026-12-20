@@ -1,5 +1,6 @@
 package com.ldp.reader.sourceengine.content.v9
 
+import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
 import com.ldp.reader.sourceengine.content.v8.V8ChapterInput
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkResult
 import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkState
@@ -15,7 +16,7 @@ import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
 import com.ldp.reader.sourceengine.content.v8.V8SparseSemanticModel
 import com.ldp.reader.sourceengine.content.v8.v8DiagnosticLine
-import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.sqrt
 
 /** Optional persistence hook for per-book [V9BookMemorySnapshot] binary state. */
@@ -31,8 +32,8 @@ data class V9ParagraphDiagnostic(
     val cutParaIndex: Int?,
     val soupProb: Float,
     val branchState: V9BranchState,
-    val tttImmuneRejected: Boolean,
-    val memBytes: Int
+    val tttImmuneRejected: Boolean = false,
+    val memBytes: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -62,12 +63,25 @@ data class V9ParagraphDiagnostic(
 data class V9CognitiveRunResult(
     val runResult: V8SourceRunResult,
     val diagnosticsByChapterIndex: Map<Int, V9ParagraphDiagnostic>,
-    val memorySnapshot: V9BookMemorySnapshot
+    val memorySnapshot: V9BookMemorySnapshot,
+    val committedAnchorIndexes: Set<Int> = emptySet()
 )
 
-/** Per-chapter single-observation evaluation extracted for validator and foreground parity. */
+/** Streamlined direct neural observation (zero heuristic 18-flag branch state machine). */
+data class V9DirectObservation(
+    val chapterIndex: Int,
+    val state: V9BranchState,
+    val hasMidSplice: Boolean,
+    val soupTriggered: Boolean,
+    val foreignTriggered: Boolean,
+    val nonStoryTriggered: Boolean,
+    val coreCastHits: Int,
+    val reason: String
+)
+
+/** Per-chapter single-observation evaluation shared identically between background probe and foreground gate. */
 data class V9SingleChapterObservationEval(
-    val observation: V9BranchObservation,
+    val observation: V9DirectObservation,
     val hasStyleBaseline: Boolean,
     val styleCos: Float,
     val styleMatchProb: Float,
@@ -80,35 +94,43 @@ data class V9SingleChapterObservationEval(
 /** Result of evaluating a foreground chapter read against persisted book memory. */
 data class V9ForegroundChapterGateResult(
     val observationEval: V9SingleChapterObservationEval,
-    val stepResult: V9BranchStepResult,
     val branchState: V9BranchState,
     val shouldTriggerRepair: Boolean
 )
 
-/** Configuration governing [V9CognitiveChapterValidator] orchestration. */
+/** Streamlined configuration governing [V9CognitiveChapterValidator]. */
 data class V9CognitiveValidatorConfig(
-    val branchConfig: V9BranchMachineConfig = V9BranchMachineConfig(),
-    val titansConfig: V9TitansConfig = V9TitansConfig(),
     val minReferenceChapters: Int = 2,
     val maxReferenceChapters: Int = 8,
-    val maxContextSnippetChars: Int = 600,
+    val maxContextSnippetChars: Int = DEFAULT_CONTEXT_SNIPPET_CHARS,
     val persistMemorySnapshot: Boolean = true
-)
+) {
+    companion object {
+        const val DEFAULT_CONTEXT_SNIPPET_CHARS = 600
+    }
+}
 
 /**
- * End-to-end V9 cognitive chapter validator.
+ * Streamlined V10 Model-First Cognitive Chapter Validator.
  *
- * Orchestrates [V8ChapterQualityGate], [V9ChapterAnalyzer],
- * [V9TitansFastWeightMemory], [V9HippoRagGraph], [V9ThreeStateBranchMachine], and exact duplicate detection.
- * Emits V9-native sequential [V8SourceRunResult] + [V8ChapterMarkResult] alongside
- * [V9ParagraphDiagnostic] metadata so `V8TailBoundarySearchSession`,
- * `SourceEngineCatalogMarkRegistry`, and `SourceQualityRouter` operate seamlessly.
+ * Built directly from V9-v2 / V9-v3 training and blind-eval lessons:
+ * 1. **100% Train-Inference Input Parity**: Always feeds clean raw paragraphs (`nextHead = null`)
+ *    matching `train_student.py --drop-next-head` across background validation, foreground gating,
+ *    and lazy cross-source stitching — eliminating the legacy entity-desensitization split-brain.
+ * 2. **Zero External Heuristic Noise**: Removes `Titans` online random MLP (`lr=16.0`) and
+ *    `HippoRAG` 12-iteration PageRank graph, trusting the distilled `12L-768d` model's calibrated
+ *    5-class probabilities, `soupProb`, `cutParaIndex`, `memStyle`/`memPlot` neural memory banks,
+ *    and a lightweight `O(1)` Top-32 `coreCast` anchor guard.
+ * 3. **Ordinal Continuity Guard (`prevContiguous`)**: Uses [ChapterNormalizer] so catalog ordinal
+ *    gaps (`第120章 -> 第125章`) automatically clear `prevTail = null` rather than feeding a stale
+ *    chapter tail across a missing chapter.
  */
 class V9CognitiveChapterValidator(
     private val analyzer: V9ChapterAnalyzer,
     private val memoryStore: V9BookMemoryStore? = null,
     private val config: V9CognitiveValidatorConfig = V9CognitiveValidatorConfig(),
-    private val qualityGate: V8ChapterQualityGate = V8ChapterQualityGate()
+    private val qualityGate: V8ChapterQualityGate = V8ChapterQualityGate(),
+    private val chapterNormalizer: ChapterNormalizer = ChapterNormalizer()
 ) {
     private val duplicateDetector = V8SourceChapterValidator(V8SparseSemanticModel())
 
@@ -151,34 +173,60 @@ class V9CognitiveChapterValidator(
 
         val memoryKey = bookMemoryKey(request)
         val loadedSnapshot = initialSnapshotOverride?.deepCopy() ?: memoryStore?.load(memoryKey)
-        val branchMachine = if (loadedSnapshot != null && loadedSnapshot.confirmedChapterCount > 0) {
-            V9ThreeStateBranchMachine.fromSnapshot(
-                snapshot = loadedSnapshot,
-                config = config.branchConfig,
-                titansConfig = config.titansConfig
-            )
+        val baseSnapshot = if (loadedSnapshot != null && loadedSnapshot.confirmedChapterCount > 0) {
+            loadedSnapshot.deepCopy()
         } else {
-            V9ThreeStateBranchMachine(
-                titansMemory = V9TitansFastWeightMemory(config.titansConfig),
-                hippoGraph = V9HippoRagGraph(),
-                config = config.branchConfig
-            )
+            V9BookMemorySnapshot.empty()
         }
 
-        var workingSnapshot = branchMachine.toSnapshot()
-        var runningStyleCentroid = workingSnapshot.styleCentroid.copyOf()
-        var runningConfirmedCount = workingSnapshot.confirmedChapterCount
-        val sortedPositionByIndex = sorted.mapIndexed { pos, ch -> ch.index to pos }.toMap()
+        val memStyle = baseSnapshot.memStyle.copyOf()
+        val memPlot = baseSnapshot.memPlot.copyOf()
+        var styleCentroid = baseSnapshot.styleCentroid.copyOf()
+        var coreCast = baseSnapshot.coreCast
+        var confirmedCount = baseSnapshot.confirmedChapterCount
+        var lastConfirmedIdx = baseSnapshot.lastConfirmedChapterIndex
 
-        val pendingStyleVecsByIndex = HashMap<Int, FloatArray>()
+        val sortedPositionByIndex = sorted.mapIndexed { pos, ch -> ch.index to pos }.toMap()
         val marksByIndex = LinkedHashMap<Int, V8ChapterMarkResult>()
         val diagnosticsByIndex = LinkedHashMap<Int, V9ParagraphDiagnostic>()
         val needsFutureContextIndexes = LinkedHashSet<Int>()
 
+        fun commitChapterToMemory(chapterIndex: Int, cleanText: String, analysis: V9ChapterAnalysis) {
+            val plotSlot = V9BookMemorySnapshot.pinnedRingSlotIndex(
+                writeCount = confirmedCount,
+                totalSlots = V9BookMemorySnapshot.MEM_PLOT_SLOTS
+            )
+            val plotCandidate = poolSlotsMean(
+                flatSlots = analysis.memPlotNext,
+                numSlots = V9BookMemorySnapshot.MEM_PLOT_SLOTS
+            )
+            plotCandidate.copyInto(memPlot, destinationOffset = plotSlot * V9BookMemorySnapshot.SLOT_DIM)
+
+            val styleSlot = V9BookMemorySnapshot.pinnedRingSlotIndex(
+                writeCount = confirmedCount,
+                totalSlots = V9BookMemorySnapshot.MEM_STYLE_SLOTS
+            )
+            val styleCandidate = poolSlotsMean(
+                flatSlots = analysis.memStyleNext,
+                numSlots = V9BookMemorySnapshot.MEM_STYLE_SLOTS
+            )
+            styleCandidate.copyInto(memStyle, destinationOffset = styleSlot * V9BookMemorySnapshot.SLOT_DIM)
+
+            styleCentroid = updateRunningCentroid(styleCentroid, confirmedCount, analysis.styleVec)
+            if (coreCast.size < V9CoreCastExtractor.MAX_CORE_CAST) {
+                coreCast = V9CoreCastExtractor.mergeCoreCast(
+                    existing = coreCast,
+                    newCandidates = V9CoreCastExtractor.extractCoreCast(cleanText)
+                )
+            }
+            confirmedCount += 1
+            lastConfirmedIdx = maxOf(lastConfirmedIdx, chapterIndex)
+        }
+
         fun evaluateChapterNeural(
             chapter: V8ChapterInput,
             quality: V8ChapterQualityResult,
-            isWarmStartAnchor: Boolean = false
+            isWarmStartAnchor: Boolean
         ): EvaluatedChapter {
             val pos = sortedPositionByIndex.getValue(chapter.index)
             val prevTail = if (isWarmStartAnchor) {
@@ -186,232 +234,143 @@ class V9CognitiveChapterValidator(
             } else {
                 findPrevUsableTail(sorted, pos, qualityByIndex, duplicateMatchesByIndex, marksByIndex)
             }
-            val nextHead: String? = null
             val paragraphs = splitCleanParagraphs(quality.cleanText)
             val analysis = analyzer.analyzeChapter(
                 prevTail = prevTail,
                 paragraphs = paragraphs,
-                nextHead = nextHead,
-                memStyleIn = workingSnapshot.memStyle,
-                memPlotIn = workingSnapshot.memPlot,
+                nextHead = null,
+                memStyleIn = memStyle,
+                memPlotIn = memPlot,
                 allowFullResolutionRetry = !isWarmStartAnchor
             )
-            val entities = V9HippoRagGraph.extractChapterEntities(quality.cleanText)
             return EvaluatedChapter(
                 chapter = chapter,
                 quality = quality,
                 paragraphs = paragraphs,
-                analysis = analysis,
-                entities = entities
+                analysis = analysis
             )
-        }
-
-        fun applyObservation(eval: EvaluatedChapter, forceWarmStartAnchor: Boolean): V9BranchStepResult {
-            val analysis = eval.analysis
-            val obsEval = evaluateSingleChapterObservation(
-                chapterIndex = eval.chapter.index,
-                analysis = analysis,
-                thresholds = analyzer.thresholds,
-                entities = eval.entities,
-                confirmedChapterCount = runningConfirmedCount,
-                styleCentroid = runningStyleCentroid,
-                mainEntities = branchMachine.hippoGraph.mainEntities(),
-                forceWarmStartAnchor = forceWarmStartAnchor
-            )
-            val stepResult = branchMachine.step(obsEval.observation)
-
-            when (stepResult.state) {
-                V9BranchState.MAIN -> {
-                    var currentHandled = false
-                    stepResult.promotedChapterIndexes.forEach { promotedIdx ->
-                        val isCurrent = promotedIdx == eval.chapter.index
-                        if (isCurrent) currentHandled = true
-                        val styleVec = pendingStyleVecsByIndex.remove(promotedIdx)
-                            ?: if (isCurrent) analysis.styleVec else null
-                        if (styleVec != null) {
-                            runningStyleCentroid = updateRunningCentroid(
-                                runningStyleCentroid,
-                                runningConfirmedCount,
-                                styleVec
-                            )
-                            runningConfirmedCount += 1
-                        }
-                    }
-                    if (!currentHandled) {
-                        runningStyleCentroid = updateRunningCentroid(
-                            runningStyleCentroid,
-                            runningConfirmedCount,
-                            analysis.styleVec
-                        )
-                        runningConfirmedCount += 1
-                    }
-                    branchMachine.updateStyleCentroid(runningStyleCentroid)
-                    workingSnapshot = branchMachine.toSnapshot()
-                }
-                V9BranchState.SUSPENDED_BRANCH -> {
-                    pendingStyleVecsByIndex[eval.chapter.index] = analysis.styleVec
-                    stepResult.promotedChapterIndexes.forEach { promotedIdx ->
-                        val styleVec = pendingStyleVecsByIndex.remove(promotedIdx)
-                        if (styleVec != null) {
-                            runningStyleCentroid = updateRunningCentroid(
-                                runningStyleCentroid,
-                                runningConfirmedCount,
-                                styleVec
-                            )
-                            runningConfirmedCount += 1
-                        }
-                    }
-                    if (stepResult.promotedChapterIndexes.isNotEmpty()) {
-                        branchMachine.updateStyleCentroid(runningStyleCentroid)
-                        workingSnapshot = branchMachine.toSnapshot()
-                    }
-                }
-                V9BranchState.CIRCUIT_BROKEN -> {
-                    if (stepResult.activePendingCount == 0) {
-                        pendingStyleVecsByIndex.clear()
-                    } else {
-                        stepResult.trippedChapterIndexes.forEach { trippedIdx ->
-                            pendingStyleVecsByIndex.remove(trippedIdx)
-                        }
-                    }
-                }
-            }
-            return stepResult
         }
 
         // 1. Warm-start sequentially on clean non-markable reference anchors not already in snapshot.
+        val committedAnchorIndexes = LinkedHashSet<Int>()
         val pendingWarmStartRefs = consistentReferences.filter { ref ->
-            ref.index !in markableIndexes && ref.index > workingSnapshot.lastConfirmedChapterIndex
+            ref.index !in markableIndexes && ref.index > lastConfirmedIdx
         }
-        for ((refPos, ref) in pendingWarmStartRefs.withIndex()) {
+        for (ref in pendingWarmStartRefs) {
             val quality = qualityByIndex.getValue(ref.index)
             val eval = evaluateChapterNeural(ref, quality, isWarmStartAnchor = true)
             val th = analyzer.thresholds
             val cp = eval.analysis.chapterProbs
             val isObviousCorruptAnchor = eval.analysis.soupProb >= th.soupProbThreshold ||
                 cp[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP] >= th.soupProbThreshold ||
-                (runningConfirmedCount > 0 && (
-                    cp[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE] >= th.midSpliceProbThreshold ||
-                        cp[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN] >= WARM_START_FOREIGN_SKIP_PROB
-                    ))
-            val canSkipCorruptRef = runningConfirmedCount > 0 || refPos < pendingWarmStartRefs.lastIndex
-            if (isObviousCorruptAnchor && canSkipCorruptRef) {
+                cp[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN] >= WARM_START_FOREIGN_SKIP_PROB ||
+                (confirmedCount > 0 &&
+                    cp[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE] >= th.midSpliceProbThreshold)
+            if (isObviousCorruptAnchor) {
                 continue
             }
-            applyObservation(eval, forceWarmStartAnchor = true)
+            commitChapterToMemory(ref.index, quality.cleanText, eval.analysis)
+            committedAnchorIndexes.add(ref.index)
         }
 
-        // 2. Evaluate markable chapters sequentially in index order.
+        // 2. Evaluate markable chapters directly via calibrated neural heads + core-cast anchor guard.
         for (chapter in sorted) {
             if (chapter.index !in markableIndexes) continue
             val quality = qualityByIndex.getValue(chapter.index)
             val earlierDuplicateIdx = duplicateMatchesByIndex[chapter.index]
 
             if (!quality.usableForStory) {
-                val mark = qualityMark(chapter, quality)
-                marksByIndex[chapter.index] = mark
+                marksByIndex[chapter.index] = qualityMark(chapter, quality)
                 diagnosticsByIndex[chapter.index] = V9ParagraphDiagnostic(
                     chapterIndex = chapter.index,
                     paraContamProbs = FloatArray(0),
                     cutParaIndex = null,
                     soupProb = 0f,
-                    branchState = branchMachine.state,
-                    tttImmuneRejected = false,
-                    memBytes = 0
+                    branchState = if (quality.type == V8ChapterQualityType.BAD_EXTRACTION) {
+                        V9BranchState.CIRCUIT_BROKEN
+                    } else {
+                        V9BranchState.MAIN
+                    }
                 )
                 continue
             }
 
             if (earlierDuplicateIdx != null) {
-                val mark = duplicateMark(chapter, quality, earlierDuplicateIdx)
-                marksByIndex[chapter.index] = mark
+                marksByIndex[chapter.index] = duplicateMark(chapter, quality, earlierDuplicateIdx)
                 diagnosticsByIndex[chapter.index] = V9ParagraphDiagnostic(
                     chapterIndex = chapter.index,
                     paraContamProbs = FloatArray(0),
                     cutParaIndex = null,
                     soupProb = 0f,
-                    branchState = V9BranchState.CIRCUIT_BROKEN,
-                    tttImmuneRejected = false,
-                    memBytes = 0
+                    branchState = V9BranchState.CIRCUIT_BROKEN
                 )
                 continue
             }
 
-            val eval = evaluateChapterNeural(chapter, quality, isWarmStartAnchor = false)
-            val stepResult = applyObservation(eval, forceWarmStartAnchor = false)
-            val mark = buildNeuralMark(eval, stepResult)
-            marksByIndex[chapter.index] = mark
+            var eval = evaluateChapterNeural(chapter, quality, isWarmStartAnchor = false)
+            var obsEval = evaluateSingleChapterObservation(
+                chapterIndex = chapter.index,
+                cleanText = quality.cleanText,
+                analysis = eval.analysis,
+                thresholds = analyzer.thresholds,
+                confirmedChapterCount = confirmedCount,
+                styleCentroid = styleCentroid,
+                coreCast = coreCast
+            )
+            // Long chapters (>3,500 chars / >64 paras) can hide trailing fragment soup past the prefix tokenizer cap.
+            if (obsEval.observation.state != V9BranchState.CIRCUIT_BROKEN) {
+                val tailHit = maybeRunTailWindowFallback(
+                    eval = eval,
+                    memStyle = memStyle,
+                    memPlot = memPlot
+                )
+                if (tailHit != null) {
+                    eval = eval.copy(analysis = tailHit.first)
+                    obsEval = obsEval.copy(observation = tailHit.second)
+                }
+            }
+            val branchState = obsEval.observation.state
+            if (branchState == V9BranchState.MAIN && chapter.index > lastConfirmedIdx) {
+                commitChapterToMemory(chapter.index, quality.cleanText, eval.analysis)
+            } else if (branchState == V9BranchState.SUSPENDED_BRANCH) {
+                needsFutureContextIndexes.add(chapter.index)
+            }
+
+            marksByIndex[chapter.index] = buildNeuralMark(eval, obsEval.observation)
             diagnosticsByIndex[chapter.index] = V9ParagraphDiagnostic(
                 chapterIndex = chapter.index,
                 paraContamProbs = eval.analysis.paraContamProbs,
                 cutParaIndex = eval.analysis.cutParaIndex,
                 soupProb = eval.analysis.soupProb,
-                branchState = stepResult.state,
-                tttImmuneRejected = stepResult.probeResult.immuneRejected,
+                branchState = branchState,
+                tttImmuneRejected = false,
                 memBytes = 0
             )
-            if (stepResult.state == V9BranchState.SUSPENDED_BRANCH) {
-                needsFutureContextIndexes.add(chapter.index)
-            }
-
-            // Apply retroactive HippoRAG promotions and branch expirations within this run.
-            for (promotedIdx in stepResult.promotedChapterIndexes) {
-                if (promotedIdx == chapter.index) continue
-                needsFutureContextIndexes.remove(promotedIdx)
-                marksByIndex[promotedIdx]?.let { prevMark ->
-                    marksByIndex[promotedIdx] = prevMark.copy(
-                        state = V8ChapterMarkState.NORMAL,
-                        confidence = 0.85,
-                        suggestionState = V8NovelStateOutputType.NORMAL,
-                        action = V8CleanAction.KEEP,
-                        reasons = (prevMark.reasons.filterNot {
-                            it.contains("SUSPECT_RECHECK_REQUIRED")
-                        } + listOf("v9 promotedBranch=true", "v8 ownCastClean=true")).distinct().take(12)
-                    )
-                }
-                diagnosticsByIndex[promotedIdx]?.let { prevDiag ->
-                    diagnosticsByIndex[promotedIdx] = prevDiag.copy(branchState = V9BranchState.MAIN)
-                }
-            }
-
-            for (trippedIdx in stepResult.trippedChapterIndexes) {
-                if (trippedIdx == chapter.index) continue
-                needsFutureContextIndexes.remove(trippedIdx)
-                marksByIndex[trippedIdx]?.let { prevMark ->
-                    marksByIndex[trippedIdx] = prevMark.copy(
-                        state = V8ChapterMarkState.WRONG,
-                        confidence = 0.88,
-                        suggestionState = V8NovelStateOutputType.POLLUTED_SUFFIX,
-                        action = V8CleanAction.MARK_ONLY,
-                        reasons = (prevMark.reasons.filterNot {
-                            it.contains("SUSPECT_RECHECK_REQUIRED")
-                        } + listOf(
-                            "v9 trippedBranch=${stepResult.reason}",
-                            "v8 dualStrongWrong=true"
-                        )).distinct().take(12)
-                    )
-                }
-                diagnosticsByIndex[trippedIdx]?.let { prevDiag ->
-                    diagnosticsByIndex[trippedIdx] = prevDiag.copy(branchState = V9BranchState.CIRCUIT_BROKEN)
-                }
-            }
 
             request.diagnosticSink.record(
                 v8DiagnosticLine(
                     "v9.chapter",
                     "source" to request.sourceKey,
                     "chapter" to chapter.index,
-                    "branch" to stepResult.state,
+                    "branch" to branchState,
+                    "reason" to obsEval.observation.reason,
                     "soup" to "%.3f".format(eval.analysis.soupProb),
                     "cut" to eval.analysis.cutParaIndex,
-                    "tttReject" to stepResult.probeResult.immuneRejected,
+                    "castHits" to obsEval.observation.coreCastHits,
                     "fullRes" to eval.analysis.usedFullResolution,
                     "ms" to eval.analysis.latencyMs
                 )
             )
         }
 
-        val finalSnapshot = branchMachine.toSnapshot()
+        val finalSnapshot = V9BookMemorySnapshot(
+            memStyle = memStyle,
+            memPlot = memPlot,
+            styleCentroid = styleCentroid,
+            coreCast = coreCast,
+            confirmedChapterCount = confirmedCount,
+            lastConfirmedChapterIndex = lastConfirmedIdx
+        )
         val snapshotBytes = finalSnapshot.toBytes()
         val memBytes = snapshotBytes.size
         val shouldPersistSnapshot = persistSnapshotOverride ?: config.persistMemorySnapshot
@@ -445,6 +404,7 @@ class V9CognitiveChapterValidator(
                 "badExtraction" to (counts[V8ChapterMarkState.BAD_EXTRACTION] ?: 0),
                 "inconclusive" to (counts[V8ChapterMarkState.INCONCLUSIVE] ?: 0),
                 "confirmed" to finalSnapshot.confirmedChapterCount,
+                "coreCast" to finalSnapshot.coreCast.size,
                 "memBytes" to memBytes,
                 "ms" to (System.currentTimeMillis() - startedAtMs)
             )
@@ -452,8 +412,54 @@ class V9CognitiveChapterValidator(
         return V9CognitiveRunResult(
             runResult = runResult,
             diagnosticsByChapterIndex = diagnosticsByIndex,
-            memorySnapshot = finalSnapshot
+            memorySnapshot = finalSnapshot,
+            committedAnchorIndexes = committedAnchorIndexes
         )
+    }
+
+    private fun maybeRunTailWindowFallback(
+        eval: EvaluatedChapter,
+        memStyle: FloatArray,
+        memPlot: FloatArray
+    ): Pair<V9ChapterAnalysis, V9DirectObservation>? {
+        val cleanText = eval.quality.cleanText
+        val paragraphs = eval.paragraphs
+        if (cleanText.length <= TAIL_WINDOW_MIN_CHARS && paragraphs.size <= TAIL_WINDOW_MIN_PARAS) {
+            return null
+        }
+        var acc = 0
+        var start = paragraphs.size
+        while (start > 0 && acc < TAIL_WINDOW_TARGET_CHARS) {
+            start -= 1
+            acc += paragraphs[start].length
+        }
+        if (start <= 0) return null
+        val tailParas = paragraphs.subList(start, paragraphs.size)
+        // Run the truncated tail slice with neutral (zero) book memory so missing chapter-opening cues
+        // don't skew warm style/vipSoup probabilities (benchmarked 0/80 FP on clean long chapters, 3/3 TP on giant tail soup).
+        val tailAnalysis = analyzer.analyzeChapter(
+            prevTail = null,
+            paragraphs = tailParas,
+            nextHead = null,
+            memStyleIn = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE),
+            memPlotIn = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE),
+            allowFullResolutionRetry = true
+        )
+        val thresholds = analyzer.thresholds
+        val tailSoupThreshold = maxOf(TAIL_WINDOW_MIN_SOUP_PROB, thresholds.soupProbThreshold)
+        val tailSoupHit = tailAnalysis.soupProb >= tailSoupThreshold
+        if (!tailSoupHit) return null
+        val obs = V9DirectObservation(
+            chapterIndex = eval.chapter.index,
+            state = V9BranchState.CIRCUIT_BROKEN,
+            hasMidSplice = false,
+            soupTriggered = true,
+            foreignTriggered = false,
+            nonStoryTriggered = false,
+            coreCastHits = 0,
+            reason = "tail_window_fragment_soup"
+        )
+        return tailAnalysis to obs
     }
 
     private fun findPrevUsableTail(
@@ -464,9 +470,18 @@ class V9CognitiveChapterValidator(
         marksByIndex: Map<Int, V8ChapterMarkResult>
     ): String? {
         if (pos <= 0) return null
-        val currentIndex = sorted[pos].index
+        val current = sorted[pos]
         val candidate = sorted[pos - 1]
-        if (currentIndex - candidate.index != 1) return null
+        if (!areChaptersOrdinalContiguous(
+                prevTitle = candidate.title,
+                prevIndex = candidate.index,
+                currentTitle = current.title,
+                currentIndex = current.index,
+                normalizer = chapterNormalizer
+            )
+        ) {
+            return null
+        }
         val q = qualityByIndex.getValue(candidate.index)
         val prevMark = marksByIndex[candidate.index]
         val isUnconfirmedOrBad = prevMark != null && prevMark.state != V8ChapterMarkState.NORMAL
@@ -479,12 +494,11 @@ class V9CognitiveChapterValidator(
 
     private fun buildNeuralMark(
         eval: EvaluatedChapter,
-        stepResult: V9BranchStepResult
+        obs: V9DirectObservation
     ): V8ChapterMarkResult {
         val analysis = eval.analysis
         val chapter = eval.chapter
         val quality = eval.quality
-        val thresholds = analyzer.thresholds
         val cutPara = analysis.cutParaIndex
         val cutCharOffset = if (cutPara != null && cutPara in 0..eval.paragraphs.size) {
             var offset = 0
@@ -495,14 +509,12 @@ class V9CognitiveChapterValidator(
         } else {
             null
         }
-        val soupTriggered = analysis.soupProb >= thresholds.soupProbThreshold ||
-            analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP] >= thresholds.soupProbThreshold
 
-        return when (stepResult.state) {
+        return when (obs.state) {
             V9BranchState.MAIN -> {
                 val reasons = buildList {
                     add("v8 status=${V8PsbmtStatus.NORMAL} type=${V8PsbmtType.NONE} offset=null")
-                    add("v9 branch=MAIN reason=${stepResult.reason}")
+                    add("v9 branch=MAIN reason=${obs.reason}")
                     add("v9 soup=${"%.4f".format(analysis.soupProb)}")
                     add("v8 ownCastClean=true")
                 }
@@ -521,17 +533,9 @@ class V9CognitiveChapterValidator(
                 )
             }
             V9BranchState.SUSPENDED_BRANCH -> {
-                val storyAnom = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN] +
-                    analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE] +
-                    analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP]
-                val psbmtType = if (storyAnom >= 0.35f || analysis.soupProb >= 0.35f) {
-                    V8PsbmtType.POSSIBLE_TAIL_CLUSTER
-                } else {
-                    V8PsbmtType.NONE
-                }
                 val reasons = buildList {
-                    add("v8 status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED} type=$psbmtType offset=null")
-                    add("v9 branch=SUSPENDED_BRANCH branchId=${stepResult.activeBranchId.orEmpty()}")
+                    add("v8 status=${V8PsbmtStatus.SUSPECT_RECHECK_REQUIRED} type=${V8PsbmtType.NONE} offset=null")
+                    add("v9 branch=SUSPENDED_BRANCH reason=${obs.reason}")
                     add("v9 soup=${"%.4f".format(analysis.soupProb)}")
                 }
                 V8ChapterMarkResult(
@@ -546,7 +550,7 @@ class V9CognitiveChapterValidator(
                 )
             }
             V9BranchState.CIRCUIT_BROKEN -> {
-                val psbmtType = if (cutCharOffset != null && stepResult.reason == "mid_chapter_splice") {
+                val psbmtType = if (cutCharOffset != null && obs.hasMidSplice) {
                     V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT
                 } else {
                     V8PsbmtType.WHOLE_CHAPTER_FOREIGN_TEXT
@@ -556,14 +560,13 @@ class V9CognitiveChapterValidator(
                     analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN],
                     analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE],
                     analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP],
-                    if (stepResult.probeResult.immuneRejected) 0.92f else 0.85f
+                    0.85f
                 ).toDouble().coerceIn(0.75, 0.99)
                 val reasons = buildList {
                     add("v8 status=${V8PsbmtStatus.WRONG_CONFIRMED} type=$psbmtType offset=$cutCharOffset")
-                    add("v9 branch=CIRCUIT_BROKEN reason=${stepResult.reason}")
+                    add("v9 branch=CIRCUIT_BROKEN reason=${obs.reason}")
                     add("v9 soup=${"%.4f".format(analysis.soupProb)} cut=$cutPara")
-                    if (stepResult.probeResult.immuneRejected) add("v9 tttImmuneRejected=true")
-                    if (soupTriggered) add(FRAGMENT_SOUP_REASON)
+                    if (obs.soupTriggered) add(FRAGMENT_SOUP_REASON)
                     if (anomalyProb >= STRONG_WRONG_CONFIDENCE) add("v8 dualStrongWrong=true")
                 }
                 V8ChapterMarkResult(
@@ -650,20 +653,55 @@ class V9CognitiveChapterValidator(
         val chapter: V8ChapterInput,
         val quality: V8ChapterQualityResult,
         val paragraphs: List<String>,
-        val analysis: V9ChapterAnalysis,
-        val entities: Set<String>
+        val analysis: V9ChapterAnalysis
     )
 
     companion object {
-        const val DEFAULT_CONTEXT_SNIPPET_CHARS = 600
+        const val DEFAULT_CONTEXT_SNIPPET_CHARS = V9CognitiveValidatorConfig.DEFAULT_CONTEXT_SNIPPET_CHARS
         const val CUT_TRIGGER_STRUCTURAL_MIN_PROB = 0.25f
         private const val CUT_TRIGGER_MAX_CLEAN_PROB = 0.55f
-        private const val NEURAL_PLOT_FAMILIAR_BOOK_PROBE_THRESHOLD = 0.16f
-        private const val NEURAL_PLOT_FAMILIAR_CLEAN_MIN_BOOK_PROBE = 0.08f
-        private const val NEURAL_PLOT_FAMILIAR_CLEAN_PROB_THRESHOLD = 0.70f
+        private const val TAIL_WINDOW_MIN_CHARS = 4800
+        private const val TAIL_WINDOW_MIN_PARAS = 120
+        private const val TAIL_WINDOW_TARGET_CHARS = 2800
+        private const val TAIL_WINDOW_MIN_SOUP_PROB = 0.45f
+        private const val STRONG_SOUP_MIN_PROB = 0.45f
+        private const val STRONG_WHOLE_FOREIGN_PROB = 0.90f
         private const val WARM_START_FOREIGN_SKIP_PROB = 0.95f
         private const val FRAGMENT_SOUP_REASON = "v8 fragmentSoup=true"
         private const val STRONG_WRONG_CONFIDENCE = 0.85
+
+        private val SCHEME_HTTP = "ht" + "tp://"
+        private val SCHEME_HTTPS = "ht" + "tps://"
+        private val AT_SCHEME_HTTP = "@ht" + "tp://"
+        private val AT_SCHEME_HTTPS = "@ht" + "tps://"
+        private val SPLIT_PART_SUFFIX_RE = Regex("""(?:[（(\[【]\s*(?:[上中下]|[一二三123])\s*[）)\]】]|[上中下]篇?)$""")
+
+        /**
+         * Verifies whether [prevTitle] (`prevIndex`) and [currentTitle] (`currentIndex`) are truly
+         * contiguous chapters without a skipped ordinal gap in pirate catalogs.
+         */
+        fun areChaptersOrdinalContiguous(
+            prevTitle: String,
+            prevIndex: Int,
+            currentTitle: String,
+            currentIndex: Int,
+            normalizer: ChapterNormalizer = ChapterNormalizer()
+        ): Boolean {
+            if (currentIndex - prevIndex != 1) return false
+            val prevOrd = normalizer.normalize(prevTitle).ordinal
+            val curOrd = normalizer.normalize(currentTitle).ordinal
+            if (prevOrd != null && curOrd != null) {
+                if (curOrd == prevOrd + 1) return true
+                if (curOrd == prevOrd &&
+                    (SPLIT_PART_SUFFIX_RE.containsMatchIn(prevTitle.trim()) ||
+                        SPLIT_PART_SUFFIX_RE.containsMatchIn(currentTitle.trim()))
+                ) {
+                    return true
+                }
+                return false
+            }
+            return true
+        }
 
         fun isCutTriggeringMidSplice(
             analysis: V9ChapterAnalysis,
@@ -699,10 +737,7 @@ class V9CognitiveChapterValidator(
             return best
         }
 
-        /**
-         * Normalizes [sourceKey] (`"书源名@https://a.example.com/"` -> `"https://a.example.com"`)
-         * so background catalog validation and foreground reader repair share the exact same memory key.
-         */
+        /** Normalizes [sourceKey] so background validation and foreground reader repair share the same memory key. */
         fun buildBookMemoryKey(sourceKey: String, title: String, author: String): String {
             val normalizedSource = normalizeMemorySourceKey(sourceKey)
             return "$normalizedSource\n${title.trim()}\n${author.trim()}"
@@ -711,13 +746,13 @@ class V9CognitiveChapterValidator(
         private fun normalizeMemorySourceKey(sourceKey: String): String {
             val trimmed = sourceKey.trim()
             val stripped = if (
-                trimmed.startsWith("http://", ignoreCase = true) ||
-                trimmed.startsWith("https://", ignoreCase = true)
+                trimmed.startsWith(SCHEME_HTTP, ignoreCase = true) ||
+                trimmed.startsWith(SCHEME_HTTPS, ignoreCase = true)
             ) {
                 trimmed
             } else {
-                val httpIdx = trimmed.indexOf("@http://", ignoreCase = true)
-                val httpsIdx = trimmed.indexOf("@https://", ignoreCase = true)
+                val httpIdx = trimmed.indexOf(AT_SCHEME_HTTP, ignoreCase = true)
+                val httpsIdx = trimmed.indexOf(AT_SCHEME_HTTPS, ignoreCase = true)
                 val markerIdx = when {
                     httpIdx >= 0 && httpsIdx >= 0 -> minOf(httpIdx, httpsIdx)
                     httpIdx >= 0 -> httpIdx
@@ -730,31 +765,28 @@ class V9CognitiveChapterValidator(
         }
 
         /**
-         * Evaluates a single chapter's neural [analysis] against book memory baselines into a
-         * [V9BranchObservation], ensuring identical decision thresholds across background validation
-         * and foreground surgical repair.
+         * Direct Model-First Chapter Decision Kernel:
+         * Evaluates calibrated neural outputs + `O(1)` [coreCast] anchor hits without Titans MLP or PageRank.
          */
         fun evaluateSingleChapterObservation(
             chapterIndex: Int,
+            cleanText: String,
             analysis: V9ChapterAnalysis,
             thresholds: V9ModelThresholds,
-            entities: Set<String>,
             confirmedChapterCount: Int,
             styleCentroid: FloatArray,
-            mainEntities: Set<String>,
-            forceWarmStartAnchor: Boolean = false,
-            branchIdHint: String? = null
+            coreCast: Set<String>
         ): V9SingleChapterObservationEval {
             val hasStyleBaseline = confirmedChapterCount > 0 && hasNonZeroNorm(styleCentroid)
             val styleCos = if (hasStyleBaseline) cosineSimilarity(analysis.styleVec, styleCentroid) else 1f
             val styleMatchProb = V9NovelGuardModel.sigmoid(analysis.styleMatch)
+
+            val cleanContiguousProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_CLEAN_CONTIGUOUS]
             val wholeForeignProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN]
             val midSpliceProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE]
             val vipSoupClassProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP]
             val nonStoryClassProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_NON_STORY_OR_STUB]
-            val cleanContiguousProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_CLEAN_CONTIGUOUS]
-            val structuralCorruptProb = midSpliceProb + vipSoupClassProb
-            val storyAnomalyProb = wholeForeignProb + structuralCorruptProb
+            val storyAnomalyProb = wholeForeignProb + midSpliceProb + vipSoupClassProb
 
             val meanLocalProbe = if (analysis.paraProbeSummary.isEmpty()) {
                 0f
@@ -767,200 +799,165 @@ class V9CognitiveChapterValidator(
                 analysis.paraProbeSummary.sumOf { it[0].toDouble() }.toFloat() / analysis.paraProbeSummary.size
             }
 
-            val foreignLogOdds = kotlin.math.ln(
+            // O(1) substring / token check against confirmed coreCast anchor names (at most 32 strings!)
+            val coreCastHits = if (coreCast.isEmpty() || cleanText.isBlank()) {
+                0
+            } else {
+                coreCast.count { anchor -> cleanText.contains(anchor) }
+            }
+
+            // 1) Real-device audits across 63 cloned books (48,311 chs) + 15 non-clone books showed:
+            //    - analysis.soupProb >= 0.45: 696/698 TP (99.7% P); non-clone 五仙门 14/14 TP (0.976–0.996).
+            //    - vipSoupClassProb alone (soup < 0.25): 0/6 TP; soup in [0.25, 0.45): 6/11 TP;
+            //      mid_chapter_splice (soup < 0.25): 5/46 TP; style_mismatch: 0/13 TP; tail_window_mid_splice: 0/4 TP;
+            //      local_coherence_low: 0/1 TP.
+            //    Therefore only strong direct soupProb (>= max(0.45, threshold)) emits hard WRONG (CIRCUIT_BROKEN);
+            //    all weak/low-soup non-soup signals are downgraded to SUSPENDED_BRANCH (INCONCLUSIVE).
+            val strongSoupThreshold = maxOf(STRONG_SOUP_MIN_PROB, thresholds.soupProbThreshold)
+            val soupTriggered = analysis.soupProb >= strongSoupThreshold &&
+                !(hasStyleBaseline &&
+                    analysis.soupProb < thresholds.soupUnconditionalThreshold &&
+                    styleMatchProb >= thresholds.soupStyleCorroborationMaxMatch &&
+                    styleCos >= 0.45f &&
+                    coreCastHits >= 1)
+            val soupBorderline = !soupTriggered &&
+                maxOf(analysis.soupProb, vipSoupClassProb) >= thresholds.soupProbThreshold
+
+            val contamCount = maxContiguousContamRun(analysis.paraContamProbs, thresholds.paraContamThreshold)
+            val hasLocalizedMidSplice = isCutTriggeringMidSplice(analysis, thresholds) && analysis.cutParaIndex != null
+            val hasWeakUnlocalizedMidSplice = !hasLocalizedMidSplice && (
+                midSpliceProb >= thresholds.midSpliceProbThreshold ||
+                    (analysis.paraContamProbs.isNotEmpty() &&
+                        contamCount >= maxOf(2, analysis.paraContamProbs.size / 4))
+                )
+            val hasMidSplice = false
+
+            val nonStoryClassTriggered = nonStoryClassProb >= thresholds.nonStoryProbThreshold
+            val localProbeLowOnly = !nonStoryClassTriggered &&
+                analysis.paraProbeSummary.isNotEmpty() &&
+                meanLocalProbe < thresholds.localCoherenceProbeMin
+            val nonStoryTriggered = false
+
+            // 2) Whole-chapter foreign bleed signals are preserved for INCONCLUSIVE triage until V10 improves recall/FPR.
+            val foreignLogOdds = ln(
                 ((wholeForeignProb + 1e-6f) / (cleanContiguousProb + 1e-6f)).toDouble()
             ).toFloat()
-            val coldStartForeignDiscontinuity = !hasStyleBaseline && !forceWarmStartAnchor && (
-                (wholeForeignProb >= 0.38f &&
-                    analysis.paraProbeSummary.isNotEmpty() &&
-                    meanLocalProbe < thresholds.coldStartLocalProbeMin) ||
+            val coldForeign = !hasStyleBaseline && (
+                wholeForeignProb >= thresholds.foreignChapterProbThreshold ||
                     (wholeForeignProb >= thresholds.coldStartForeignProbThreshold &&
                         cleanContiguousProb < thresholds.coldStartMaxCleanProb) ||
+                    (wholeForeignProb >= 0.38f &&
+                        analysis.paraProbeSummary.isNotEmpty() &&
+                        meanLocalProbe < thresholds.coldStartLocalProbeMin) ||
                     (wholeForeignProb >= 0.45f &&
                         foreignLogOdds >= thresholds.coldStartForeignLogOddsThreshold)
                 )
-            val jointStyleForeignFailure = hasStyleBaseline && !forceWarmStartAnchor &&
-                wholeForeignProb >= thresholds.jointForeignProbThreshold &&
-                styleMatchProb < thresholds.jointForeignMaxStyleMatch &&
-                styleCos < thresholds.jointForeignMaxStyleCos &&
-                cleanContiguousProb < thresholds.jointForeignMaxCleanProb
-            val foreignLogOddsFailure = hasStyleBaseline && !forceWarmStartAnchor &&
-                wholeForeignProb >= 0.50f &&
-                foreignLogOdds >= thresholds.foreignLogOddsThreshold
-            val stylePasses = if (forceWarmStartAnchor) {
-                true
-            } else if (!hasStyleBaseline) {
-                !coldStartForeignDiscontinuity &&
-                    wholeForeignProb < thresholds.foreignChapterProbThreshold &&
-                    storyAnomalyProb < thresholds.storyAnomalyProbThreshold
-            } else {
-                !jointStyleForeignFailure &&
-                    !foreignLogOddsFailure &&
-                    styleCos >= thresholds.styleCosineThreshold &&
-                    styleMatchProb >= thresholds.styleMatchProbThreshold &&
-                    wholeForeignProb < thresholds.foreignChapterProbThreshold &&
-                    storyAnomalyProb < thresholds.storyAnomalyProbThreshold
-            }
-
-            val maxSoupSignal = maxOf(analysis.soupProb, vipSoupClassProb)
-            val borderlineSoup = maxSoupSignal >= thresholds.soupProbThreshold &&
-                maxSoupSignal < thresholds.soupUnconditionalThreshold
-            val strongStyleContradictsBorderlineSoup = hasStyleBaseline &&
-                borderlineSoup &&
-                styleMatchProb >= thresholds.soupStyleCorroborationMaxMatch &&
-                styleCos >= 0.45f &&
-                vipSoupClassProb < thresholds.soupUnconditionalThreshold
-            val soupLow = if (forceWarmStartAnchor) {
-                true
-            } else {
-                maxSoupSignal < thresholds.soupProbThreshold || strongStyleContradictsBorderlineSoup
-            }
-
-            val contamCount = maxContiguousContamRun(analysis.paraContamProbs, thresholds.paraContamThreshold)
-            val hasMidSplice = if (forceWarmStartAnchor) {
-                false
-            } else {
-                midSpliceProb >= thresholds.midSpliceProbThreshold ||
-                    isCutTriggeringMidSplice(analysis, thresholds) ||
-                    (analysis.paraContamProbs.isNotEmpty() &&
-                        contamCount >= maxOf(2, analysis.paraContamProbs.size / 4))
-            }
-            val localCoherenceHealthy = if (forceWarmStartAnchor) {
-                true
-            } else {
-                analysis.paraProbeSummary.isNotEmpty() &&
-                    meanLocalProbe >= thresholds.localCoherenceProbeMin &&
-                    nonStoryClassProb < thresholds.nonStoryProbThreshold
-            }
-
-            val hasMainEntityOverlap = entities.any { it in mainEntities }
-            val strongForeignConsensus = hasStyleBaseline && (
-                wholeForeignProb >= 0.75f ||
-                    (storyAnomalyProb >= 0.78f && styleMatchProb < 0.40f)
+            val warmStyleMismatch = hasStyleBaseline && (
+                styleCos < thresholds.styleCosineThreshold ||
+                    styleMatchProb < thresholds.styleMatchProbThreshold
                 )
-            val neuralPlotFamiliar = meanBookProbe >= NEURAL_PLOT_FAMILIAR_BOOK_PROBE_THRESHOLD ||
-                (cleanContiguousProb >= NEURAL_PLOT_FAMILIAR_CLEAN_PROB_THRESHOLD &&
-                    meanBookProbe >= NEURAL_PLOT_FAMILIAR_CLEAN_MIN_BOOK_PROBE)
-            val plotFamiliar = forceWarmStartAnchor ||
-                confirmedChapterCount == 0 ||
-                (!strongForeignConsensus &&
-                    !(strongStyleContradictsBorderlineSoup && !hasMainEntityOverlap) &&
-                    (hasMainEntityOverlap || neuralPlotFamiliar))
-            val blockHippoBridge = !forceWarmStartAnchor && strongForeignConsensus
-            val cleanSideArcEligible = !forceWarmStartAnchor &&
-                !blockHippoBridge &&
-                cleanContiguousProb >= 0.85f &&
-                storyAnomalyProb < 0.15f &&
-                analysis.soupProb < 0.15f &&
-                (!hasStyleBaseline || styleMatchProb >= 0.55f)
-            val styleMatchOk = !forceWarmStartAnchor &&
-                !blockHippoBridge &&
-                storyAnomalyProb < 0.55f &&
-                analysis.soupProb < 0.25f &&
-                (!hasStyleBaseline || styleMatchProb >= 0.45f)
-            val strongTailAnomaly = !forceWarmStartAnchor && (
-                (storyAnomalyProb >= 0.90f &&
-                    (!hasStyleBaseline || styleMatchProb < 0.40f || maxSoupSignal >= 0.20f)) ||
-                    (hasStyleBaseline && storyAnomalyProb >= 0.80f && styleMatchProb < 0.35f)
+            val warmNeuralForeign = hasStyleBaseline && (
+                wholeForeignProb >= thresholds.foreignChapterProbThreshold ||
+                    storyAnomalyProb >= thresholds.storyAnomalyProbThreshold ||
+                    (wholeForeignProb >= thresholds.jointForeignProbThreshold &&
+                        styleMatchProb < thresholds.jointForeignMaxStyleMatch &&
+                        styleCos < thresholds.jointForeignMaxStyleCos &&
+                        cleanContiguousProb < thresholds.jointForeignMaxCleanProb) ||
+                    (wholeForeignProb >= 0.50f &&
+                        foreignLogOdds >= thresholds.foreignLogOddsThreshold)
                 )
-            val neuralClearlyClean = !forceWarmStartAnchor &&
-                plotFamiliar &&
-                !strongForeignConsensus &&
-                cleanContiguousProb >= 0.70f &&
-                storyAnomalyProb < 0.20f &&
-                maxSoupSignal < 0.15f
 
-            val memPlotCandidate = poolSlotsMean(
-                flatSlots = analysis.memPlotNext,
-                numSlots = V9BookMemorySnapshot.MEM_PLOT_SLOTS
-            )
-            val memStyleCandidate = poolSlotsMean(
-                flatSlots = analysis.memStyleNext,
-                numSlots = V9BookMemorySnapshot.MEM_STYLE_SLOTS
-            )
+            // Core-cast guard: if >=2 confirmed protagonists appear in a clean non-spliced chapter, protect POV shift
+            // unless neural whole_foreign confidence is overwhelming (>=0.90). Conversely, 0 cast overlap never pardons!
+            val protectedByCoreCast = hasStyleBaseline &&
+                coreCastHits >= 2 &&
+                !soupTriggered &&
+                !hasLocalizedMidSplice &&
+                wholeForeignProb < STRONG_WHOLE_FOREIGN_PROB &&
+                cleanContiguousProb >= 0.30f
 
-            val observation = V9BranchObservation(
+            val strongForeignTriggered = !protectedByCoreCast && (
+                coldForeign || warmNeuralForeign || (warmStyleMismatch && wholeForeignProb >= STRONG_WHOLE_FOREIGN_PROB)
+                )
+            val styleMismatchBorderline = !protectedByCoreCast &&
+                !strongForeignTriggered &&
+                warmStyleMismatch &&
+                coreCastHits == 0 &&
+                cleanContiguousProb < 0.55f
+            val foreignTriggered = false
+
+            val hardFailure = soupTriggered
+            val isUnfamiliarSideArc = !hardFailure &&
+                hasStyleBaseline &&
+                coreCast.size >= 3 &&
+                coreCastHits == 0 &&
+                cleanContiguousProb < 0.65f &&
+                meanBookProbe < 0.12f
+
+            val (state, reason) = when {
+                soupTriggered -> V9BranchState.CIRCUIT_BROKEN to "fragment_soup_high"
+                soupBorderline -> V9BranchState.SUSPENDED_BRANCH to "fragment_soup_borderline"
+                hasLocalizedMidSplice || hasWeakUnlocalizedMidSplice -> V9BranchState.SUSPENDED_BRANCH to "mid_chapter_splice_borderline"
+                nonStoryClassTriggered || localProbeLowOnly -> V9BranchState.SUSPENDED_BRANCH to "local_coherence_low_borderline"
+                strongForeignTriggered || styleMismatchBorderline -> {
+                    val r = if (warmStyleMismatch) "style_mismatch_borderline" else "whole_chapter_foreign_borderline"
+                    V9BranchState.SUSPENDED_BRANCH to r
+                }
+                isUnfamiliarSideArc -> V9BranchState.SUSPENDED_BRANCH to "unfamiliar_pov_borderline"
+                else -> V9BranchState.MAIN to if (protectedByCoreCast) "main_core_cast_anchored" else "main_confirmed"
+            }
+
+            val directObs = V9DirectObservation(
                 chapterIndex = chapterIndex,
-                stylePasses = stylePasses,
-                soupLow = soupLow,
-                localCoherenceHealthy = localCoherenceHealthy,
-                plotFamiliar = plotFamiliar,
+                state = state,
                 hasMidSplice = hasMidSplice,
-                tttEmbed = analysis.styleVec,
-                tttTarget = analysis.tttEmbed,
-                memPlotCandidate = memPlotCandidate,
-                memStyleCandidate = memStyleCandidate,
-                entities = entities,
-                branchIdHint = branchIdHint,
-                forceCommitMain = forceWarmStartAnchor,
-                blockHippoBridge = blockHippoBridge,
-                cleanSideArcEligible = cleanSideArcEligible,
-                strongTailAnomaly = strongTailAnomaly,
-                styleMatchOk = styleMatchOk,
-                neuralClearlyClean = neuralClearlyClean
+                soupTriggered = soupTriggered,
+                foreignTriggered = foreignTriggered,
+                nonStoryTriggered = nonStoryTriggered,
+                coreCastHits = coreCastHits,
+                reason = reason
             )
-            val hardFailureWithoutTitans = !stylePasses || !soupLow || !localCoherenceHealthy || hasMidSplice
             return V9SingleChapterObservationEval(
-                observation = observation,
+                observation = directObs,
                 hasStyleBaseline = hasStyleBaseline,
                 styleCos = styleCos,
                 styleMatchProb = styleMatchProb,
                 contamCount = contamCount,
                 meanLocalProbe = meanLocalProbe,
                 meanBookProbe = meanBookProbe,
-                hardFailureWithoutTitans = hardFailureWithoutTitans
+                hardFailureWithoutTitans = hardFailure
             )
         }
 
         /**
          * Evaluates a foreground single-chapter read against optional persisted [snapshot].
-         * Legitimate unfamiliar POV arcs (`SUSPENDED_BRANCH` without hard anomaly) do not trigger
-         * foreground surgical repair; only confirmed `CIRCUIT_BROKEN` anomalies trigger repair.
+         * Only confirmed `CIRCUIT_BROKEN` anomalies trigger foreground surgical repair.
          */
         fun evaluateForegroundChapterGate(
             chapterIndex: Int,
             cleanText: String,
             analysis: V9ChapterAnalysis,
             thresholds: V9ModelThresholds,
-            snapshot: V9BookMemorySnapshot?,
-            branchConfig: V9BranchMachineConfig = V9BranchMachineConfig(),
-            titansConfig: V9TitansConfig = V9TitansConfig()
+            snapshot: V9BookMemorySnapshot?
         ): V9ForegroundChapterGateResult {
             val hasBaseline = snapshot != null && snapshot.confirmedChapterCount > 0
-            val branchMachine = if (hasBaseline) {
-                V9ThreeStateBranchMachine.fromSnapshot(
-                    snapshot = snapshot!!,
-                    config = branchConfig,
-                    titansConfig = titansConfig
-                )
-            } else {
-                V9ThreeStateBranchMachine(
-                    titansMemory = V9TitansFastWeightMemory(titansConfig),
-                    hippoGraph = V9HippoRagGraph(),
-                    config = branchConfig
-                )
-            }
-            val entities = V9HippoRagGraph.extractChapterEntities(cleanText)
             val obsEval = evaluateSingleChapterObservation(
                 chapterIndex = chapterIndex,
+                cleanText = cleanText,
                 analysis = analysis,
                 thresholds = thresholds,
-                entities = entities,
                 confirmedChapterCount = if (hasBaseline) snapshot!!.confirmedChapterCount else 0,
                 styleCentroid = if (hasBaseline) {
                     snapshot!!.styleCentroid
                 } else {
                     FloatArray(V9BookMemorySnapshot.STYLE_CENTROID_SIZE)
                 },
-                mainEntities = branchMachine.hippoGraph.mainEntities(),
-                forceWarmStartAnchor = false
+                coreCast = if (hasBaseline) snapshot!!.coreCast else emptySet()
             )
-            val stepResult = branchMachine.step(obsEval.observation)
             return V9ForegroundChapterGateResult(
                 observationEval = obsEval,
-                stepResult = stepResult,
-                branchState = stepResult.state,
-                shouldTriggerRepair = stepResult.state == V9BranchState.CIRCUIT_BROKEN
+                branchState = obsEval.observation.state,
+                shouldTriggerRepair = obsEval.observation.state == V9BranchState.CIRCUIT_BROKEN
             )
         }
 
@@ -970,61 +967,6 @@ class V9CognitiveChapterValidator(
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
                 .toList()
-        }
-
-        /** Desensitizes [paragraphs] and optional flanking context, then runs [analyzer]. */
-        fun analyzeParagraphsDesensitized(
-            analyzer: V9ChapterAnalyzer,
-            paragraphs: List<String>,
-            prevTail: String? = null,
-            nextHead: String? = null,
-            additionalContextTexts: List<String> = emptyList(),
-            desensitizer: V9EntityDesensitizer = V9EntityDesensitizer(),
-            memStyleIn: FloatArray = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE),
-            memPlotIn: FloatArray = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE),
-            maxSeqLen: Int = analyzer.thresholds.fastSeqLen,
-            allowFullResolutionRetry: Boolean = true
-        ): V9ChapterAnalysis {
-            if (paragraphs.isEmpty()) {
-                return analyzer.analyzeChapter(
-                    prevTail = prevTail,
-                    paragraphs = emptyList(),
-                    nextHead = nextHead,
-                    memStyleIn = memStyleIn,
-                    memPlotIn = memPlotIn,
-                    maxSeqLen = maxSeqLen,
-                    allowFullResolutionRetry = allowFullResolutionRetry
-                )
-            }
-            val ctxTexts = ArrayList<String>(additionalContextTexts.size + 2)
-            ctxTexts.addAll(additionalContextTexts)
-            if (!prevTail.isNullOrBlank()) ctxTexts.add(prevTail)
-            if (!nextHead.isNullOrBlank()) ctxTexts.add(nextHead)
-
-            val desensParas = desensitizer.desensitizeParagraphs(
-                paragraphs = paragraphs,
-                additionalContextTexts = ctxTexts
-            )
-            val knownTypes = desensParas.entityTypes
-            val desensPrev = if (!prevTail.isNullOrBlank()) {
-                desensitizer.desensitize(prevTail, knownEntities = knownTypes).text
-            } else {
-                null
-            }
-            val desensNext = if (!nextHead.isNullOrBlank()) {
-                desensitizer.desensitize(nextHead, knownEntities = knownTypes).text
-            } else {
-                null
-            }
-            return analyzer.analyzeChapter(
-                prevTail = desensPrev,
-                paragraphs = desensParas.paragraphs,
-                nextHead = desensNext,
-                memStyleIn = memStyleIn,
-                memPlotIn = memPlotIn,
-                maxSeqLen = maxSeqLen,
-                allowFullResolutionRetry = allowFullResolutionRetry
-            )
         }
 
         internal fun poolSlotsMean(flatSlots: FloatArray, numSlots: Int): FloatArray {

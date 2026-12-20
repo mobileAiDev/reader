@@ -363,6 +363,13 @@ object SourceEngineCatalogMarkRegistry {
                     )
                 }
                 if (markSet.coversChapter(payload.index)) return MarkResolution.Clear
+                if (markSet.isV9MarkSet()) {
+                    return if (markSet.isAuthoritativeV9Run()) {
+                        runtimeContentMarksByChapterLink[link]?.let(MarkResolution::Found) ?: MarkResolution.Clear
+                    } else {
+                        MarkResolution.NoRegistry
+                    }
+                }
             } else {
                 staleIndexRegistry = true
             }
@@ -384,6 +391,13 @@ object SourceEngineCatalogMarkRegistry {
                         )
                     }
                     if (markSet.coversChapter(payload.index)) return MarkResolution.Clear
+                    if (markSet.isV9MarkSet()) {
+                        return if (markSet.isAuthoritativeV9Run()) {
+                            runtimeContentMarksByChapterLink[link]?.let(MarkResolution::Found) ?: MarkResolution.Clear
+                        } else {
+                            MarkResolution.NoRegistry
+                        }
+                    }
                 } else {
                     staleIndexRegistry = true
                 }
@@ -410,12 +424,20 @@ object SourceEngineCatalogMarkRegistry {
         marks: List<V8ChapterMarkResult>,
         allowCatalogGrowth: Boolean
     ) {
+        val decisiveIncoming = marks.filter { it.state != V8ChapterMarkState.INCONCLUSIVE }
+        val incomingTitleKeys = decisiveIncoming.mapNotNull { normalizedChapterTitle(it.chapterTitle).takeIf(String::isNotBlank) }.toSet()
+        val incomingIndexes = decisiveIncoming.map { it.chapterIndex }.toSet()
         val titleMarks = marksByBookIdentityTitle.getOrPut(bookIdentityKey) { LinkedHashMap() }
         titleMarks.keys.toList().forEach { titleKey ->
             val remaining = titleMarks[titleKey].orEmpty()
                 .filterNot { titleMark ->
-                    titleMark.sourceBookKey == sourceBookKey &&
-                        titleMark.catalogIdentity == catalogIdentity
+                    titleMark.sourceBookKey == sourceBookKey && (
+                        titleMark.catalogIdentity == catalogIdentity ||
+                            (catalogIdentity != null &&
+                                titleMark.catalogIdentity != null &&
+                                (titleKey in incomingTitleKeys || titleMark.mark.chapterIndex in incomingIndexes) &&
+                                titleMark.catalogIdentity.isTailAppendedBy(catalogIdentity))
+                        )
                 }
             if (remaining.isEmpty()) {
                 titleMarks.remove(titleKey)
@@ -467,11 +489,14 @@ object SourceEngineCatalogMarkRegistry {
         exactMark: V8ChapterMarkResult
     ): V8ChapterMarkResult? {
         if (exactMark.state.isHiddenSourceIntegrityState()) return null
+        // V9 exact NORMAL/INCONCLUSIVE marks must not be overridden by another source's hidden mark.
+        if (exactMarkSet.isV9MarkSet() || isV9Mark(exactMark)) return null
         val ambiguousExactMark = exactMark.state == V8ChapterMarkState.INCONCLUSIVE
         if (!ambiguousExactMark && !exactMarkSet.hasNearbyHiddenMark(exactMark.chapterIndex)) return null
         return titleMarksFor(bookIdentityKey, titleKey, currentCatalogIdentity, currentSourceBookKey)
             .filter { titleMark ->
-                titleMark.sourceBookKey != currentSourceBookKey || ambiguousExactMark
+                !isV9Mark(titleMark.mark) &&
+                    (titleMark.sourceBookKey != currentSourceBookKey || ambiguousExactMark)
             }
             .map { titleMark -> titleMark.mark }
             .filter { mark -> mark.state.isHiddenSourceIntegrityState() }
@@ -508,7 +533,8 @@ object SourceEngineCatalogMarkRegistry {
         val candidates = titleMarksFor(bookIdentityKey, titleKey, currentCatalogIdentity)
             .filter { titleMark ->
                 titleMark.sourceBookKey != currentSourceBookKey &&
-                    titleMark.mark.state != V8ChapterMarkState.NON_STORY
+                    titleMark.mark.state != V8ChapterMarkState.NON_STORY &&
+                    !isV9Mark(titleMark.mark)
             }
         return candidates
             .filter { titleMark -> titleMark.mark.state.isHiddenSourceIntegrityState() }
@@ -568,11 +594,25 @@ object SourceEngineCatalogMarkRegistry {
         return normalizedIdentityPart(value)
     }
 
+    private fun isV9Mark(mark: V8ChapterMarkResult): Boolean {
+        return mark.reasons.any { reason -> reason.startsWith("v9 branch=") }
+    }
+
     private data class MarkSet(
         val catalogIdentity: CatalogIdentity?,
         val byChapterIndex: Map<Int, V8ChapterMarkResult>,
         val coveredChapterIndexes: Set<Int>?
     ) {
+        fun isV9MarkSet(): Boolean {
+            return byChapterIndex.values.any { mark ->
+                mark.reasons.any { reason -> reason.startsWith("v9 branch=") }
+            }
+        }
+
+        fun isAuthoritativeV9Run(): Boolean {
+            return isV9MarkSet() && byChapterIndex.size >= AUTHORITATIVE_V9_MIN_MARKS
+        }
+
         fun matches(currentCatalogIdentity: CatalogIdentity?): Boolean {
             return catalogIdentity == null || catalogIdentity == currentCatalogIdentity
         }
@@ -734,6 +774,7 @@ object SourceEngineCatalogMarkRegistry {
     }
 
     private const val CROSS_SOURCE_BOUNDARY_OVERRIDE_RADIUS = 8
+    private const val AUTHORITATIVE_V9_MIN_MARKS = 8
 }
 
 fun TxtChapter.hasHiddenSourceIntegrityMark(): Boolean {

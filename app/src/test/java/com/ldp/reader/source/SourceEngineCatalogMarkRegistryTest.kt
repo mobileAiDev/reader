@@ -905,4 +905,52 @@ class SourceEngineCatalogMarkRegistryTest {
     private fun reason(value: String): String {
         return sourceIntegrityPersistedReason(listOf(value))
     }
+
+    @Test
+    fun v9MarksDoNotSufferCrossSourceBoundaryOverrideOrTitleLeakage() {
+        val v9Source = source("https://v9-main.example")
+        val otherSource = source("https://other-noisy.example")
+        val v9Book = book(v9Source, "https://v9-main.example/book/1")
+        val otherBook = book(otherSource, "https://other-noisy.example/book/1")
+        val displayedChapters = (1..12).map { index ->
+            val title = if (index == 8 || index == 9) "Chapter $index" else "Chapter $index"
+            chapterBean(chapter(v9Book, index, title))
+        }
+        val catalogIdentity = SourceEngineCatalogMarkRegistry.catalogIdentity((1..12).map { "Chapter $it" })
+
+        SourceEngineCatalogMarkRegistry.record(
+            SourceEngineCatalogMarkRegistry.sourceBookKey(otherSource.sourceUrl, otherBook.bookUrl),
+            "other",
+            otherSource.sourceUrl,
+            otherBook.name,
+            otherBook.author,
+            listOf(
+                mark(8, "Chapter 8", V8ChapterMarkState.WRONG),
+                mark(9, "Chapter 9", V8ChapterMarkState.WRONG)
+            ),
+            catalogIdentity = catalogIdentity
+        )
+        SourceEngineCatalogMarkRegistry.record(
+            SourceEngineCatalogMarkRegistry.sourceBookKey(v9Source.sourceUrl, v9Book.bookUrl),
+            "v9",
+            v9Source.sourceUrl,
+            v9Book.name,
+            v9Book.author,
+            listOf(
+                mark(8, "Chapter 8", V8ChapterMarkState.NORMAL).copy(
+                    reasons = listOf("v8 status=NORMAL type=NONE offset=null", "v9 branch=MAIN reason=main_confirmed")
+                ),
+                mark(10, "Chapter 10", V8ChapterMarkState.WRONG).copy(
+                    reasons = listOf("v8 status=WRONG_CONFIRMED type=WHOLE_CHAPTER_FOREIGN_TEXT offset=null", "v9 branch=CIRCUIT_BROKEN reason=style_mismatch")
+                )
+            ),
+            catalogIdentity = catalogIdentity,
+            coveredChapterIndexes = setOf(8, 10)
+        )
+
+        SourceEngineCatalogMarkRegistry.applyToBookChapters(displayedChapters)
+        assertEquals(V8ChapterMarkState.NORMAL.name, displayedChapters[7].sourceIntegrityState)
+        assertEquals(null, displayedChapters[8].sourceIntegrityState)
+        assertEquals(V8ChapterMarkState.WRONG.name, displayedChapters[9].sourceIntegrityState)
+    }
 }

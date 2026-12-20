@@ -206,7 +206,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private val v9ChapterHotReplacedListener: ((SourceChapterHotReplaceEvent) -> Unit)? = null,
     private val enableV9ProgressivePrefixDisplay: Boolean = false,
     private val v9DecoupledPipelineEnabled: () -> Boolean = { SourceEngineV8BgeModelProvider.isV9ModelBundled() },
-    private val v9Validator: ((V8SourceRunRequest) -> V8SourceRunResult)? = null
+    private val v9Validator: ((V8SourceRunRequest) -> V8SourceRunResult)? = null,
+    private val v8MaintenanceLifecycleListener: SourceEngineMaintenanceLifecycleListener? = null
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -249,7 +250,13 @@ class SourceEngineReaderContentProvider internal constructor(
     private var v8MaintenanceJob: Job? = null
     private val v8ChapterMarks = Collections.synchronizedMap(mutableMapOf<String, Map<Int, V8ChapterMarkResult>>())
     private val v9ParagraphDiagnostics = ConcurrentHashMap<String, ConcurrentHashMap<Int, V9ParagraphDiagnostic>>()
-    private val activeP2DownloadJobsByBook = ConcurrentHashMap<String, Job>()
+    private data class ActiveP2Download(
+        val job: Job,
+        val sourceBookKey: String,
+        val bookName: String,
+        val author: String
+    )
+    private val activeP2DownloadJobsByBook = ConcurrentHashMap<String, ActiveP2Download>()
     @Volatile
     private var cachedV9Thresholds: V9ModelThresholds? = null
     private val v8SharedProbeLock = Any()
@@ -284,6 +291,9 @@ class SourceEngineReaderContentProvider internal constructor(
             },
             recommendedConcurrency = { sourceUrl ->
                 engineFetcher.recommendedProbeConcurrency(sourceUrl, V9_LOCAL_DOWNLOAD_DEFAULT_CONCURRENCY)
+            },
+            waitForHigherPriorityNetworkIdle = { operation, key, priority ->
+                waitForHigherPriorityNetworkIdle(operation, key, priority)
             }
         )
     }
@@ -7596,6 +7606,33 @@ class SourceEngineReaderContentProvider internal constructor(
                     )
                 }
                 scheduleV8Once("reading-tier-persisted")
+                if (v9DecoupledPipelineEnabled() && triggerV8 && !maintenanceOnly && wrongChapterAnalysisEnabled()) {
+                    val primaryResolved = v8ValidationResolvedBookForContentTier(waterfall, collBookBean, mode)
+                        ?: loadReadableBookWithTimeout(sourceBook, detailProbeEngine, DETAIL_PROBE_TIMEOUT_MS)?.also { resolved ->
+                            promoteTrustedResolvedBookInWaterfall(waterfall, resolved, mode)
+                        }
+                    if (primaryResolved != null) {
+                        scheduleV8Once("reading-tier-v9-single-source")
+                        if (persist) {
+                            persistVerifiedTier(waterfall, tierShelfBookId(collBookBean))
+                        }
+                        AiBridgeTrace.state(
+                            "source_content_tier_prepare_finished",
+                            sourceBook.name,
+                            AiBridgeTrace.fields(
+                                "ready" to true,
+                                "status" to SourceContentTierPrepareResult.READY.name.lowercase(),
+                                "mode" to mode.name.lowercase(),
+                                "persist" to persist,
+                                "singleSourceV9Isolation" to true,
+                                "trustedAfter" to verifiedBookCount(waterfall),
+                                "hasCover" to hasTrustedCover(waterfall),
+                                "durationMs" to (System.currentTimeMillis() - startedAt)
+                            )
+                        )
+                        return@withContext SourceContentTierPrepareResult.READY
+                    }
+                }
                 val skipReadingLightPersonalRefresh =
                     mode.usesLightweightTier &&
                         synchronized(waterfall.candidates) { waterfall.candidates.size >= tierTargetSize }
@@ -7759,6 +7796,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 if (v8MaintenanceJob === coroutineContext[Job]) {
                     v8MaintenanceStarted.set(false)
                     v8MaintenanceJob = null
+                    v8MaintenanceLifecycleListener?.onMaintenanceIdle("loop-exit")
                 }
             }
         }
@@ -7778,18 +7816,20 @@ class SourceEngineReaderContentProvider internal constructor(
                 }
             }
         }
-        val job = v8MaintenanceJob ?: return
-        if (!job.isActive) return
-        AiBridgeTrace.event(
-            "source_catalog_v8_maintenance_stopped",
-            "global",
-            AiBridgeTrace.fields("reason" to reason)
-        )
-        job.cancel(CancellationException("stopLowPriorityV8Maintenance:$reason"))
-        v8MaintenanceStarted.set(false)
-        if (v8MaintenanceJob === job) {
-            v8MaintenanceJob = null
+        val job = v8MaintenanceJob
+        if (job != null && job.isActive) {
+            AiBridgeTrace.event(
+                "source_catalog_v8_maintenance_stopped",
+                "global",
+                AiBridgeTrace.fields("reason" to reason)
+            )
+            job.cancel(CancellationException("stopLowPriorityV8Maintenance:$reason"))
+            v8MaintenanceStarted.set(false)
+            if (v8MaintenanceJob === job) {
+                v8MaintenanceJob = null
+            }
         }
+        v8MaintenanceLifecycleListener?.onMaintenanceIdle(reason)
     }
 
     private suspend fun runLowPriorityV8MaintenanceCycle(collectedBooksProvider: () -> List<CollBookBean>): Int {
@@ -7806,11 +7846,18 @@ class SourceEngineReaderContentProvider internal constructor(
             )
         )
         var retryBooks = 0
-        val coldCandidates = candidates.filterNot { candidate -> candidate.cacheState == V8MaintenanceCacheState.CURRENT }
-        for (candidate in coldCandidates) {
-            retryBooks += runLowPriorityV8MaintenanceBook(candidate)
-        }
         val currentCacheCandidates = candidates.filter { candidate -> candidate.cacheState == V8MaintenanceCacheState.CURRENT }
+        val coldCandidates = candidates.filterNot { candidate -> candidate.cacheState == V8MaintenanceCacheState.CURRENT }
+        if (coldCandidates.isNotEmpty()) {
+            try {
+                for (candidate in coldCandidates) {
+                    v8MaintenanceLifecycleListener?.onMaintenanceActive()
+                    retryBooks += runLowPriorityV8MaintenanceBook(candidate)
+                }
+            } finally {
+                v8MaintenanceLifecycleListener?.onMaintenanceIdle("cycle-finished")
+            }
+        }
         currentCacheCandidates.chunked(V8_MAINTENANCE_CACHED_BOOK_CONCURRENCY).forEach { chunk ->
             val retries = supervisorScope {
                 chunk.map { candidate ->
@@ -8408,7 +8455,15 @@ class SourceEngineReaderContentProvider internal constructor(
         cacheIdentity: SourceEngineV8MarkCache.Identity,
         v8RequestScope: SourceRequestScope
     ) {
-        val storyChapters = extractStoryChapters(resolved)
+        val rawStoryChapters = extractStoryChapters(resolved)
+        val storyChapters = if (rawStoryChapters.size >= 2 &&
+            rawStoryChapters.first().index > rawStoryChapters.last().index &&
+            rawStoryChapters.zipWithNext().count { (a, b) -> a.index > b.index } >= rawStoryChapters.size / 2
+        ) {
+            rawStoryChapters.sortedBy { it.index }
+        } else {
+            rawStoryChapters
+        }
         if (storyChapters.isEmpty()) {
             v8ValidationTracker.updateFullCatalogProgress(
                 trackerKey,
@@ -8475,16 +8530,26 @@ class SourceEngineReaderContentProvider internal constructor(
         try {
             if (useDynamicProbe) {
                 // Cancel any previous detached P2 silent download for the same book before starting a new epoch.
-                activeP2DownloadJobsByBook.remove(bookKey)?.cancel(CancellationException("superseded_v9_p2_download"))
-                val p2RequestScope = newSourceRequestScope(
-                    operation = "v9-p2-download",
+                activeP2DownloadJobsByBook.remove(bookKey)?.job?.cancel(CancellationException("superseded_v9_p2_download"))
+                val p1ProbeActive = AtomicBoolean(true)
+                cacheBookIds.forEach { cacheId ->
+                    SourceEngineContentCachePolicy.markFreshForFolder(File(bookCacheFolderPath(cacheId)))
+                }
+                val p1RequestScope = newSourceRequestScope(
+                    operation = "v9-p1-probe-download",
                     key = resolved.detail.name,
                     parent = null,
                     priority = SourceRequestPriority.BACKGROUND
                 )
+                val p2LowRequestScope = newSourceRequestScope(
+                    operation = "v9-p2-silent-cache",
+                    key = resolved.detail.name,
+                    parent = null,
+                    priority = SourceRequestPriority.BACKGROUND_LOW
+                )
                 val downloadJob = v8BackgroundScope.launch(start = CoroutineStart.LAZY) {
                     try {
-                        withContext(sourceRequestContext(p2RequestScope)) {
+                        withContext(sourceRequestContext(p1RequestScope)) {
                             localChapterDownloader.downloadBookChapters(
                                 resolved = resolved,
                                 storyChapters = storyChapters,
@@ -8497,19 +8562,37 @@ class SourceEngineReaderContentProvider internal constructor(
                                 },
                                 onPositionsFailed = { failed ->
                                     failedPositions.addAll(failed)
+                                },
+                                onPositionsSkippedProtected = { skipped ->
+                                    failedPositions.addAll(skipped)
+                                },
+                                isP1ProbeActiveProvider = { p1ProbeActive.get() },
+                                batchExecutionContextProvider = { tier ->
+                                    if (tier == SourceEngineLocalChapterDownloader.DownloadTier.P2_SILENT_FULL_CACHE) {
+                                        sourceRequestContext(p2LowRequestScope)
+                                    } else {
+                                        sourceRequestContext(p1RequestScope)
+                                    }
                                 }
                             )
                         }
                     } finally {
-                        cancelSourceRequests(p2RequestScope)
+                        cancelSourceRequests(p1RequestScope)
+                        cancelSourceRequests(p2LowRequestScope)
                         downloadDone.set(true)
                         wakeChannel.trySend(Unit)
                         wakeChannel.close()
                     }
                 }
-                activeP2DownloadJobsByBook[bookKey] = downloadJob
+                val p2Entry = ActiveP2Download(
+                    job = downloadJob,
+                    sourceBookKey = bookKey,
+                    bookName = resolved.detail.name,
+                    author = resolved.detail.author
+                )
+                activeP2DownloadJobsByBook[bookKey] = p2Entry
                 downloadJob.invokeOnCompletion {
-                    activeP2DownloadJobsByBook.remove(bookKey, downloadJob)
+                    activeP2DownloadJobsByBook.remove(bookKey, p2Entry)
                 }
                 downloadJob.start()
 
@@ -8536,20 +8619,27 @@ class SourceEngineReaderContentProvider internal constructor(
                         failedDownloadPositionsProvider = { failedPositions.toSet() }
                     )
                 } catch (t: Throwable) {
+                    p1ProbeActive.set(false)
                     if (downloadJob.isActive) {
                         downloadJob.cancel()
                     }
                     throw t
+                } finally {
+                    p1ProbeActive.set(false)
                 }
                 if (summary.phase == SourceEngineV8ScanPhase.CACHE_HIT ||
-                    summary.phase == SourceEngineV8ScanPhase.CANCELLED
+                    summary.phase == SourceEngineV8ScanPhase.CANCELLED ||
+                    summary.phase == SourceEngineV8ScanPhase.FAILED
                 ) {
                     if (downloadJob.isActive) {
                         downloadJob.cancel()
                     }
                 }
-                // For COMPLETED long books, leave P2 full-book silent cache running in v8BackgroundScope.
+                // For COMPLETED long books, P1 probe is finished and detached P2 silent cache auto-demotes to BACKGROUND_LOW.
             } else {
+                cacheBookIds.forEach { cacheId ->
+                    SourceEngineContentCachePolicy.markFreshForFolder(File(bookCacheFolderPath(cacheId)))
+                }
                 coroutineScope {
                     val downloadJob = launch {
                         try {
@@ -8617,7 +8707,15 @@ class SourceEngineReaderContentProvider internal constructor(
         reason: String = "local-cache-only"
     ): SourceEngineV9LocalInferenceEngine.InferenceSummary {
         val waterfall = rememberBookContentWaterfall(resolved.book)
-        val storyChapters = extractStoryChapters(resolved)
+        val rawStoryChapters = extractStoryChapters(resolved)
+        val storyChapters = if (rawStoryChapters.size >= 2 &&
+            rawStoryChapters.first().index > rawStoryChapters.last().index &&
+            rawStoryChapters.zipWithNext().count { (a, b) -> a.index > b.index } >= rawStoryChapters.size / 2
+        ) {
+            rawStoryChapters.sortedBy { it.index }
+        } else {
+            rawStoryChapters
+        }
         val cacheBookIds = resolveChapterCacheBookIds(bookId, collBookBean, resolved)
         val cacheIdentity = v8MarkCacheIdentity(resolved)
         val validationKey = v8ValidationKey(resolved)
@@ -8969,6 +9067,7 @@ class SourceEngineReaderContentProvider internal constructor(
         val target = resolveDiskChapterFile(bookId, chapterTitle, chapterLink) ?: return false
         val folder = target.parentFile ?: return false
         if (!folder.exists() && !folder.mkdirs()) return false
+        SourceEngineContentCachePolicy.markFreshForFolder(folder)
         val tmp = File(folder, "${target.name}.${System.nanoTime()}.tmp")
         return try {
             FileOutputStream(tmp).use { fos ->
@@ -11959,16 +12058,26 @@ class SourceEngineReaderContentProvider internal constructor(
         }.getOrNull()
         val sourceBookKeys = linkedSetOf<String>()
         route?.let { payload ->
-            val key = SourceEngineBookRoute.sourceBookKey(payload)
-            sourceBookKeys += key
-            activeP2DownloadJobsByBook.remove(key)?.cancel(
-                CancellationException("cancelV8ValidationForBook:$reason")
-            )
+            sourceBookKeys += SourceEngineBookRoute.sourceBookKey(payload)
+        }
+        val bookName = route?.name ?: collBookBean?.title
+        val author = route?.author ?: collBookBean?.author
+        val normName = bookName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val normAuthor = author?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        activeP2DownloadJobsByBook.entries.toList().forEach { (key, entry) ->
+            val matchesKey = key in sourceBookKeys || entry.sourceBookKey in sourceBookKeys
+            val matchesTitle = normName.isNotBlank() &&
+                entry.bookName.trim().lowercase(Locale.ROOT) == normName &&
+                (normAuthor.isBlank() || entry.author.trim().lowercase(Locale.ROOT) == normAuthor)
+            if (matchesKey || matchesTitle) {
+                activeP2DownloadJobsByBook.remove(key, entry)
+                entry.job.cancel(CancellationException("cancelV8ValidationForBook:$reason"))
+            }
         }
         return v8ValidationTracker.cancelBook(
             sourceBookKeys = sourceBookKeys,
-            bookName = route?.name ?: collBookBean?.title,
-            author = route?.author ?: collBookBean?.author,
+            bookName = bookName,
+            author = author,
             cause = CancellationException("cancelV8ValidationForBook:$reason")
         )
     }
@@ -12890,10 +12999,18 @@ class SourceEngineReaderContentProvider internal constructor(
             targetChapterIndex = targetChapterIndex
         )
         if (neighborBean != null && neighborBean.link != currentBookChapter.link) {
+            val contiguous = V9CognitiveChapterValidator.areChaptersOrdinalContiguous(
+                prevTitle = neighborBean.title.orEmpty(),
+                prevIndex = targetChapterIndex,
+                currentTitle = currentChapter.name,
+                currentIndex = currentChapter.index
+            )
+            if (!contiguous) return null
             val blockedByUnrepairedMark = neighborBean.sourceIntegrityState in setOf(
                 V8ChapterMarkState.WRONG.name,
                 V8ChapterMarkState.NON_STORY.name,
-                V8ChapterMarkState.BAD_EXTRACTION.name
+                V8ChapterMarkState.BAD_EXTRACTION.name,
+                V8ChapterMarkState.INCONCLUSIVE.name
             ) && !SourceEngineCatalogMarkRegistry.isRuntimeReadableContent(neighborBean.link)
             if (blockedByUnrepairedMark) return null
             readDiskCachedChapterText(cacheBookIds, neighborBean.title, neighborBean.link)?.let { return it }
@@ -12920,13 +13037,19 @@ class SourceEngineReaderContentProvider internal constructor(
             findNeighborSourceChapter(res, currentChapter, targetChapterIndex)
         }
         if (neighborSourceChapter != null && neighborSourceChapter.chapterUrl != currentChapter.chapterUrl) {
+            val contiguous = V9CognitiveChapterValidator.areChaptersOrdinalContiguous(
+                prevTitle = neighborSourceChapter.name,
+                prevIndex = neighborSourceChapter.index,
+                currentTitle = currentChapter.name,
+                currentIndex = currentChapter.index
+            )
+            if (!contiguous) return null
             val neighborLink = SourceEngineBookRoute.chapterId(neighborSourceChapter)
             val neighborMarkState = resolved.let { res ->
                 v8ChapterMarks[v8ValidationKey(res)]?.get(neighborSourceChapter.index)?.state
             }
             val blockedByUnrepairedMark = neighborMarkState != null &&
                 neighborMarkState != V8ChapterMarkState.NORMAL &&
-                neighborMarkState != V8ChapterMarkState.INCONCLUSIVE &&
                 !SourceEngineCatalogMarkRegistry.isRuntimeReadableContent(neighborLink)
             if (blockedByUnrepairedMark) return null
             readDiskCachedChapterText(cacheBookIds, neighborSourceChapter.name, neighborLink)?.let { return it }
@@ -12938,7 +13061,6 @@ class SourceEngineReaderContentProvider internal constructor(
             readSharedProbeCachedCleanText(probeKey)?.let { return it }
         }
 
-        readSharedProbeCachedCleanTextByPrefix("${currentSourceBookKey}\n$targetChapterIndex\n")?.let { return it }
         return null
     }
 

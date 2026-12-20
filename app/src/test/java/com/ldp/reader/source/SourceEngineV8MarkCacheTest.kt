@@ -387,7 +387,7 @@ class SourceEngineV8MarkCacheTest {
                 Charsets.UTF_8
             )
 
-            assertEquals(43, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+            assertEquals(45, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
             assertNull(cache.load(identity))
         } finally {
             root.deleteRecursively()
@@ -1013,5 +1013,99 @@ class SourceEngineV8MarkCacheTest {
 
     private fun repeatedContent(index: Int, prefix: String = "same"): String {
         return (1..50).joinToString(" ") { part -> "$prefix chapter $index paragraph $part keeps enough words" }
+    }
+
+    @Test
+    fun doesNotPromoteV9SuspendedBranchToWrongOnReload() {
+        val root = Files.createTempDirectory("v9-mark-cache-no-promote").toFile()
+        try {
+            val cache = SourceEngineV8MarkCache { root }
+            val identity = identity(catalogSize = 100, lastTitle = "Chapter 100")
+            val v9Marks = (1..8).map { idx ->
+                mark(idx, V8ChapterMarkState.NORMAL).copy(
+                    reasons = listOf(
+                        "v8 status=NORMAL type=NONE offset=null",
+                        "v9 branch=MAIN reason=main_confirmed",
+                        "v9 soup=0.0050"
+                    )
+                )
+            } + (9..12).map { idx ->
+                mark(idx, V8ChapterMarkState.INCONCLUSIVE).copy(
+                    reasons = listOf(
+                        "v8 status=SUSPECT_RECHECK_REQUIRED type=POSSIBLE_TAIL_CLUSTER offset=null",
+                        "v9 branch=SUSPENDED_BRANCH reason=style_mismatch",
+                        "v9 soup=0.4000"
+                    )
+                )
+            }
+            assertEquals(
+                true,
+                cache.save(
+                    identity = identity,
+                    sourceLabel = "v9@example",
+                    marks = v9Marks,
+                    contentDigest = "v9-digest",
+                    targetChapterIndexes = (1..12).toList(),
+                    probeCompleted = true
+                )
+            )
+            val loaded = cache.load(identity)
+            assertNotNull(loaded)
+            assertEquals(true, loaded!!.probeCompleted)
+            assertEquals(
+                0,
+                loaded.marks.count { it.state == V8ChapterMarkState.WRONG }
+            )
+            assertEquals(
+                4,
+                loaded.marks.count { it.state == V8ChapterMarkState.INCONCLUSIVE }
+            )
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun rejectsPoisonedLegacyV9ExtrapolatedOrFakeCoverageCaches() {
+        val root = Files.createTempDirectory("v9-mark-cache-poisoned").toFile()
+        try {
+            val cache = SourceEngineV8MarkCache { root }
+            val extId = identity(catalogSize = 100, lastTitle = "Ext 100")
+            cache.save(
+                identity = extId,
+                sourceLabel = "v9@example",
+                marks = listOf(
+                    mark(10, V8ChapterMarkState.WRONG).copy(
+                        reasons = listOf(
+                            "v9 branch=CIRCUIT_BROKEN reason=dynamic_probe_bracket_extrapolated",
+                            "v9 extrapolatedTailRot=true"
+                        )
+                    )
+                ),
+                contentDigest = "d1",
+                targetChapterIndexes = listOf(10),
+                probeCompleted = true
+            )
+            assertNull(cache.load(extId))
+            assertEquals(0, cache.summaries().size)
+
+            val fakeCovId = identity(catalogSize = 100, lastTitle = "FakeCov 100")
+            cache.save(
+                identity = fakeCovId,
+                sourceLabel = "v9@example",
+                marks = listOf(
+                    mark(10, V8ChapterMarkState.NORMAL).copy(
+                        reasons = listOf("v9 branch=MAIN reason=main_confirmed")
+                    )
+                ),
+                contentDigest = "d2",
+                targetChapterIndexes = (1..100).toList(),
+                probeCompleted = null
+            )
+            assertNull(cache.load(fakeCovId))
+            assertEquals(0, cache.summaries().size)
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

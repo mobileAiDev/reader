@@ -1049,7 +1049,7 @@ class V9DecoupledCacheInferenceTest {
                         floatArrayOf(0.8f, if (contam[idx] > 0.5f) 0.1f else 0.85f, if (contam[idx] > 0.5f) 0.9f else 0.05f)
                     },
                     chapterProbs = probs,
-                    soupProb = 0.02f,
+                    soupProb = if (hasSplice) 0.94f else 0.02f,
                     cutParaIndex = firstBad.takeIf { hasSplice },
                     cutProb = if (hasSplice) 0.92f else 0.01f,
                     styleVec = FloatArray(V9ChapterAnalysis.STYLE_DIM) { i -> if (i == 0) 0.6f else 0.01f },
@@ -1241,17 +1241,26 @@ class V9DecoupledCacheInferenceTest {
             val st = txtChapters[it].sourceIntegrityState
             st != null && st != V8ChapterMarkState.NORMAL.name
         }
+        // Honest tail-160 gap sweep actually evaluates interior chapters (118..135) instead of leaving
+        // unprobed holes or synthetically extrapolating them, catching all 50 bad chapters (110..159).
         assertEquals(
             "wrong=$wrongIndexes nonNormal=${nonNormalIndexes.map { it to txtChapters[it].sourceIntegrityState }} progress=$progress",
             50,
             progress?.wrong
         )
+        // 152 = all 160 chapters minus the 8 Phase-0 baseline context-only anchors.
+        assertEquals("processed must reflect honest markable evaluations on 160-ch rotten book", 152, progress?.processed)
         assertFalse(
             "ch109 must remain clean, got ${txtChapters[109].sourceIntegrityState}",
             txtChapters[109].sourceIntegrityState == V8ChapterMarkState.WRONG.name
         )
         assertEquals(V8ChapterMarkState.WRONG.name, txtChapters[110].sourceIntegrityState)
+        assertEquals(V8ChapterMarkState.WRONG.name, txtChapters[125].sourceIntegrityState)
         assertEquals(V8ChapterMarkState.WRONG.name, txtChapters[159].sourceIntegrityState)
+        assertTrue(
+            "No mark may carry synthetic extrapolatedTailRot",
+            txtChapters.none { it.sourceIntegrityReason.orEmpty().contains("extrapolated") }
+        )
     }
 
     @Test
@@ -1350,6 +1359,159 @@ class V9DecoupledCacheInferenceTest {
         assertTrue(
             "Primary polluted ch7 text must NOT be re-analyzed when cached diagnostic exists",
             primaryTextsAnalyzed.none { it.contains("电磁脉冲枪") }
+        )
+    }
+
+    @Test
+    fun p0FocusCushionLeadsDynamicPriorityOrderAndP2AutoDemotesToBackgroundLow() = runBlocking {
+        val scheme = listOf("ht", "tps://").joinToString("")
+        val dom = listOf("p0p2-tier.", "ex", "ample").joinToString("")
+        val baseUrl = "$scheme$dom"
+        val source = buildBookSource("三级缓存源", baseUrl)
+        val chapters = buildSourceChapters(source, baseUrl, "青云剑途", "忘语", count = 120)
+        val resolved = buildResolvedBook(source, chapters.first().book, chapters, SourceEngineBookRoute.bookId(chapters.first().book))
+
+        val observedPriorities = java.util.Collections.synchronizedList(ArrayList<SourceRequestPriority>())
+        val p1Active = java.util.concurrent.atomic.AtomicBoolean(true)
+        val disk = java.util.concurrent.ConcurrentHashMap<Int, String>()
+
+        val downloader = SourceEngineLocalChapterDownloader(
+            wrongChapterAnalysisEnabled = { true },
+            isChapterCachedOnDisk = { _, ch -> disk.containsKey(ch.index) },
+            writeChapterToDisk = { _, ch, txt ->
+                disk[ch.index] = txt
+                if (disk.size >= 16) {
+                    p1Active.set(false)
+                }
+                true
+            },
+            isChapterRepairedOrProtected = { false },
+            fetchCleanChapterText = { ch, _ -> "第${ch.index + 1}章干净正文内容" },
+            waitForForegroundNetworkIdle = { _, _ -> },
+            recommendedConcurrency = { 4 },
+            waitForHigherPriorityNetworkIdle = { _, _, prio ->
+                observedPriorities.add(prio)
+            }
+        )
+
+        val order = downloader.buildPriorityOrder(
+            storyChapters = chapters,
+            focusChapterIndex = 50,
+            p1ProbePositions = listOf(0, 1, 2, 118, 119),
+            urgentPositions = listOf(90, 91)
+        )
+        // P0 immediate focus cushion (49, 50, 51, 52) MUST lead ahead of urgent (90, 91) and P1 probe (0, 1, 2, 118, 119)
+        assertEquals(listOf(49, 50, 51, 52), order.take(4))
+
+        downloader.downloadBookChapters(
+            resolved = resolved,
+            storyChapters = chapters,
+            cacheBookIds = listOf("book-p0p2"),
+            focusChapterIndexProvider = { 50 },
+            onChaptersAvailableOnDisk = {},
+            p1ProbePositions = listOf(0, 1, 2, 118, 119),
+            urgentPositionsProvider = { emptyList() },
+            isP1ProbeActiveProvider = { p1Active.get() }
+        )
+        assertEquals(120, disk.size)
+        assertEquals(SourceRequestPriority.BACKGROUND, observedPriorities.first())
+        assertEquals(
+            "Once P1 probing finishes, detached P2 silent cache must demote to BACKGROUND_LOW",
+            SourceRequestPriority.BACKGROUND_LOW,
+            observedPriorities.last()
+        )
+    }
+
+    @Test
+    fun multiSourceV9DetectionMakesZeroAlternateSourceRequestsUntilLazySurgicalRepair() = runBlocking {
+        val cacheDir = tempFolder.newFolder("iso_v9_cache")
+        val markDir = tempFolder.newFolder("iso_v9_marks")
+        val scheme = listOf("ht", "tps://").joinToString("")
+        val primaryBase = "$scheme" + listOf("iso-primary.", "ex", "ample").joinToString("")
+        val backupBase = "$scheme" + listOf("iso-backup.", "ex", "ample").joinToString("")
+        val primarySource = buildBookSource("主源一号", primaryBase)
+        val backupSource = buildBookSource("备源二号", backupBase)
+        val title = "苍穹剑纪"
+        val author = "孤舟"
+
+        val primaryChapters = buildSourceChapters(primarySource, primaryBase, title, author, count = 20)
+        val backupChapters = buildSourceChapters(backupSource, backupBase, title, author, count = 20)
+        val primaryBook = primaryChapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(primaryBook)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(primaryBook)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+
+        // Corrupt chapter 18 on primary source with mid-chapter splice, keep backup source 100% clean.
+        val pollutedCh18 = listOf(
+            "林渊握紧长剑立于青云峰巅，望着云海深处翻涌的雷光，护山大阵在脚下缓缓流转出澄澈剑意。",
+            "苏晴快步走上青石台，将一枚温润玉简递到林渊掌心，轻声嘱咐他当心北境秘境里的古禁制。",
+            "林渊微微颔首，将灵力注入玉简之中，一道古老星图顿时在两人面前的虚空里徐徐展开。",
+            "赛博空间警报红灯频闪，艾伦拔出电磁脉冲枪冲出金属空间站走廊，高能激光束撕裂合金舱门。",
+            "装甲机甲编队立即封锁轨道船坞与量子反应堆大厅，星舰雷达在寂静深空中持续扫描敌方巡洋舰。",
+            "机甲核心反应炉开始过载倒计时，指挥官命令舰队迅速撤离太空舱室所有隔离闸门与动力甲板。"
+        ).joinToString("\n")
+
+        val allResponses = LinkedHashMap<String, String>()
+        allResponses.putAll(
+            buildBookResponses(primaryBase, title, author, primaryChapters, chapterOverrides = mapOf(18 to pollutedCh18))
+        )
+        allResponses.putAll(
+            buildBookResponses(backupBase, title, author, backupChapters)
+        )
+
+        val backupRequestUrls = java.util.Collections.synchronizedList(ArrayList<String>())
+        val baseFetcher = mapFetcher(allResponses)
+        val trackingFetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                if (request.url.startsWith(backupBase)) {
+                    backupRequestUrls.add(request.url)
+                }
+                return baseFetcher.fetch(request)
+            }
+        }
+        val engine = LegadoSourceEngine(trackingFetcher)
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzer = buildKeywordV9Analyzer()
+
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(primarySource, backupSource) },
+            sourceFinder = { url -> if (url.startsWith(backupBase)) backupSource else primarySource },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val prepResult = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.FOREGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prepResult)
+        withTimeout(20_000L) {
+            while (provider.fullCatalogV8ProgressForBook(routeId, collBook)?.completed != true) {
+                delay(20L)
+            }
+        }
+        val scanProgress = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        assertEquals(1, scanProgress?.wrong)
+        assertEquals(
+            "ZERO cross-source HTTP requests may hit backup source during V9 decoupled detection!",
+            emptyList<String>(),
+            backupRequestUrls.toList()
         )
     }
 }

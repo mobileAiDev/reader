@@ -565,7 +565,11 @@ class V9NovelGuardModel(
                 val cutLogits = readFloatTensor(result, OUTPUT_CUT_LOGITS, numParas + 1)
                 val memStyleNext = readFloatTensor(result, OUTPUT_MEM_STYLE_NEXT, V9BookMemorySnapshot.MEM_STYLE_SIZE)
                 val memPlotNext = readFloatTensor(result, OUTPUT_MEM_PLOT_NEXT, V9BookMemorySnapshot.MEM_PLOT_SIZE)
-                val tttEmbed = readFloatTensor(result, OUTPUT_TTT_EMBED, V9ChapterAnalysis.TTT_DIM)
+                val tttEmbed = if (OUTPUT_TTT_EMBED in session.outputNames) {
+                    readFloatTensor(result, OUTPUT_TTT_EMBED, V9ChapterAnalysis.TTT_DIM)
+                } else {
+                    styleVec.copyOf()
+                }
 
                 val paraContamProbs = FloatArray(originalParaCount)
                 val paraGainPreds = FloatArray(originalParaCount)
@@ -699,8 +703,7 @@ class V9NovelGuardModel(
             OUTPUT_SOUP_LOGIT,
             OUTPUT_CUT_LOGITS,
             OUTPUT_MEM_STYLE_NEXT,
-            OUTPUT_MEM_PLOT_NEXT,
-            OUTPUT_TTT_EMBED
+            OUTPUT_MEM_PLOT_NEXT
         )
 
         internal fun isHighConfidenceWholeChapterTerminal(

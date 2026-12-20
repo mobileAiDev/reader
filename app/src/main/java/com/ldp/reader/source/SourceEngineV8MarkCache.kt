@@ -80,7 +80,8 @@ internal class SourceEngineV8MarkCache(
         marks: List<V8ChapterMarkResult>,
         contentDigest: String,
         targetChapterIndexes: List<Int>,
-        inputFingerprintsByChapterIndex: Map<Int, InputFingerprint> = emptyMap()
+        inputFingerprintsByChapterIndex: Map<Int, InputFingerprint> = emptyMap(),
+        probeCompleted: Boolean? = null
     ): Boolean {
         val file = fileFor(identity)
         return runCatching {
@@ -93,7 +94,8 @@ internal class SourceEngineV8MarkCache(
                 contentDigest = contentDigest,
                 targetChapterIndexes = targetChapterIndexes,
                 inputFingerprintsByChapterIndex = inputFingerprintsByChapterIndex,
-                marks = marks
+                marks = marks,
+                probeCompleted = probeCompleted
             )
             file.writer(Charsets.UTF_8).buffered().use { writer ->
                 gson.toJson(entry, writer)
@@ -126,7 +128,8 @@ internal class SourceEngineV8MarkCache(
         val contentDigest: String,
         val targetChapterIndexes: List<Int>,
         val inputFingerprintsByChapterIndex: Map<Int, InputFingerprint>,
-        val createdAtMs: Long
+        val createdAtMs: Long,
+        val probeCompleted: Boolean? = null
     )
 
     data class InputFingerprint(
@@ -150,8 +153,32 @@ internal class SourceEngineV8MarkCache(
         val contentDigest: String,
         val targetChapterIndexes: List<Int>,
         val inputFingerprintsByChapterIndex: Map<Int, InputFingerprint>?,
-        val marks: List<V8ChapterMarkResult>
+        val marks: List<V8ChapterMarkResult>,
+        val probeCompleted: Boolean? = null
     )
+
+    private fun hasV9Marks(marks: List<V8ChapterMarkResult>): Boolean {
+        return marks.any { mark ->
+            mark.reasons.any { reason -> reason.startsWith("v9 branch=") }
+        }
+    }
+
+    private fun stabilizeLoadedMarks(marks: List<V8ChapterMarkResult>): List<V8ChapterMarkResult> {
+        // V9 cognitive marks must never be silently promoted to WRONG by the legacy V8 tail selector.
+        return if (hasV9Marks(marks)) marks else V8TailBoundarySelector.refreshCachedStableMarks(marks)
+    }
+
+    private fun isPoisonedLegacyV9Entry(
+        marks: List<V8ChapterMarkResult>,
+        targetCount: Int,
+        probeCompleted: Boolean?
+    ): Boolean {
+        if (!hasV9Marks(marks)) return false
+        if (marks.any { mark -> mark.reasons.any { it.contains("extrapolatedTailRot=true") } }) {
+            return true
+        }
+        return probeCompleted == null && targetCount > marks.size
+    }
 
     private fun readCacheFile(file: File): CachedMarks? {
         return runCatching {
@@ -159,7 +186,10 @@ internal class SourceEngineV8MarkCache(
                 gson.fromJson(reader, Entry::class.java)
             } ?: return null
             if (entry.schemaVersion != SCHEMA_VERSION) return null
-            val stableMarks = V8TailBoundarySelector.refreshCachedStableMarks(entry.marks)
+            if (isPoisonedLegacyV9Entry(entry.marks, entry.targetChapterIndexes.size, entry.probeCompleted)) {
+                return null
+            }
+            val stableMarks = stabilizeLoadedMarks(entry.marks)
             if (stableMarks.none { mark -> mark.state != V8ChapterMarkState.INCONCLUSIVE }) return null
             CachedMarks(
                 identity = entry.identity,
@@ -168,7 +198,8 @@ internal class SourceEngineV8MarkCache(
                 contentDigest = entry.contentDigest,
                 targetChapterIndexes = entry.targetChapterIndexes,
                 inputFingerprintsByChapterIndex = entry.inputFingerprintsByChapterIndex.orEmpty(),
-                createdAtMs = entry.createdAtMs
+                createdAtMs = entry.createdAtMs,
+                probeCompleted = entry.probeCompleted
             )
         }.getOrNull()
     }
@@ -206,6 +237,8 @@ internal class SourceEngineV8MarkCache(
             var identity: Identity? = null
             var sourceLabel: String? = null
             var createdAtMs = 0L
+            var probeCompleted: Boolean? = null
+            var targetCount = 0
             val marks = ArrayList<V8ChapterMarkResult>()
             JsonReader(file.reader(Charsets.UTF_8).buffered()).use { reader ->
                 reader.beginObject()
@@ -215,6 +248,19 @@ internal class SourceEngineV8MarkCache(
                         "identity" -> identity = gson.fromJson(reader, Identity::class.java)
                         "sourceLabel" -> sourceLabel = reader.nextString()
                         "createdAtMs" -> createdAtMs = reader.nextLong()
+                        "probeCompleted" -> probeCompleted = if (reader.peek() == JsonToken.NULL) {
+                            reader.nextNull(); null
+                        } else {
+                            reader.nextBoolean()
+                        }
+                        "targetChapterIndexes" -> {
+                            reader.beginArray()
+                            while (reader.hasNext()) {
+                                reader.skipValue()
+                                targetCount += 1
+                            }
+                            reader.endArray()
+                        }
                         "marks" -> {
                             reader.beginArray()
                             while (reader.hasNext()) {
@@ -230,7 +276,8 @@ internal class SourceEngineV8MarkCache(
                 reader.endObject()
             }
             if (schemaVersion != SCHEMA_VERSION) return@runCatching null
-            val stableMarks = V8TailBoundarySelector.refreshCachedStableMarks(marks)
+            if (isPoisonedLegacyV9Entry(marks, targetCount, probeCompleted)) return@runCatching null
+            val stableMarks = stabilizeLoadedMarks(marks)
             if (stableMarks.none { mark -> mark.state != V8ChapterMarkState.INCONCLUSIVE }) {
                 return@runCatching null
             }

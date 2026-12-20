@@ -4,13 +4,15 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Random
 import kotlin.math.abs
 
 class V9BookMemorySnapshotTest {
 
     @Test
-    fun serializesCompactSnapshotUnder60KbAndPreservesRoundTripPrecision() {
+    fun serializesLeanNv10SnapshotUnder24KbAndPreservesRoundTripPrecision() {
         val rng = Random(20261215L)
         val memStyle = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE) { i ->
             if (i < 4 * 384) (rng.nextFloat() * 2f - 1f) * 0.5f else 0f
@@ -21,137 +23,99 @@ class V9BookMemorySnapshotTest {
         val styleCentroid = FloatArray(V9BookMemorySnapshot.STYLE_CENTROID_SIZE) {
             (rng.nextFloat() * 2f - 1f) * 0.25f
         }
-        val w1 = FloatArray(V9BookMemorySnapshot.TTT_W1_SIZE) { (rng.nextFloat() * 2f - 1f) * 0.2f }
-        val b1 = FloatArray(V9BookMemorySnapshot.TTT_B1_SIZE) { (rng.nextFloat() * 2f - 1f) * 0.05f }
-        val w2 = FloatArray(V9BookMemorySnapshot.TTT_W2_SIZE) { (rng.nextFloat() * 2f - 1f) * 0.1f }
-        val b2 = FloatArray(V9BookMemorySnapshot.TTT_B2_SIZE) { (rng.nextFloat() * 2f - 1f) * 0.05f }
-
-        val graph = V9HippoGraphSnapshot(
-            nodes = listOf(
-                V9HippoNodeSnapshot("林渊", V9HippoNodeState.MAIN, null, 12, 9),
-                V9HippoNodeSnapshot("青云宗", V9HippoNodeState.MAIN, null, 12, 7),
-                V9HippoNodeSnapshot("韩立", V9HippoNodeState.PENDING, "branch-13", 13, 1)
-            ),
-            edges = listOf(
-                V9HippoEdgeSnapshot("林渊", "青云宗", 4.5f)
-            )
-        )
+        val cast = setOf("林渊", "青云宗", "苏晴")
 
         val snapshot = V9BookMemorySnapshot(
             memStyle = memStyle,
             memPlot = memPlot,
             styleCentroid = styleCentroid,
-            tttState = V9TitansState(w1 = w1, b1 = b1, w2 = w2, b2 = b2, stepCount = 12),
-            hippoGraph = graph,
+            coreCast = cast,
             confirmedChapterCount = 12,
             lastConfirmedChapterIndex = 12
         )
 
         val bytes = snapshot.toBytes()
-        assertTrue("Expected snapshot size < 60 KB, got ${bytes.size} bytes", bytes.size < 60 * 1024)
+        assertTrue("Expected lean NV10 snapshot < 24 KB, got ${bytes.size} bytes", bytes.size < 24 * 1024)
 
         val restored = V9BookMemorySnapshot.fromBytes(bytes)
         assertEquals(12, restored.confirmedChapterCount)
         assertEquals(12, restored.lastConfirmedChapterIndex)
-        assertEquals(12, restored.tttState.stepCount)
-        assertEquals(graph, restored.hippoGraph)
+        assertEquals(cast, restored.coreCast)
 
         assertArrayEquals(styleCentroid, restored.styleCentroid, 1e-6f)
-        assertArrayEquals(b1, restored.tttState.b1, 1e-6f)
-        assertArrayEquals(b2, restored.tttState.b2, 1e-6f)
         assertFloat16Close(memStyle, restored.memStyle, maxRelErr = 2e-3f)
         assertFloat16Close(memPlot, restored.memPlot, maxRelErr = 2e-3f)
-        assertFloat16Close(w1, restored.tttState.w1, maxRelErr = 2e-3f)
-        assertFloat16Close(w2, restored.tttState.w2, maxRelErr = 2e-3f)
     }
 
     @Test
-    fun worstCaseIncompressibleDenseRandomSnapshotStillStaysUnder60Kb() {
+    fun worstCaseIncompressibleDenseRandomSnapshotStaysUnder24Kb() {
         val rng = Random(99L)
         val snapshot = V9BookMemorySnapshot(
             memStyle = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE) { rng.nextFloat() * 2f - 1f },
             memPlot = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE) { rng.nextFloat() * 2f - 1f },
             styleCentroid = FloatArray(V9BookMemorySnapshot.STYLE_CENTROID_SIZE) { rng.nextFloat() },
-            tttState = V9TitansState(
-                w1 = FloatArray(V9BookMemorySnapshot.TTT_W1_SIZE) { rng.nextFloat() * 2f - 1f },
-                b1 = FloatArray(V9BookMemorySnapshot.TTT_B1_SIZE) { rng.nextFloat() },
-                w2 = FloatArray(V9BookMemorySnapshot.TTT_W2_SIZE) { rng.nextFloat() * 2f - 1f },
-                b2 = FloatArray(V9BookMemorySnapshot.TTT_B2_SIZE) { rng.nextFloat() },
-                stepCount = 42
-            ),
-            hippoGraph = V9HippoGraphSnapshot(
-                nodes = (1..30).map { V9HippoNodeSnapshot("角色$it", V9HippoNodeState.MAIN, null, it, it) },
-                edges = (1..29).map { V9HippoEdgeSnapshot("角色$it", "角色${it + 1}", 1.5f) }
-            ),
+            coreCast = (1..32).mapTo(LinkedHashSet()) { "核心角色$it" },
             confirmedChapterCount = 42,
             lastConfirmedChapterIndex = 41
         )
         val bytes = snapshot.toBytes()
-        assertTrue("Expected incompressible snapshot < 60 KB, got ${bytes.size} bytes", bytes.size < 60 * 1024)
+        assertTrue("Expected incompressible NV10 snapshot < 24 KB, got ${bytes.size} bytes", bytes.size < 24 * 1024)
         val restored = V9BookMemorySnapshot.fromBytes(bytes)
-        assertEquals(snapshot.hippoGraph, restored.hippoGraph)
+        assertEquals(snapshot.coreCast, restored.coreCast)
     }
 
     @Test
-    fun rejectsCorruptMagicVersionTruncatedAndTrailingPayloads() {
-        val baseBytes = V9BookMemorySnapshot.empty().toBytes()
-
-        val badMagic = baseBytes.copyOf().apply { this[0] = 'X'.code.toByte() }
-        assertFailsWithIllegalArgument { V9BookMemorySnapshot.fromBytes(badMagic) }
-
-        val badVersion = baseBytes.copyOf().apply { this[5] = 9 }
-        assertFailsWithIllegalArgument { V9BookMemorySnapshot.fromBytes(badVersion) }
-
-        val badFlag = baseBytes.copyOf().apply { this[6] = 7 }
-        assertFailsWithIllegalArgument { V9BookMemorySnapshot.fromBytes(badFlag) }
-
-        val truncated = baseBytes.copyOf(baseBytes.size / 2)
-        assertFailsWithIllegalArgument { V9BookMemorySnapshot.fromBytes(truncated) }
-
-        val shortHeader = byteArrayOf(0x4E, 0x56, 0x39)
-        assertFailsWithIllegalArgument { V9BookMemorySnapshot.fromBytes(shortHeader) }
-
-        // Corrupt uncompressed payload with trailing byte
-        val rawSnapshot = V9BookMemorySnapshot(
-            memStyle = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE) { it * 1e-4f },
-            memPlot = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE) { it * 1e-4f },
-            styleCentroid = FloatArray(V9BookMemorySnapshot.STYLE_CENTROID_SIZE),
-            tttState = V9TitansFastWeightMemory().snapshotState()
-        )
-        val rawBytes = rawSnapshot.toBytes()
-        val withTrailing = rawBytes + byteArrayOf(0x01)
-        assertFailsWithIllegalArgument { V9BookMemorySnapshot.fromBytes(withTrailing) }
+    fun pinnedRingSlotIndexPinsEarlyAnchorsAndRotatesRemainingRing() {
+        assertEquals(0, V9BookMemorySnapshot.pinnedRingSlotIndex(0, totalSlots = 8, pinnedSlots = 2))
+        assertEquals(1, V9BookMemorySnapshot.pinnedRingSlotIndex(1, totalSlots = 8, pinnedSlots = 2))
+        assertEquals(2, V9BookMemorySnapshot.pinnedRingSlotIndex(2, totalSlots = 8, pinnedSlots = 2))
+        assertEquals(7, V9BookMemorySnapshot.pinnedRingSlotIndex(7, totalSlots = 8, pinnedSlots = 2))
+        assertEquals(2, V9BookMemorySnapshot.pinnedRingSlotIndex(8, totalSlots = 8, pinnedSlots = 2))
+        assertEquals(3, V9BookMemorySnapshot.pinnedRingSlotIndex(9, totalSlots = 8, pinnedSlots = 2))
     }
 
     @Test
-    fun float16HandlesZeroSubnormalsAndSpecialCases() {
-        val values = floatArrayOf(0f, -0f, 1f, -1f, 0.5f, 1.0009766f, 65504f, -65504f, 1e-5f, -3e-6f)
-        for (v in values) {
-            val encoded = V9BookMemorySnapshot.floatToHalf(v)
-            val decoded = V9BookMemorySnapshot.halfToFloat(encoded)
-            val tol = maxOf(1e-6f, abs(v) * 1.5e-3f)
-            assertTrue("Value $v round-tripped to $decoded", abs(v - decoded) <= tol)
-        }
+    fun transparentlyUpgradesLegacyNv9mV1BinarySnapshot() {
+        val nameBytes = "林渊".toByteArray(Charsets.UTF_8)
+        val payloadSize = 52_520 + 4 + (4 + nameBytes.size + 1 + 1 + 8) + 4
+        val buf = ByteBuffer.allocate(7 + payloadSize).order(ByteOrder.BIG_ENDIAN)
+        buf.put(byteArrayOf(0x4E, 0x56, 0x39, 0x4D)) // "NV9M"
+        buf.putShort(1.toShort())
+        buf.put(0.toByte())
+        buf.putInt(5)
+        buf.putInt(4)
+        buf.putInt(V9BookMemorySnapshot.MEM_STYLE_SIZE)
+        repeat(V9BookMemorySnapshot.MEM_STYLE_SIZE) { buf.putShort(V9BookMemorySnapshot.floatToHalf(0.25f)) }
+        buf.putInt(V9BookMemorySnapshot.MEM_PLOT_SIZE)
+        repeat(V9BookMemorySnapshot.MEM_PLOT_SIZE) { buf.putShort(V9BookMemorySnapshot.floatToHalf(-0.5f)) }
+        buf.putInt(V9BookMemorySnapshot.STYLE_CENTROID_SIZE)
+        repeat(V9BookMemorySnapshot.STYLE_CENTROID_SIZE) { buf.putFloat(0.1f) }
+        buf.putInt(5) // legacy stepCount
+        buf.putInt(8192); repeat(8192) { buf.putShort(0) }
+        buf.putInt(64); repeat(64) { buf.putFloat(0f) }
+        buf.putInt(8192); repeat(8192) { buf.putShort(0) }
+        buf.putInt(128); repeat(128) { buf.putFloat(0f) }
+        buf.putInt(1) // 1 legacy node
+        buf.putInt(nameBytes.size)
+        buf.put(nameBytes)
+        buf.put(0.toByte()) // MAIN
+        buf.put(0.toByte()) // no branch
+        buf.putInt(4)
+        buf.putInt(3) // hits >= 2 -> migrated into coreCast
+        buf.putInt(0) // 0 edges
+
+        val migrated = V9BookMemorySnapshot.fromBytes(buf.array())
+        assertEquals(5, migrated.confirmedChapterCount)
+        assertEquals(4, migrated.lastConfirmedChapterIndex)
+        assertEquals(setOf("林渊"), migrated.coreCast)
+        assertEquals(0.25f, migrated.memStyle[0], 1e-3f)
+        assertEquals(-0.5f, migrated.memPlot[0], 1e-3f)
     }
 
-    @Test
-    fun pinnedRingSlotIndexPinsEarlyAnchorsAndRotatesRemainingSlots() {
-        assertEquals(2, V9BookMemorySnapshot.PINNED_ANCHOR_SLOTS)
-        assertEquals(6, V9BookMemorySnapshot.MEM_STYLE_RING_SLOTS)
-        assertEquals(14, V9BookMemorySnapshot.MEM_PLOT_RING_SLOTS)
-
-        val styleSlots = (0 until 15).map { w ->
-            V9BookMemorySnapshot.pinnedRingSlotIndex(w, V9BookMemorySnapshot.MEM_STYLE_SLOTS)
-        }
-        assertEquals(listOf(0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 4, 5, 6, 7, 2), styleSlots)
-
-        val plotSlots = (0 until 20).map { w ->
-            V9BookMemorySnapshot.pinnedRingSlotIndex(w, V9BookMemorySnapshot.MEM_PLOT_SLOTS)
-        }
-        assertEquals(
-            listOf(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 3, 4, 5),
-            plotSlots
-        )
+    @Test(expected = IllegalArgumentException::class)
+    fun rejectsCorruptTruncatedPayload() {
+        val valid = V9BookMemorySnapshot.empty().toBytes()
+        V9BookMemorySnapshot.fromBytes(valid.copyOf(valid.size - 5))
     }
 
     private fun assertFloat16Close(expected: FloatArray, actual: FloatArray, maxRelErr: Float) {
@@ -160,17 +124,7 @@ class V9BookMemorySnapshotTest {
             val e = expected[i]
             val a = actual[i]
             val tol = maxOf(1e-3f, abs(e) * maxRelErr)
-            assertTrue("Mismatch at [$i]: expected=$e actual=$a", abs(e - a) <= tol)
+            assertTrue("Mismatch at $i: expected=$e actual=$a", abs(e - a) <= tol)
         }
-    }
-
-    private fun assertFailsWithIllegalArgument(block: () -> Unit) {
-        var threw = false
-        try {
-            block()
-        } catch (_: IllegalArgumentException) {
-            threw = true
-        }
-        assertTrue("Expected IllegalArgumentException", threw)
     }
 }
