@@ -8,10 +8,14 @@ import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v9.V9BookMemorySnapshot
 import com.ldp.reader.sourceengine.content.v9.V9BookMemoryStore
+import com.ldp.reader.sourceengine.content.v9.V9BranchState
 import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalysis
 import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalyzer
 import com.ldp.reader.sourceengine.content.v9.V9CognitiveChapterValidator
 import com.ldp.reader.sourceengine.content.v9.V9ModelThresholds
+import com.ldp.reader.sourceengine.content.v9.V9RepairAction
+import com.ldp.reader.sourceengine.content.v9.V9StitcherConfig
+import com.ldp.reader.sourceengine.content.v9.V9SurgicalChapterStitcher
 import com.ldp.reader.sourceengine.legado.HttpFetcher
 import com.ldp.reader.sourceengine.legado.HttpRequest
 import com.ldp.reader.sourceengine.legado.HttpResponse
@@ -636,6 +640,248 @@ class V9SurgicalStitchingProviderTest {
         assertTrue(repairedResult.contains("林渊随即取出玄铁剑匣里的古玉钥匙开启主殿暗格"))
         assertFalse(repairedResult.contains("电磁脉冲枪"))
         assertTrue(fetcher.requestedUrls.any { it.startsWith(altUrl) })
+    }
+
+    @Test
+    fun lowSoupV10MidSpliceTriggersRepairWhileSoupWithNoisyCutPlansWholeReplace() {
+        val v10Thresholds = V9ModelThresholds(
+            soupProbThreshold = 0.25f,
+            paraContamThreshold = 0.96f,
+            cutProbThreshold = 0.92f,
+            midSpliceProbThreshold = 0.85f
+        )
+        val snap = V9BookMemorySnapshot(
+            memStyle = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE),
+            memPlot = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE),
+            styleCentroid = FloatArray(V9BookMemorySnapshot.STYLE_CENTROID_SIZE) { if (it == 0) 1f else 0f },
+            coreCast = setOf("林渊", "青云宗", "苏晴"),
+            confirmedChapterCount = 8,
+            lastConfirmedChapterIndex = 7
+        )
+        val paragraphs = listOf(
+            "林渊背着木剑走上青云宗石阶，清晨薄雾渐渐散去。",
+            "苏晴在偏殿外等候多时，递过一枚刻着灵纹的玉佩。",
+            "两人商议片刻后决定即刻动身前往北境查探异动。",
+            "赛博空间警报骤然响起，艾伦端起电磁脉冲枪冲出合金走廊。",
+            "轨道卫星防火墙被彻底击穿，霓虹城市主电网瞬间瘫痪。",
+            "机甲编队降落外层起降平台，脉冲步枪齐射轰鸣震耳。"
+        )
+        val lowSoupSpliceAnalysis = V9ChapterAnalysis(
+            paraContamProbs = floatArrayOf(0.02f, 0.03f, 0.04f, 0.97f, 0.98f, 0.98f),
+            paraGainPreds = FloatArray(paragraphs.size) { 0.3f },
+            paraProbeSummary = Array(paragraphs.size) { floatArrayOf(0.4f, 0.4f, 0.1f) },
+            chapterProbs = floatArrayOf(0.02f, 0.03f, 0.91f, 0.02f, 0.02f),
+            soupProb = 0.02f,
+            cutParaIndex = 3,
+            cutProb = 0.95f,
+            styleVec = FloatArray(V9ChapterAnalysis.STYLE_DIM) { if (it == 0) 1f else 0f },
+            styleMatch = 2.0f,
+            memStyleNext = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE),
+            memPlotNext = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE),
+            tttEmbed = FloatArray(V9ChapterAnalysis.STYLE_DIM),
+            latencyMs = 3L,
+            usedFullResolution = false
+        )
+        val gate = V9CognitiveChapterValidator.evaluateForegroundChapterGate(
+            chapterIndex = 8,
+            cleanText = paragraphs.joinToString("\n"),
+            analysis = lowSoupSpliceAnalysis,
+            thresholds = v10Thresholds,
+            snapshot = snap
+        )
+        assertTrue(gate.shouldTriggerRepair)
+        assertTrue(gate.observationEval.observation.hasMidSplice)
+
+        val stitcher = V9SurgicalChapterStitcher(V9StitcherConfig.fromThresholds(v10Thresholds))
+        val splicePlan = stitcher.planRepair(
+            paragraphs = paragraphs,
+            paraContamProbs = lowSoupSpliceAnalysis.paraContamProbs,
+            cutParaIndex = lowSoupSpliceAnalysis.cutParaIndex,
+            soupIndex = lowSoupSpliceAnalysis.soupProb,
+            chapterState = V9BranchState.CIRCUIT_BROKEN
+        )
+        assertEquals(V9RepairAction.SUFFIX_GRAFT, splicePlan.action)
+        assertEquals(3, splicePlan.healthyPrefixEndPara)
+
+        // Whole-chapter soup carrying a noisy raw cutParaIndex without confirmed mid-splice must replace wholesale.
+        val wholeSoupNoisyCutPlan = stitcher.planRepair(
+            paragraphs = paragraphs,
+            paraContamProbs = FloatArray(paragraphs.size),
+            cutParaIndex = null,
+            soupIndex = 0.96f,
+            chapterState = V9BranchState.CIRCUIT_BROKEN
+        )
+        assertEquals(V9RepairAction.WHOLE_CHAPTER_REPLACE, wholeSoupNoisyCutPlan.action)
+    }
+
+    @Test
+    fun cleanPrevTailGuardBlocksPoisonedNeighborAndSuspendedBranchArbitratesAndHotReplaces() = runBlocking {
+        val cacheDir = tempFolder.newFolder("cache_v10_refactor")
+        val primaryUrl = "https://v10-ref-primary.example"
+        val altUrl = "https://v10-ref-alt.example"
+        val title = "青云问道"
+        val author = "试炼作者"
+        val primarySource = testSource("主源A", primaryUrl)
+        val altSource = testSource("备源B", altUrl)
+
+        val primaryBook = SourceBook(primarySource, title, author, "$primaryUrl/books/1/", "", "", "仙侠", "第801章 秘殿灵纹")
+        val altBook = SourceBook(altSource, title, author, "$altUrl/books/1/", "", "", "仙侠", "第801章 秘殿灵纹")
+        val ch799 = SourceChapter(primarySource, primaryBook, 799, "第799章 古道残卷", "$primaryUrl/book/1/799.html")
+        val ch800 = SourceChapter(primarySource, primaryBook, 800, "第800章 禁地探阵", "$primaryUrl/book/1/800.html")
+        val ch801 = SourceChapter(primarySource, primaryBook, 801, "第801章 秘殿灵纹", "$primaryUrl/book/1/801.html")
+
+        val splicedPrefix = listOf(
+            "清晨山谷间雾气逐渐散尽，林渊拎着旧剑匣踏上青云宗外门长长的石阶，青石缝里还凝着昨夜残留的寒露，远处山巅晨钟回响不绝。",
+            "苏晴抱剑迎上前来，低声提起长老殿昨夜传出的护山阵盘异动，提醒他今日外门大比暗流涌动，务必谨慎戒备不可大意。",
+            "两人沿着古松小径缓缓步入偏殿，青铜灯盏在石案两侧静静燃烧，昏黄烛火映出四壁镌刻的古老剑意纹路与苍劲题字。"
+        )
+        val pollutedSuffix = listOf(
+            "赛博空间警报红灯频闪，艾伦拔出电磁脉冲枪冲出金属空间站走廊，高能激光束瞬间撕裂合金舱门并在地面溅起刺目火星。",
+            "黑客小队攻破轨道卫星防火墙，全息投影屏幕不断滚动着冰冷的红色系统倒计时警报，整座霓虹都市主电网随时可能瘫痪。",
+            "装甲机甲编队紧随其后降落在外层起降平台，脉冲步枪齐射轰鸣震颤穹顶，指挥官命令所有战术单元立即开启能量护盾。"
+        )
+        val altContinuation = listOf(
+            "林渊随即取出玄铁剑匣里的古玉钥匙开启主殿暗格，苏晴催动腰间玉佩引动温润灵光，石壁阵纹次第亮起如星河流转。",
+            "守殿长老望着渐渐平稳的护山阵盘露出欣慰笑意，吩咐两人将新绘阵图收入藏书阁顶层以防北境妖修突袭。",
+            "待二人退回演武广场时旭日初升，金光洒满青石长阶，宗门晨钟清越回荡在连绵群峰之上。"
+        )
+        val primarySplicedText = (splicedPrefix + pollutedSuffix).joinToString("\n")
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(primaryBook)
+
+        val ch799Bean = BookChapterBean().apply {
+            id = "c799"
+            this.title = ch799.name
+            link = SourceEngineBookRoute.chapterId(ch799)
+            start = 799L
+            // Mark ch799 as WRONG so repairing ch800 MUST NOT feed poisoned ch799 as prevTail!
+            sourceIntegrityState = V8ChapterMarkState.WRONG.name
+            sourceIntegrityConfidence = 0.96
+            sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN reason=fragment_soup_high"))
+        }
+        val ch800Bean = BookChapterBean().apply {
+            id = "c800"
+            this.title = ch800.name
+            link = SourceEngineBookRoute.chapterId(ch800)
+            start = 800L
+        }
+        val ch801Bean = BookChapterBean().apply {
+            id = "c801"
+            this.title = ch801.name
+            link = SourceEngineBookRoute.chapterId(ch801)
+            start = 801L
+        }
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            this.title = title
+            this.author = author
+            setBookChapters(listOf(ch799Bean, ch800Bean, ch801Bean))
+        }
+        fun writeCache(bean: BookChapterBean, text: String) {
+            val cacheName = SourceEngineChapterContentCacheKey.fileName(shelfBookId, bean.title, bean.link)!!
+            File(cacheDir, BookCacheKey.fileSegment(cacheName) + FileUtils.SUFFIX_CHAPTER_CACHE).writeText(text, Charsets.UTF_8)
+        }
+        writeCache(ch799Bean, "毒化碎片汤上一章内容".repeat(20))
+        writeCache(ch801Bean, cleanStoryFiller(801))
+
+        val memStore = object : V9BookMemoryStore {
+            val map = LinkedHashMap<String, ByteArray>()
+            override fun load(bookKey: String): V9BookMemorySnapshot? = map[bookKey]?.let { V9BookMemorySnapshot.fromBytes(it) }
+            override fun save(bookKey: String, snapshot: V9BookMemorySnapshot) {
+                map[bookKey] = snapshot.toBytes()
+            }
+        }
+        val seedAnalyzer = keywordAwareV9Analyzer()
+        V9CognitiveChapterValidator(analyzer = seedAnalyzer, memoryStore = memStore).validateCognitive(
+            V8SourceRunRequest(
+                title = title,
+                author = author,
+                sourceKey = "主源A@$primaryUrl/",
+                chapters = listOf(
+                    V8ChapterInput(0, "第一章 入宗", cleanStoryFiller(1)),
+                    V8ChapterInput(1, "第二章 试剑", cleanStoryFiller(2))
+                ),
+                markableChapterIndexes = setOf(0, 1),
+                contextChapterIndexes = setOf(0, 1)
+            )
+        )
+        val observedPrevTails = CopyOnWriteArrayList<String>()
+        val wrappedAnalyzer = object : V9ChapterAnalyzer {
+            override val thresholds = seedAnalyzer.thresholds
+            override fun analyzeChapter(
+                prevTail: String?,
+                paragraphs: List<String>,
+                nextHead: String?,
+                memStyleIn: FloatArray,
+                memPlotIn: FloatArray,
+                maxSeqLen: Int,
+                allowFullResolutionRetry: Boolean
+            ): V9ChapterAnalysis {
+                observedPrevTails.add(prevTail ?: "<NULL>")
+                return seedAnalyzer.analyzeChapter(prevTail, paragraphs, nextHead, memStyleIn, memPlotIn, maxSeqLen, allowFullResolutionRetry)
+            }
+        }
+        val fetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                val body = when (request.url) {
+                    "$primaryUrl/book/1/800.html" -> chapterHtml(primarySplicedText)
+                    "$altUrl/modules/article/search.php" -> searchHtml("$altUrl/books/1/", title, "第801章 秘殿灵纹", author)
+                    "$altUrl/books/1/" -> detailHtml(title, author, "第801章 秘殿灵纹")
+                    "$altUrl/book/1/" -> catalogHtml(altUrl, listOf("第800章 禁地探阵", "第801章 秘殿灵纹"))
+                    "$altUrl/book/1/1.html" -> chapterHtml((splicedPrefix + altContinuation).joinToString("\n"))
+                    "$altUrl/book/1/2.html" -> chapterHtml(cleanStoryFiller(801))
+                    else -> error("Unexpected HTTP fetch: ${request.url}")
+                }
+                return HttpResponse(request.url, body)
+            }
+        }
+        val hotReplaceEvents = CopyOnWriteArrayList<SourceChapterHotReplaceEvent>()
+        val hotReplaceLatch = CountDownLatch(1)
+        val engine = LegadoSourceEngine(fetcher)
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(primarySource, altSource) },
+            sourceFinder = { url -> if (url.startsWith(altUrl)) altSource else primarySource },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8CrossSourceAltBookProvider = { _, _, _ -> listOf(altBook) },
+            v9AnalyzerProvider = { block -> block(wrappedAnalyzer) },
+            v9BookMemoryStore = memStore,
+            v9ChapterHotReplacedListener = { ev ->
+                hotReplaceEvents.add(ev)
+                hotReplaceLatch.countDown()
+            },
+            enableV9ProgressivePrefixDisplay = false
+        )
+
+        val txtCh800Suspended = TxtChapter().apply {
+            start = 800L
+            this.title = ch800.name
+            link = SourceEngineBookRoute.chapterId(ch800)
+            sourceEngineCurrentReadRequest = true
+            sourceIntegrityState = V8ChapterMarkState.INCONCLUSIVE.name
+            sourceIntegrityConfidence = 0.55
+            sourceIntegrityReason = sourceIntegrityPersistedReason(
+                listOf(
+                    "v9 branch=SUSPENDED_BRANCH reason=mid_chapter_splice_borderline",
+                    "v9 soup=0.0500 cut=3"
+                )
+            )
+        }
+        // Returns primary text immediately without blocking foreground UI.
+        val immediate = provider.getBookContent(shelfBookId, collBook, txtCh800Suspended, sourceIndex = 0)
+        assertEquals(primarySplicedText, immediate)
+        // Background arbitration confirms wrong against alt, grafts suffix, overwrites cache, and fires hot-replace!
+        assertTrue("Expected async SUSPENDED_BRANCH hot-replace within 10s", hotReplaceLatch.await(10, TimeUnit.SECONDS))
+        val event = hotReplaceEvents.single()
+        assertTrue(event.updatedText.contains("林渊随即取出玄铁剑匣里的古玉钥匙开启主殿暗格"))
+        assertFalse(event.updatedText.contains("电磁脉冲枪"))
+        assertTrue(
+            "Poisoned ch799 must never be passed as prevTail: $observedPrevTails",
+            observedPrevTails.all { it == "<NULL>" }
+        )
+        assertTrue(SourceEngineCatalogMarkRegistry.isRuntimeReadableContent(txtCh800Suspended.link))
     }
 
     @Test

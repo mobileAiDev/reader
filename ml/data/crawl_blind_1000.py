@@ -243,15 +243,15 @@ def extract_chapter_num(ch_title: str) -> int | None:
 # Genre Inference across 13 Target Genres
 # ---------------------------------------------------------------------------
 
-_KW_WESTERN_FANTASY = re.compile(r"魔法|巫师|领主|精灵|骑士|奥术|斗气|西幻|异界|法师|教廷|霍格沃茨|蒸汽|克苏鲁|魔兽|龙族|吸血鬼|巫妖|魔药|魔导")
-_KW_MILITARY_SPY = re.compile(r"特种兵|谍战|军统|特工|狙击|潜伏|雇佣兵|抗战|军旅|兵王|狼牙|雪豹|特战|亮剑|军工|二战|国防|特种部队")
-_KW_WUXIA = re.compile(r"武侠|江湖|大侠|镖局|锦衣卫|少林|武当|剑客|刀客|武林|侠客|神雕|飞狐|笑傲|华山|六扇门")
+_KW_WESTERN_FANTASY = re.compile(r"魔法|巫师|领主|精灵|骑士|奥术|斗气|西幻|异界|法师|教廷|霍格沃茨|蒸汽|克苏鲁|魔兽|龙族|吸血鬼|巫妖|魔药|魔导|勇者|地下城与|矮人|兽人|圣骑士")
+_KW_MILITARY_SPY = re.compile(r"特种兵|谍战|军统|特工|狙击|潜伏|雇佣兵|抗战|抗日|八路|远征军|军旅|兵王|狼牙|雪豹|特战|亮剑|军工|二战|国防|特种部队|战场|铁血|佣兵|团长|旅长|师长|军长|谍影|红警|海战|空战|舰队|潜艇|装甲")
+_KW_WUXIA = re.compile(r"武侠|江湖|大侠|镖局|锦衣卫|少林|武当|剑客|刀客|武林|侠客|神雕|射雕|倚天|天龙|飞狐|笑傲|华山|六扇门|综武|神捕|捕快|明教|丐帮|峨眉|昆仑|唐门|陆小凤|楚留香|小李飞刀|绝代双骄|大唐双龙")
 _KW_XIANXIA = re.compile(r"修仙|仙侠|修真|灵根|筑基|金丹|元婴|渡劫|飞升|长生|仙族|道果|仙途|炼丹|剑修|宗门|仙界|合欢宗|青云")
-_KW_URBAN_SUPERNATURAL = re.compile(r"灵气|异能|诡异|都市修仙|天师|道士|风水|鉴宝|透视|神医|觉醒|捉鬼|阴阳|茅山|镇魂|诡秘|鬼差|神豪系统|异界入侵")
+_KW_URBAN_SUPERNATURAL = re.compile(r"灵气|高武|御兽|超凡|武道|气血|武者|武馆|全民觉醒|异兽|凶兽|异能|诡异|都市修仙|天师|道士|风水|鉴宝|透视|神医|觉醒|捉鬼|阴阳|茅山|镇魂|诡秘|鬼差|神豪|古武|异界入侵")
 _KW_ANCIENT_ROMANCE = re.compile(r"夫君|婆家|出族|休夫|和离|宠妻|王爷|皇帝|皇妃|贵妃|皇后|世子|侯爷|嫡女|庶女|清穿|古言|太子|郡主|王妃|暴君|摄政王|将军府|通房|闺阁|娘子|嫁|侯府|宫斗|宅斗")
 _KW_MODERN_ROMANCE = re.compile(r"总裁|甜宠|婚|恋|竹马|校草|白月光|豪门|娱乐圈|暗恋|离婚|闪婚|娇妻|偏执|病娇|青梅|影帝|顶流|恋综")
 _KW_MYSTERY_HORROR = re.compile(r"悬疑|推理|破案|刑侦|法医|鬼|怪谈|恐怖|惊悚|盗墓|冥婚|凶案|侦探|凶手|诡|灵异|密室|阴间|尸")
-_KW_GAME_ESPORTS = re.compile(r"网游|电竞|游戏|全息|联盟|王者|荣耀|副本|玩家|NPC|公会|职业选手|LOL|吃鸡|刷怪|领地|领主游戏")
+_KW_GAME_ESPORTS = re.compile(r"网游|电竞|游戏|全息|联盟|王者|荣耀|副本|玩家|NPC|公会|职业选手|LOL|吃鸡|刷怪|领地|领主游戏|赛区|夺冠|中单|打野")
 _KW_SCIFI = re.compile(r"科幻|星际|末世|机甲|太空|虫族|废土|丧尸|赛博|宇宙|文明|基因|星海|人工智能|银河|战舰|黑科技")
 _KW_HISTORICAL = re.compile(r"大明|大唐|大宋|大秦|三国|汉朝|明朝|宋朝|清朝|民国|朱元璋|崇祯|李世民|曹操|丞相|皇帝|科举|造反|皇位|帝国|乱世")
 
@@ -261,6 +261,8 @@ def infer_genre(default_genre: str, title: str, snippet: str = "") -> str:
     if default_genre in ("eastern_fantasy", "western_fantasy"):
         if _KW_WESTERN_FANTASY.search(text):
             return "western_fantasy"
+        if _KW_WUXIA.search(title) and not _KW_XIANXIA.search(text):
+            return "wuxia"
         if _KW_MYSTERY_HORROR.search(title):
             return "mystery_horror"
         if _KW_GAME_ESPORTS.search(title):
@@ -279,10 +281,16 @@ def infer_genre(default_genre: str, title: str, snippet: str = "") -> str:
             return "ancient_romance"
         if _KW_MILITARY_SPY.search(text):
             return "military_spy"
+        if _KW_WUXIA.search(title) and not _KW_HISTORICAL.search(title):
+            return "wuxia"
         if _KW_HISTORICAL.search(text):
             return "historical"
         return default_genre
     if default_genre in ("urban", "urban_supernatural", "modern_romance"):
+        if _KW_MILITARY_SPY.search(title) and not _KW_MODERN_ROMANCE.search(title):
+            return "military_spy"
+        if _KW_GAME_ESPORTS.search(title) and not _KW_MODERN_ROMANCE.search(title):
+            return "game_esports"
         if _KW_URBAN_SUPERNATURAL.search(text):
             return "urban_supernatural"
         if _KW_ANCIENT_ROMANCE.search(text):

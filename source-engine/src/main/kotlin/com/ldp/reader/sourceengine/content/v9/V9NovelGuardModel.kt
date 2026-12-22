@@ -54,6 +54,37 @@ data class V9ModelThresholds(
     companion object {
         const val MAX_FULL_SEQ_LEN = 4096
 
+        /** Canonical calibrated thresholds matching bundled V10 `config.json`. */
+        val V10_CALIBRATED = V9ModelThresholds(
+            soupProbThreshold = 0.25f,
+            paraContamThreshold = 0.96f,
+            cutProbThreshold = 0.92f,
+            styleCosineThreshold = 0.05f,
+            styleMatchProbThreshold = 0.10f,
+            foreignChapterProbThreshold = 0.96f,
+            midSpliceProbThreshold = 0.85f,
+            nonStoryProbThreshold = 0.70f,
+            localCoherenceProbeMin = 0.02f,
+            borderlineLow = 0.35f,
+            borderlineHigh = 0.85f,
+            fastSeqLen = 1280,
+            fullSeqLen = 2048,
+            maxParas = 96,
+            storyAnomalyProbThreshold = 0.97f,
+            cutLocalizationMinProb = 0.45f,
+            soupStyleCorroborationMaxMatch = 0.60f,
+            soupUnconditionalThreshold = 0.92f,
+            jointForeignProbThreshold = 0.94f,
+            jointForeignMaxStyleMatch = 0.35f,
+            jointForeignMaxStyleCos = 0.30f,
+            jointForeignMaxCleanProb = 0.03f,
+            coldStartForeignProbThreshold = 0.75f,
+            coldStartMaxCleanProb = 0.25f,
+            coldStartLocalProbeMin = 0.0f,
+            foreignLogOddsThreshold = 3.5f,
+            coldStartForeignLogOddsThreshold = 100.0f
+        )
+
         /** Serializes thresholds to JSON using snake_case keys matching `config.json`. */
         fun toJson(thresholds: V9ModelThresholds): String {
             val obj = JsonObject()
@@ -714,12 +745,14 @@ class V9NovelGuardModel(
             val vipSoupProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP]
             val wholeForeignProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN]
             val midSpliceProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE]
+            val nonStoryProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_NON_STORY_OR_STUB]
             val cleanProb = analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_CLEAN_CONTIGUOUS]
             val needsCutLocalization = analysis.cutParaIndex != null ||
                 midSpliceProb >= thresholds.midSpliceProbThreshold ||
                 (cleanProb < 0.70f && analysis.cutProb >= thresholds.cutProbThreshold)
             if (needsCutLocalization) return false
-            return soupProb >= 0.95f || vipSoupProb >= 0.95f || wholeForeignProb >= 0.98f
+            val terminalNonStory = nonStoryProb >= maxOf(0.95f, thresholds.nonStoryProbThreshold) && cleanProb < 0.03f
+            return soupProb >= 0.95f || vipSoupProb >= 0.95f || wholeForeignProb >= 0.98f || terminalNonStory
         }
 
         internal fun isBorderline(

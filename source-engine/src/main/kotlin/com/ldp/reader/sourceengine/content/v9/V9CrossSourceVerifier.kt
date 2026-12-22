@@ -90,7 +90,7 @@ object V9CrossSourceVerifier {
                 memPlotIn = memPlotIn
             )
         }
-        val effectiveThresholds = analyzer?.thresholds ?: V9ModelThresholds()
+        val effectiveThresholds = analyzer?.thresholds ?: V9ModelThresholds.V10_CALIBRATED
         val primaryNeuralHealth = if (effectivePrimaryAnalysis != null && analyzer != null) {
             assessNeuralLocalHealth(effectivePrimaryAnalysis, analyzer.thresholds)
         } else {
@@ -182,7 +182,7 @@ object V9CrossSourceVerifier {
         }
 
         val primaryHasSoupRisk = effectivePrimaryAnalysis?.let { analysis ->
-            val th = analyzer?.thresholds ?: V9ModelThresholds()
+            val th = analyzer?.thresholds ?: V9ModelThresholds.V10_CALIBRATED
             analysis.soupProb >= th.soupProbThreshold ||
                 analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP] >= th.soupProbThreshold
         } == true

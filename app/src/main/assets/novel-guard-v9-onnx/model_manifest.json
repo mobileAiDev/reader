@@ -1,9 +1,9 @@
 {
-  "bundleStamp": "novel-guard-v9-v3-stage2c-early-l1011",
+  "bundleStamp": "novel-guard-v10-dual-teacher-stage2c-l1011",
   "fileName": "model_quantized.onnx",
-  "sizeBytes": 183224187,
-  "sha256": "9d485921622334637d95f5c1b808740015674b51dfded249b51631c44515302c",
+  "sizeBytes": 183224221,
+  "sha256": "5588f11164cae9bc10bbf519b9da919d5a48e0a96856c5336dfdb4a7ded212c5",
   "repo": "mobileAiDev/reader",
-  "releaseTag": "v9-model-v3-stage2c-early-l1011",
-  "downloadUrl": "https://github.com/mobileAiDev/reader/releases/download/v9-model-v3-stage2c-early-l1011/model_quantized.onnx"
+  "releaseTag": "v10-model-dual-teacher-stage2c-l1011",
+  "downloadUrl": "https://github.com/mobileAiDev/reader/releases/download/v10-model-dual-teacher-stage2c-l1011/model_quantized.onnx"
 }

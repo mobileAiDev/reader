@@ -85,9 +85,12 @@ data class V9StitcherConfig(
         fun fromThresholds(t: V9ModelThresholds): V9StitcherConfig {
             return V9StitcherConfig(
                 paraContamThreshold = t.paraContamThreshold,
-                cleanPrefixMaxContamProb = (t.paraContamThreshold - 0.20f)
-                    .coerceIn(minOf(0.35f, t.paraContamThreshold), t.paraContamThreshold),
-                soupTriggerThreshold = t.soupProbThreshold,
+                cleanPrefixMaxContamProb = minOf(
+                    0.50f,
+                    (t.paraContamThreshold - 0.20f)
+                        .coerceIn(minOf(0.35f, t.paraContamThreshold), t.paraContamThreshold)
+                ),
+                soupTriggerThreshold = maxOf(0.45f, t.soupProbThreshold),
                 maxSeamContamProb = (t.midSpliceProbThreshold - 0.15f)
                     .coerceIn(minOf(0.35f, t.midSpliceProbThreshold), t.midSpliceProbThreshold),
                 maxSeamSoupIndex = (t.soupProbThreshold - 0.15f)

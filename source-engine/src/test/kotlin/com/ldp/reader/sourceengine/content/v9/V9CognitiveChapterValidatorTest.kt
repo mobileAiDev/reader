@@ -10,6 +10,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class V9CognitiveChapterValidatorTest {
 
@@ -417,5 +418,283 @@ class V9CognitiveChapterValidatorTest {
         assertEquals(V8ChapterMarkState.NORMAL, marks.getValue(6).state)
         assertEquals(V8ChapterMarkState.WRONG, marks.getValue(7).state)
         assertTrue(marks.getValue(7).reasons.any { it.contains("fragment_soup_high") })
+    }
+
+    @Test
+    fun v10MultiHeadHighConvictionModesTriggerCircuitBrokenWhileSuffixCastAndPostscriptsStayProtected() {
+        val v10Thresholds = V9ModelThresholds(
+            soupProbThreshold = 0.25f,
+            soupStyleCorroborationMaxMatch = 0.60f,
+            soupUnconditionalThreshold = 0.92f,
+            paraContamThreshold = 0.96f,
+            cutProbThreshold = 0.92f,
+            styleCosineThreshold = 0.05f,
+            styleMatchProbThreshold = 0.10f,
+            foreignChapterProbThreshold = 0.96f,
+            storyAnomalyProbThreshold = 0.97f,
+            midSpliceProbThreshold = 0.85f,
+            nonStoryProbThreshold = 0.70f,
+            localCoherenceProbeMin = 0.02f,
+            jointForeignProbThreshold = 0.94f,
+            jointForeignMaxStyleMatch = 0.35f,
+            jointForeignMaxStyleCos = 0.30f,
+            jointForeignMaxCleanProb = 0.03f,
+            fullSeqLen = 2048
+        )
+        val analyzer = StubAnalyzer(thresholds = v10Thresholds) { _, paras ->
+            val joined = paras.joinToString("\n")
+            when {
+                joined.contains("开卷公告非正文") -> makeAnalysis(
+                    paraCount = paras.size,
+                    cleanProb = 0.02f,
+                    nonStoryProb = 0.94f,
+                    soupProb = 0.01f
+                )
+                joined.contains("高置信真实缝合") -> makeAnalysis(
+                    paraCount = paras.size,
+                    cleanProb = 0.02f,
+                    midSpliceProb = 0.91f,
+                    soupProb = 0.02f,
+                    cutParaIndex = 3,
+                    cutProb = 0.95f,
+                    contamFromPara = 3
+                ).copy(
+                    paraContamProbs = FloatArray(paras.size) { idx -> if (idx >= 3) 0.97f else 0.03f }
+                )
+                joined.contains("同主角转场切镜") -> makeAnalysis(
+                    paraCount = paras.size,
+                    cleanProb = 0.02f,
+                    midSpliceProb = 0.91f,
+                    soupProb = 0.02f,
+                    cutParaIndex = 3,
+                    cutProb = 0.95f
+                ).copy(
+                    paraContamProbs = FloatArray(paras.size) { idx -> if (idx >= 3) 0.97f else 0.03f }
+                )
+                joined.contains("错抓网页报错页") -> makeAnalysis(
+                    paraCount = paras.size,
+                    cleanProb = 0.005f,
+                    nonStoryProb = 0.985f,
+                    soupProb = 0.02f
+                )
+                joined.contains("作者卷末感言") -> makeAnalysis(
+                    paraCount = paras.size,
+                    cleanProb = 0.08f,
+                    nonStoryProb = 0.88f,
+                    soupProb = 0.01f
+                )
+                joined.contains("外书整章异体") -> makeAnalysis(
+                    paraCount = paras.size,
+                    cleanProb = 0.004f,
+                    foreignProb = 0.98f,
+                    soupProb = 0.02f,
+                    styleVecFirst = -1.0f,
+                    styleMatchLogit = -3.5f
+                )
+                else -> makeAnalysis(paraCount = paras.size)
+            }
+        }
+        val validator = V9CognitiveChapterValidator(analyzer = analyzer)
+        val chapters = listOf(
+            V8ChapterInput(0, "公告", "开卷公告非正文：本书本周三上架，感谢各位书友长期以来的支持与鼓励，上架当日将连续更新十章，敬请期待后续精彩剧情发展。"),
+            V8ChapterInput(1, "第1章 入门", richChapterBody("林渊", "青云宗", 1)),
+            V8ChapterInput(2, "第2章 试剑", richChapterBody("林渊", "青云宗", 2)),
+            V8ChapterInput(
+                3,
+                "第3章 真缝合",
+                (1..3).joinToString("\n") { "高置信真实缝合，林渊站在青云宗后山的演武台上运转剑诀，第${it}道剑气划破晨雾，周围观战的弟子纷纷低声赞叹。" } +
+                    "\n" +
+                    (1..3).joinToString("\n") { "艾伦在赛博空间端起电磁脉冲枪扫射合金舱门，第${it}波红光警报骤然拉响，装甲机甲沿着金属走廊飞速逼近。" }
+            ),
+            V8ChapterInput(
+                4,
+                "第4章 转场",
+                (1..3).joinToString("\n") { "同主角转场切镜，青云宗山门钟声接连响起第${it}声，山谷间云海翻涌，长老们纷纷起身望向北方天际。" } +
+                    "\n" +
+                    (1..3).joinToString("\n") { "夜幕笼罩古镇长街，林渊独自推开茶馆木窗，仔细查探手中那枚泛着微光的旧玉简，寻找第${it}条线索。" }
+            ),
+            V8ChapterInput(
+                5,
+                "第5章 错抓HTML",
+                (1..4).joinToString("\n") { "错抓网页报错页：本章只包含大量重复的站点版权说明与导语文字，第${it}段没有任何实际人物行动或故事推进，属于典型的无效占位页面。" }
+            ),
+            V8ChapterInput(
+                6,
+                "第6章 高水文类",
+                (1..6).joinToString("\n") { "作者卷末感言内容第${it}段这一卷因为更新节奏原因写了两个月谢谢大家一路支持陪伴。" }
+            ),
+            V8ChapterInput(
+                7,
+                "第7章 异书整章",
+                (1..6).joinToString("\n") { "外书整章异体：太空战舰舰长紧盯着量子雷达屏幕上的红点，冷声下令所有炮台充能并立即开启第${it}号曲率引擎逃离星云。" }
+            )
+        )
+        val out = validator.validateCognitive(
+            V8SourceRunRequest(
+                title = "青云剑途",
+                author = "忘语",
+                sourceKey = "local-src-v10",
+                chapters = chapters,
+                markableChapterIndexes = setOf(3, 4, 5, 6, 7),
+                contextChapterIndexes = setOf(0, 1, 2)
+            )
+        )
+        assertEquals("Warm-start must skip non-story preface anchor 0", setOf(1, 2), out.committedAnchorIndexes)
+        val marks = out.runResult.marks.associateBy { it.chapterIndex }
+
+        // Mode 2: high-conviction localized mid-chapter splice with 0 suffix coreCast -> WRONG + PREFIX_SUFFIX_FOREIGN_TEXT
+        assertEquals(V8ChapterMarkState.WRONG, marks.getValue(3).state)
+        assertTrue(marks.getValue(3).reasons.any { it.contains("mid_chapter_splice_high") })
+        assertTrue(marks.getValue(3).reasons.any { it.contains(V8PsbmtType.PREFIX_SUFFIX_FOREIGN_TEXT.name) })
+        assertTrue(marks.getValue(3).reasons.any { it.contains("v9 spliceCut=3 prefixEnd=3") })
+        assertTrue(out.diagnosticsByChapterIndex.getValue(3).hasMidSplice)
+
+        // Suffix coreCast guard protects clean scene break -> INCONCLUSIVE
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, marks.getValue(4).state)
+        assertTrue(marks.getValue(4).reasons.any { it.contains("mid_chapter_splice_borderline") })
+        assertFalse(out.diagnosticsByChapterIndex.getValue(4).hasMidSplice)
+
+        // Mode 3: overwhelming non-story / HTML stub -> WRONG; moderate author postscript -> INCONCLUSIVE
+        assertEquals(V8ChapterMarkState.WRONG, marks.getValue(5).state)
+        assertTrue(marks.getValue(5).reasons.any { it.contains("non_story_corrupt_high") })
+        assertEquals(V8ChapterMarkState.INCONCLUSIVE, marks.getValue(6).state)
+        assertTrue(marks.getValue(6).reasons.any { it.contains("local_coherence_low_borderline") })
+
+        // Mode 4: warm whole-chapter foreign bleed (confirmed >= 2, 0 cast, dual style rejection) -> WRONG
+        assertEquals(V8ChapterMarkState.WRONG, marks.getValue(7).state)
+        assertTrue(marks.getValue(7).reasons.any { it.contains("whole_chapter_foreign_high") })
+    }
+
+    @Test
+    fun plotDisconnectConvictsSameAuthorWholeForeignWhenWarmBookProbeCollapses() {
+        val snap = V9BookMemorySnapshot(
+            memStyle = FloatArray(V9BookMemorySnapshot.MEM_STYLE_SIZE),
+            memPlot = FloatArray(V9BookMemorySnapshot.MEM_PLOT_SIZE),
+            styleCentroid = FloatArray(V9BookMemorySnapshot.STYLE_CENTROID_SIZE) { if (it == 0) 1f else 0f },
+            coreCast = setOf("林渊", "青云宗", "苏晴"),
+            confirmedChapterCount = 6,
+            lastConfirmedChapterIndex = 5
+        )
+        val sameAuthorForeign = makeAnalysis(
+            paraCount = 6,
+            cleanProb = 0.005f,
+            foreignProb = 0.98f,
+            soupProb = 0.01f,
+            styleVecFirst = 0.99f, // Same author style!
+            styleMatchLogit = 2.0f, // Style head fooled, plot probe collapsed!
+            rBook = 0.02f,
+            rLocal = 0.35f
+        )
+        val obsEval = V9CognitiveChapterValidator.evaluateSingleChapterObservation(
+            chapterIndex = 6,
+            cleanText = (1..6).joinToString("\n") { "太空战舰舰长盯着量子雷达下令开启第${it}号曲率引擎。" },
+            analysis = sameAuthorForeign,
+            thresholds = V9ModelThresholds.V10_CALIBRATED,
+            confirmedChapterCount = snap.confirmedChapterCount,
+            styleCentroid = snap.styleCentroid,
+            coreCast = snap.coreCast
+        )
+        assertEquals(V9BranchState.CIRCUIT_BROKEN, obsEval.observation.state)
+        assertTrue(obsEval.observation.foreignTriggered)
+        assertEquals("whole_chapter_foreign_plot_disconnect_high", obsEval.observation.reason)
+    }
+
+    @Test
+    fun deployedV10ProductionOnnxAssetAndCalibratedConfigRunEndToEnd() {
+        val modelFile = resolveRepoFile("app/src/main/assets/novel-guard-v9-onnx/model_quantized.onnx")
+        val vocabFile = resolveRepoFile("app/src/main/assets/novel-guard-v9-onnx/vocab.txt")
+        V9NovelGuardModel(modelFile = modelFile, vocabFile = vocabFile, intraOpNumThreads = 2).use { model ->
+            assertEquals(0.02f, model.thresholds.localCoherenceProbeMin, 1e-6f)
+            assertEquals(0.96f, model.thresholds.paraContamThreshold, 1e-6f)
+            assertEquals(0.92f, model.thresholds.cutProbThreshold, 1e-6f)
+            assertEquals(2048, model.thresholds.fullSeqLen)
+
+            val validator = V9CognitiveChapterValidator(analyzer = model)
+            val clean1 = (1..12).joinToString("\n") { i ->
+                "林渊沿着青云宗外门的青石长阶一步步登上剑台，山风卷起松涛，他按住腰间木剑轻声自语：“第${i}息剑意已稳，今日便去长老殿领下历练令牌。”"
+            }
+            val clean2 = (1..12).joinToString("\n") { i ->
+                "苏晴站在青云宗藏书阁檐下等候片刻，见林渊拾阶而来便递过一枚温热玉简，低声提醒他北境黑风谷近日妖气频生，宗门第${i}批弟子早已先一步出发。"
+            }
+            val clean3 = (1..12).joinToString("\n") { i ->
+                "次日黎明，林渊背起剑匣随苏晴走出青云宗山门，两人沿官道向北疾行，沿途灵雾渐散，远处连绵群峰映着朝霞，第${i}处驿站已在眼底缓缓浮现。"
+            }
+            val htmlCorruptParas = listOf(
+                "var _hmt = _hmt || []; (function() { var hm = document.createElement('script'); hm.src = 'https://hm.baidu.com/hm.js?abcdef123456'; })();",
+                "<div class=\"chapter-content\" id=\"ChapterText\" style=\"font-size:18px;\">正在加载正文内容，请稍候……如长时间未显示请刷新页面或切换备用线路！</div>",
+                "window.location.href = '/wap/error_404.html?from=redirect&ref=1024'; document.cookie = 'vip_token=expired; path=/';",
+                "本站所有小说为转载作品，所有章节均由网友上传，转载至本站只是为了宣传本书让更多读者欣赏，版权归原作者所有。",
+                "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>502 Bad Gateway - nginx/1.24.0</title></head><body><center><h1>502 Bad Gateway</h1></center></body></html>",
+                "function decryptContent(key, payload){ return atob(payload).split('').map(function(c,i){ return String.fromCharCode(c.charCodeAt(0)^key.charCodeAt(i%key.length)); }).join(''); }"
+            )
+            val htmlCorrupt = htmlCorruptParas.joinToString("\n")
+            val soupFragments = listOf(
+                "季前赛哨声刚响，前锋陈默带球连过两名后卫直逼禁区底线，全场球迷齐声高呼射门，裁判抬手示意角球。",
+                "“股东大会上把华尔街那份并购协议压下去，今晚十点前我要看到新财务报表。”顾总冷着脸摔下钢笔。",
+                "量子推进器忽然过载报警，副舰长扑向主控台拉下红色紧急断电闸门，整座星舰走廊瞬间陷入赤红警示灯影中。",
+                "产房门外张阿姨急得来回踱步，手里紧攥着刚熬好的红糖鸡蛋汤保温桶不敢松开，嘴里不断念叨母子平安。",
+                "直播间公屏瞬间被火箭刷满，主播摘下电竞耳机对着麦克风喊道这波团战视野给得太晚，打野根本没法接大。",
+                "宫墙红瓦映着残阳，贵妃扶着宫女手臂缓缓踏入御花园，冷笑一声吩咐将那封密信连夜烧成灰烬免留后患。",
+                "刑侦队长蹲在雨夜巷口翻开法医勘验报告，指着死者袖口残留的白色粉末沉声说这已经是本市第三起连环案。",
+                "菜市场尽头的早点摊冒起腾腾白雾，王大叔利落地往油锅里下了两根油条，笑着招呼排队的上班族别急。",
+                "魔法学院禁书库穹顶浮现古老符文，学徒艾莉亚翻动羊皮卷轴时不小心打翻墨水瓶，紫光顿时吞没整张长桌。",
+                "病房里的心电监护仪发出急促嘀鸣，主任医师推开门大声喊道准备肾上腺素和除颤仪，立刻通知家属签字。"
+            ).joinToString("\n")
+
+            val out = validator.validateCognitive(
+                V8SourceRunRequest(
+                    title = "青云剑途",
+                    author = "测试作者",
+                    sourceKey = "local-v10-smoke",
+                    chapters = listOf(
+                        V8ChapterInput(0, "第1章 初上剑台", clean1),
+                        V8ChapterInput(1, "第2章 藏书阁叮嘱", clean2),
+                        V8ChapterInput(2, "第3章 启程北境", clean3),
+                        V8ChapterInput(3, "第4章 页面错误", htmlCorrupt),
+                        V8ChapterInput(4, "第5章 杂糅碎章", soupFragments)
+                    ),
+                    markableChapterIndexes = setOf(2, 3, 4),
+                    contextChapterIndexes = setOf(0, 1)
+                )
+            )
+            val marks = out.runResult.marks.associateBy { it.chapterIndex }
+            assertEquals("Clean xianxia continuation should remain NORMAL", V8ChapterMarkState.NORMAL, marks.getValue(2).state)
+            assertTrue(
+                "Raw HTML corrupt chapter should be caught as WRONG or BAD_EXTRACTION, got ${marks.getValue(3).state}",
+                marks.getValue(3).state == V8ChapterMarkState.WRONG || marks.getValue(3).state == V8ChapterMarkState.BAD_EXTRACTION
+            )
+            assertEquals("Cross-genre fragment soup should trigger WRONG under V10", V8ChapterMarkState.WRONG, marks.getValue(4).state)
+
+            // Also verify raw V10 neural head directly convicts unstripped HTML via non_story_corrupt_high.
+            val rawHtmlAnalysis = model.analyzeChapter(
+                prevTail = clean2.takeLast(600),
+                paragraphs = htmlCorruptParas,
+                nextHead = null,
+                memStyleIn = out.memorySnapshot.memStyle,
+                memPlotIn = out.memorySnapshot.memPlot
+            )
+            val rawHtmlGate = V9CognitiveChapterValidator.evaluateForegroundChapterGate(
+                chapterIndex = 3,
+                cleanText = htmlCorrupt,
+                analysis = rawHtmlAnalysis,
+                thresholds = model.thresholds,
+                snapshot = out.memorySnapshot
+            )
+            assertTrue(
+                "Direct V10 neural gate must trigger repair on raw HTML corrupt text: ${rawHtmlGate.observationEval.observation}",
+                rawHtmlGate.shouldTriggerRepair
+            )
+            assertTrue(rawHtmlGate.observationEval.observation.nonStoryTriggered)
+        }
+    }
+
+    private fun resolveRepoFile(relativePath: String): File {
+        val candidates = listOf(
+            File(relativePath),
+            File("..", relativePath),
+            File("../..", relativePath)
+        )
+        return candidates.firstOrNull { it.isFile }
+            ?: error("Could not locate repo file '$relativePath' from ${File(".").absolutePath}")
     }
 }

@@ -12,7 +12,7 @@ import java.security.MessageDigest
 
 /**
  * Atomic file-backed [V9BookMemoryStore] persisting per-book [V9BookMemorySnapshot] payloads
- * under `filesDir/source_engine_book_memory_v9/` with strict [V9BookMemorySnapshot.fromBytes] verification
+ * under `filesDir/source_engine_book_memory_v10/` with strict [V9BookMemorySnapshot.fromBytes] verification
  * and bounded LRU cleanup by file count and total byte size.
  */
 internal class V9BookMemoryFileStore internal constructor(
@@ -32,7 +32,14 @@ internal class V9BookMemoryFileStore internal constructor(
         maxFiles = maxFiles,
         maxTotalBytes = maxTotalBytes,
         logger = logger
-    )
+    ) {
+        // Drop legacy V9-v3 latent snapshots so incompatible embedding spaces are never mixed with V10.
+        runCatching {
+            File((context.applicationContext ?: context).filesDir, LEGACY_V9_DIRECTORY_NAME)
+                .takeIf { it.exists() }
+                ?.deleteRecursively()
+        }
+    }
 
     private val lock = Any()
 
@@ -160,7 +167,8 @@ internal class V9BookMemoryFileStore internal constructor(
     }
 
     companion object {
-        const val DIRECTORY_NAME = "source_engine_book_memory_v9"
+        const val DIRECTORY_NAME = "source_engine_book_memory_v10"
+        const val LEGACY_V9_DIRECTORY_NAME = "source_engine_book_memory_v9"
         const val SNAPSHOT_EXTENSION = "nv9m"
         private const val TMP_EXTENSION = "tmp"
         const val DEFAULT_MAX_FILES = 128

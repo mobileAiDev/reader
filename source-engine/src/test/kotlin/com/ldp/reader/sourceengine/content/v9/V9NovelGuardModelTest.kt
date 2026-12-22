@@ -28,7 +28,10 @@ class V9NovelGuardModelTest {
 
         V9NovelGuardModel(modelFile = modelFile, vocabFile = vocabFile, intraOpNumThreads = 2).use { model ->
             assertEquals(V9NovelGuardModel.REQUIRED_INPUT_NAMES, model.inputNames)
-            assertEquals(V9NovelGuardModel.REQUIRED_OUTPUT_NAMES, model.outputNames)
+            assertTrue(
+                "Missing required outputs: ${V9NovelGuardModel.REQUIRED_OUTPUT_NAMES - model.outputNames}",
+                model.outputNames.containsAll(V9NovelGuardModel.REQUIRED_OUTPUT_NAMES)
+            )
 
             val paragraphs = listOf(
                 "清晨雾气渐渐散去，[ENT_PER]背着剑匣走出[ENT_LOC]的竹林。",
@@ -329,6 +332,18 @@ class V9NovelGuardModelTest {
                 allowFullResolutionRetry = true
             )
         )
+
+        val highNonStoryTerminal = analysis(
+            chapterProbs = floatArrayOf(0.01f, 0.005f, 0.002f, 0.003f, 0.98f),
+            soupProb = 0.01f,
+            cutParaIndex = null,
+            cutProb = 0.02f
+        )
+        assertTrue(V9NovelGuardModel.isHighConfidenceWholeChapterTerminal(highNonStoryTerminal, V9ModelThresholds.V10_CALIBRATED))
+        val bundledConfig = V9ModelThresholds.fromConfigFile(
+            resolveRepoFile("app/src/main/assets/novel-guard-v9-onnx/config.json")
+        )
+        assertEquals(bundledConfig, V9ModelThresholds.V10_CALIBRATED)
 
         // 3. High-confidence whole-foreign terminal (no cut localization needed) skips retry.
         val highForeignTerminal = analysis(

@@ -702,6 +702,20 @@ def _split_balanced_sentences(paras: Sequence[str]) -> List[str]:
     return sents
 
 
+def _apply_online_punct_jitter(paras: Sequence[str], rng: random.Random) -> List[str]:
+    """Apply lightweight online half-width punctuation & whitespace jitter preserving paragraph count."""
+    table = str.maketrans({"，": ",", "。": ".", "！": "!", "？": "?", "：": ":", "；": ";", "“": '"', "”": '"'})
+    sent_prob = rng.uniform(0.18, 0.42)
+    add_fw_indent = rng.random() < 0.45
+    out: List[str] = []
+    for p in paras:
+        p_new = p.translate(table) if rng.random() < sent_prob else p
+        if add_fw_indent and not p_new.startswith("\u3000"):
+            p_new = "\u3000\u3000" + p_new
+        out.append(p_new)
+    return out
+
+
 class BatchCollator:
     """Packs primary view, multi-step anchor texts, desensitized & stripped-clean views, and aligned targets."""
 
@@ -717,9 +731,11 @@ class BatchCollator:
         is_train: bool = True,
         seed: int = 42,
         stage2b_mode: bool = False,
-        book_clean_chapters: Optional[Dict[int, List[List[str]]]] = None,
+        book_clean_chapters: Optional[Dict[str, Any]] = None,
         book_to_genre: Optional[Dict[int, int]] = None,
         val_drop_next_head: bool = False,
+        drop_next_head: bool = False,
+        online_punct_jitter_prob: float = 0.0,
     ) -> None:
         self.tokenizer = tokenizer
         self.teacher_map = teacher_map
@@ -734,7 +750,9 @@ class BatchCollator:
         self.stage2b_mode = bool(stage2b_mode)
         self.book_clean_chapters = book_clean_chapters or {}
         self.book_to_genre = book_to_genre or {}
-        self.val_drop_next_head = bool(val_drop_next_head)
+        self.val_drop_next_head = bool(val_drop_next_head or drop_next_head)
+        self.drop_next_head = bool(drop_next_head)
+        self.online_punct_jitter_prob = float(online_punct_jitter_prob)
 
     def set_max_seq_len(self, max_seq_len: int) -> None:
         self.current_max_seq_len = max_seq_len
@@ -982,6 +1000,10 @@ class BatchCollator:
                     elif u < 0.55:
                         next_use = None
 
+            if self.is_train and (not is_teacher) and self.online_punct_jitter_prob > 0.0 and self.rng.random() < self.online_punct_jitter_prob:
+                eff_paras = _apply_online_punct_jitter(eff_paras, self.rng)
+            if self.drop_next_head:
+                next_use = None
             primary_items.append((prev_use, eff_paras, next_use))
             eff_plabels_list.append(eff_plabels)
             eff_cut_orig_list.append(eff_cut_orig)
@@ -1024,7 +1046,7 @@ class BatchCollator:
                         clean_cf_items.append((cf_prev, eff_paras, None))
                     else:
                         cf_prev = prev_use if popped_prefix > 0 else (raw_prev or prev_use or self._synth_host_prev(bid, anchors))
-                        cf_next = raw_next or self._synth_host_next(bid, anchors)
+                        cf_next = None if self.drop_next_head else (raw_next or self._synth_host_next(bid, anchors))
                         clean_cf_items.append((cf_prev, eff_paras, cf_next))
                 else:
                     # Consecutive-foreign & stripped counterfactuals: 50% stripped, 25% next-only, 25% both coherent-foreign.
@@ -1169,6 +1191,7 @@ class BatchCollator:
             "teacher_probe_targets": teacher_probe_targets,
             "teacher_min_g_cut": teacher_min_g_cut,
             "archetypes": archetypes,
+            "wild_noise_tags": [list(r.get("wild_noise_tags") or []) for r in batch_records],
         }
 
 
@@ -2121,6 +2144,10 @@ def evaluate_validation(
     contig_total = 0
     pov_fp = 0
     pov_total = 0
+    wn_clean_fp = 0
+    wn_clean_total = 0
+    benign_ps_fp = 0
+    benign_ps_total = 0
 
     book_a0_pairs: Dict[int, Dict[str, Any]] = {}
 
@@ -2189,6 +2216,7 @@ def evaluate_validation(
         cut_tgts = batch["cut_targets"].numpy()
         has_prev_np = batch["has_prev_tail"].numpy()
         archetypes = batch["archetypes"]
+        wn_tags_batch = batch.get("wild_noise_tags") or [[] for _ in range(len(ch_lbls))]
         p_max = cut_probs.shape[1] - 1
 
         for i in range(len(ch_lbls)):
@@ -2233,6 +2261,15 @@ def evaluate_validation(
                     prev_anom_true.append(is_anom_true)
                     prev_anom_scores.append(anom_logit)
                 if yt == 0:
+                    wn_i = set(wn_tags_batch[i])
+                    if any(t.startswith(("N1_", "N2_", "N3_", "N4_", "N5_", "N6_")) for t in wn_i):
+                        wn_clean_total += 1
+                        if is_anom_pred == 1:
+                            wn_clean_fp += 1
+                    if "N3_benign_author_ps_tail" in wn_i:
+                        benign_ps_total += 1
+                        if is_anom_pred == 1 or yp == 2:
+                            benign_ps_fp += 1
                     if arch == "CLEAN_CONTIGUOUS":
                         contig_total += 1
                         if is_anom_pred == 1:
@@ -2374,6 +2411,8 @@ def evaluate_validation(
         "clean_fpr": float(clean_fpr),
         "clean_contiguous_fpr": clean_contiguous_fpr,
         "clean_pov_cutaway_fpr": clean_pov_cutaway_fpr,
+        "val_wild_noise_clean_fpr": float(wn_clean_fp / wn_clean_total) if wn_clean_total > 0 else 0.0,
+        "val_benign_ps_tail_false_splice_rate": float(benign_ps_fp / benign_ps_total) if benign_ps_total > 0 else 0.0,
         "soup_auc": _safe_auc(soup_true, soup_prob),
         "para_contam_auc": _safe_auc(contam_true, contam_prob),
         "style_match_auc": _safe_auc(sm_true, sm_prob),
@@ -2518,6 +2557,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--stage2-seq-weights", type=float, nargs="+", default=None)
     parser.add_argument("--stage2b-mode", action="store_true", help="Enable Stage 2b targeted fine-tuning pipeline.")
     parser.add_argument("--stage2c-mode", action="store_true", help="Enable Stage 2c rebalanced layers.6..11 + cold-start fine-tuning pipeline.")
+    parser.add_argument("--drop-next-head", action="store_true", help="Strictly enforce next_head=None across all train/val/counterfactual views (V10 online parity).")
+    parser.add_argument("--online-punct-jitter-prob", type=float, default=0.02, help="Light online half-width punctuation/indent jitter probability on non-teacher training batches.")
 
     parser.add_argument("--grl-start", type=float, default=None, help="Override GRL start lambda.")
     parser.add_argument("--grl-end", type=float, default=None, help="Override GRL end lambda.")
@@ -2959,7 +3000,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     use_amp = bool(args.amp and device.type in ("cuda", "mps"))
     if args.amp and not use_amp:
         print(f"[INFO] Ignoring --amp on device={device.type}; running pure float32.", flush=True)
-    amp_dtype = torch.float16 if use_amp else torch.float32
+    amp_dtype = (
+        (torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16)
+        if use_amp
+        else torch.float32
+    )
 
     config = build_student_config(num_adv_books=args.num_adv_books, num_adv_genres=args.num_adv_genres, arch=args.arch)
     tokenizer = get_default_tokenizer()
@@ -3075,6 +3120,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         stage2b_mode=args.stage2b_mode,
         book_clean_chapters=book_clean_chapters,
         book_to_genre=book_to_genre,
+        drop_next_head=args.drop_next_head,
+        online_punct_jitter_prob=args.online_punct_jitter_prob,
     )
 
     stage2b_frozen_names: set[str] = set()
@@ -3474,7 +3521,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                         amp_dtype=amp_dtype,
                         stage2b_mode=args.stage2b_mode,
                         stage2c_mode=args.stage2c_mode,
-                        val_drop_next_head=args.stage2b_mode,
+                        val_drop_next_head=(args.stage2b_mode or args.drop_next_head),
                     )
                     if device.type == "mps":
                         torch.mps.empty_cache()
@@ -3551,7 +3598,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             amp_dtype=amp_dtype,
             stage2b_mode=args.stage2b_mode,
             stage2c_mode=args.stage2c_mode,
-            val_drop_next_head=args.stage2b_mode,
+            val_drop_next_head=(args.stage2b_mode or args.drop_next_head),
         )
         if device.type == "mps":
             torch.mps.empty_cache()

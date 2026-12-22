@@ -483,7 +483,9 @@ class V8ChapterQualityGate {
         private val urlPatterns = listOf(
             Regex("""(?i)https?://\S+"""),
             Regex("""(?i)\bwww\.[\w.-]+\.\w+\S*"""),
-            Regex("""(?i)\b[\w.-]+\.(?:com|net|org|cn|cc|top|vip|info|xyz|me|io|co|la|tv|site|fun|ink|one|book|wang)\S*""")
+            Regex("""(?i)\b[\w.-]+\.(?:com|net|org|cn|cc|top|vip|info|xyz|me|io|co|la|tv|site|fun|ink|one|book|wang|icu|cx|tw|club|space|online|live|pro)\S*"""),
+            Regex("""(?i)[ａ-ｚ０-９]{3,}[．.·](?:ｃｏｍ|ｎｅｔ|ｏｒｇ|ｃｎ|ｃｃ|ｉｃｕ|ｃｘ|ｔｗ|ｔｏｐ|ｘｙｚ|ｌａ)"""),
+            Regex("""(?i)\bw\s*[·./]\s*w\s*[·./]\s*w\s*[·./][\w·./-]+(?:点|\.)(?:com|net|org|cn|cc|icu|cx|tw|la|top|xyz)""")
         )
 
         private val codePatterns = listOf(
@@ -519,7 +521,13 @@ class V8ChapterQualityGate {
         private val inlineShellPatterns = listOf(
             Regex("""(?i)https?://\S+"""),
             Regex("""(?i)\bwww\.[\w.-]+\.\w+\S*"""),
-            Regex("""[（(]\s*第\s*\d+\s*/\s*\d+\s*页\s*[)）]"""),
+            Regex("""(?i)(?<![A-Za-z0-9_])[A-Za-z0-9][A-Za-z0-9-]{2,28}\.(?:icu|cx|tw|xyz|top|la|cc|vip|site|ink|fun)(?![A-Za-z0-9])"""),
+            Regex("""(?i)[ａ-ｚ０-９]{3,}[．.·](?:ｃｏｍ|ｎｅｔ|ｏｒｇ|ｃｎ|ｃｃ|ｉｃｕ|ｃｘ|ｔｗ|ｔｏｐ|ｘｙｚ|ｌａ)"""),
+            Regex("""(?i)\bw\s*[·./]\s*w\s*[·./]\s*w\s*[·./][A-Za-z0-9·./_-]{2,28}(?:点|\.)(?:com|net|org|cn|cc|icu|cx|tw|la|top|xyz)"""),
+            Regex("""[（(]\s*(?:第\s*)?\d{1,2}\s*/\s*\d{1,2}\s*(?:页)?\s*[)）]"""),
+            Regex("""最近\s*转码\s*严重[，,\s]*让\s*我们\s*更有\s*动力[，,\s]*更新\s*更快[，,\s]*麻烦\s*你\s*动\s*动\s*小\s*手\s*退出\s*(?:阅读|畅读)?\s*模式[。！!\s]*(?:谢谢[！!。\s]*)?"""),
+            Regex("""本书由[^\n。！？]{0,16}公众号整理制作[。！!]?\s*(?:关注\s*(?:vx|VX|微信)\s*(?:【[^】\n]{0,20}】)?\s*看书领现金红包[！!。]?)?"""),
+            Regex("""(?i)(?:公告\s*[:：]\s*[^\n。！？]{0,50}?(?:APP|广告)[^\n。！？]{0,30}?[。！!]?\s*)?(?:支持\s*)?(?:安卓[，,]?\s*苹果[。.]?\s*)?请关注微信公众号[^\n。！？]{0,25}?appxsyd\s*[（(]?\s*按住三秒复制\s*[)）]?[^\n]*"""),
             Regex("""(?:请收藏本站|请记住本站|收藏本站|最新网址[:：]?\S*|最新地址[:：]?\S*|无弹窗阅读|无广告阅读|手机阅读|app下载|下载APP|关注公众号|微信公众号|书友群[:：]?\S*|QQ群[:：]?\S*)"""),
             Regex("""(?:本章未完，?请翻页|点击下一页继续阅读|上一章|下一章|返回目录|加入书架)""")
         )

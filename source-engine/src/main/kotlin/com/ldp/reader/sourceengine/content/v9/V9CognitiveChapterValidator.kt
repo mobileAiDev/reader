@@ -33,7 +33,8 @@ data class V9ParagraphDiagnostic(
     val soupProb: Float,
     val branchState: V9BranchState,
     val tttImmuneRejected: Boolean = false,
-    val memBytes: Int = 0
+    val memBytes: Int = 0,
+    val hasMidSplice: Boolean = false
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -44,6 +45,7 @@ data class V9ParagraphDiagnostic(
             branchState == other.branchState &&
             tttImmuneRejected == other.tttImmuneRejected &&
             memBytes == other.memBytes &&
+            hasMidSplice == other.hasMidSplice &&
             paraContamProbs.contentEquals(other.paraContamProbs)
     }
 
@@ -55,6 +57,7 @@ data class V9ParagraphDiagnostic(
         result = 31 * result + branchState.hashCode()
         result = 31 * result + tttImmuneRejected.hashCode()
         result = 31 * result + memBytes
+        result = 31 * result + hasMidSplice.hashCode()
         return result
     }
 }
@@ -261,8 +264,10 @@ class V9CognitiveChapterValidator(
             val eval = evaluateChapterNeural(ref, quality, isWarmStartAnchor = true)
             val th = analyzer.thresholds
             val cp = eval.analysis.chapterProbs
-            val isObviousCorruptAnchor = eval.analysis.soupProb >= th.soupProbThreshold ||
-                cp[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP] >= th.soupProbThreshold ||
+            val strongAnchorSoup = maxOf(STRONG_SOUP_MIN_PROB, th.soupProbThreshold)
+            val isObviousCorruptAnchor = eval.analysis.soupProb >= strongAnchorSoup ||
+                cp[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP] >= strongAnchorSoup ||
+                cp[V9ChapterAnalysis.CHAPTER_CLASS_NON_STORY_OR_STUB] >= th.nonStoryProbThreshold ||
                 cp[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN] >= WARM_START_FOREIGN_SKIP_PROB ||
                 (confirmedCount > 0 &&
                     cp[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE] >= th.midSpliceProbThreshold)
@@ -315,7 +320,8 @@ class V9CognitiveChapterValidator(
                 thresholds = analyzer.thresholds,
                 confirmedChapterCount = confirmedCount,
                 styleCentroid = styleCentroid,
-                coreCast = coreCast
+                coreCast = coreCast,
+                paragraphs = eval.paragraphs
             )
             // Long chapters (>3,500 chars / >64 paras) can hide trailing fragment soup past the prefix tokenizer cap.
             if (obsEval.observation.state != V9BranchState.CIRCUIT_BROKEN) {
@@ -344,7 +350,8 @@ class V9CognitiveChapterValidator(
                 soupProb = eval.analysis.soupProb,
                 branchState = branchState,
                 tttImmuneRejected = false,
-                memBytes = 0
+                memBytes = 0,
+                hasMidSplice = obsEval.observation.hasMidSplice
             )
 
             request.diagnosticSink.record(
@@ -560,12 +567,24 @@ class V9CognitiveChapterValidator(
                     analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_WHOLE_FOREIGN],
                     analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_MID_SPLICE],
                     analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_VIP_SOUP],
+                    analysis.chapterProbs[V9ChapterAnalysis.CHAPTER_CLASS_NON_STORY_OR_STUB],
                     0.85f
                 ).toDouble().coerceIn(0.75, 0.99)
                 val reasons = buildList {
                     add("v8 status=${V8PsbmtStatus.WRONG_CONFIRMED} type=$psbmtType offset=$cutCharOffset")
                     add("v9 branch=CIRCUIT_BROKEN reason=${obs.reason}")
                     add("v9 soup=${"%.4f".format(analysis.soupProb)} cut=$cutPara")
+                    if (obs.hasMidSplice && cutPara != null) {
+                        val prefixMaxContam = V9StitcherConfig.fromThresholds(analyzer.thresholds).cleanPrefixMaxContamProb
+                        var prefixEnd = cutPara.coerceIn(0, eval.paragraphs.size)
+                        while (prefixEnd > 0 &&
+                            prefixEnd - 1 in analysis.paraContamProbs.indices &&
+                            analysis.paraContamProbs[prefixEnd - 1] >= prefixMaxContam
+                        ) {
+                            prefixEnd -= 1
+                        }
+                        add("v9 spliceCut=$cutPara prefixEnd=$prefixEnd")
+                    }
                     if (obs.soupTriggered) add(FRAGMENT_SOUP_REASON)
                     if (anomalyProb >= STRONG_WRONG_CONFIDENCE) add("v8 dualStrongWrong=true")
                 }
@@ -667,6 +686,14 @@ class V9CognitiveChapterValidator(
         private const val STRONG_SOUP_MIN_PROB = 0.45f
         private const val STRONG_WHOLE_FOREIGN_PROB = 0.90f
         private const val WARM_START_FOREIGN_SKIP_PROB = 0.95f
+        private const val HIGH_CONVICTION_MID_SPLICE_PROB = 0.85f
+        private const val HIGH_CONVICTION_CUT_PROB = 0.88f
+        private const val HIGH_CONVICTION_PARA_CONTAM_PROB = 0.92f
+        private const val HIGH_CONVICTION_SPLICE_MAX_CLEAN_PROB = 0.08f
+        private const val HIGH_CONVICTION_NON_STORY_PROB = 0.95f
+        private const val HIGH_CONVICTION_NON_STORY_MAX_CLEAN_PROB = 0.03f
+        private const val HIGH_CONVICTION_FOREIGN_MAX_STYLE_MATCH = 0.15f
+        private const val HIGH_CONVICTION_FOREIGN_MAX_STYLE_COS = 0.15f
         private const val FRAGMENT_SOUP_REASON = "v8 fragmentSoup=true"
         private const val STRONG_WRONG_CONFIDENCE = 0.85
 
@@ -775,7 +802,8 @@ class V9CognitiveChapterValidator(
             thresholds: V9ModelThresholds,
             confirmedChapterCount: Int,
             styleCentroid: FloatArray,
-            coreCast: Set<String>
+            coreCast: Set<String>,
+            paragraphs: List<String> = splitCleanParagraphs(cleanText)
         ): V9SingleChapterObservationEval {
             val hasStyleBaseline = confirmedChapterCount > 0 && hasNonZeroNorm(styleCentroid)
             val styleCos = if (hasStyleBaseline) cosineSimilarity(analysis.styleVec, styleCentroid) else 1f
@@ -806,20 +834,20 @@ class V9CognitiveChapterValidator(
                 coreCast.count { anchor -> cleanText.contains(anchor) }
             }
 
-            // 1) Real-device audits across 63 cloned books (48,311 chs) + 15 non-clone books showed:
-            //    - analysis.soupProb >= 0.45: 696/698 TP (99.7% P); non-clone 五仙门 14/14 TP (0.976–0.996).
-            //    - vipSoupClassProb alone (soup < 0.25): 0/6 TP; soup in [0.25, 0.45): 6/11 TP;
-            //      mid_chapter_splice (soup < 0.25): 5/46 TP; style_mismatch: 0/13 TP; tail_window_mid_splice: 0/4 TP;
-            //      local_coherence_low: 0/1 TP.
-            //    Therefore only strong direct soupProb (>= max(0.45, threshold)) emits hard WRONG (CIRCUIT_BROKEN);
-            //    all weak/low-soup non-soup signals are downgraded to SUSPENDED_BRANCH (INCONCLUSIVE).
+            // V10 4-mode precision-tiered conviction:
+            //   1) strong fragment soup (direct or unconditional soup/vipSoup class)
+            //   2) high-certainty localized mid-chapter splice with zero coreCast hits in the spliced suffix
+            //   3) overwhelming non-story / raw HTML pirate stub (keeps moderate postscripts INCONCLUSIVE)
+            //   4) high-certainty warm whole-chapter foreign bleed with 0 host cast & dual style rejection
             val strongSoupThreshold = maxOf(STRONG_SOUP_MIN_PROB, thresholds.soupProbThreshold)
-            val soupTriggered = analysis.soupProb >= strongSoupThreshold &&
-                !(hasStyleBaseline &&
-                    analysis.soupProb < thresholds.soupUnconditionalThreshold &&
-                    styleMatchProb >= thresholds.soupStyleCorroborationMaxMatch &&
-                    styleCos >= 0.45f &&
-                    coreCastHits >= 1)
+            val unconditionalSoup = maxOf(analysis.soupProb, vipSoupClassProb) >= thresholds.soupUnconditionalThreshold
+            val soupTriggered = unconditionalSoup || (
+                analysis.soupProb >= strongSoupThreshold &&
+                    !(hasStyleBaseline &&
+                        styleMatchProb >= thresholds.soupStyleCorroborationMaxMatch &&
+                        styleCos >= 0.45f &&
+                        coreCastHits >= 1)
+                )
             val soupBorderline = !soupTriggered &&
                 maxOf(analysis.soupProb, vipSoupClassProb) >= thresholds.soupProbThreshold
 
@@ -830,15 +858,38 @@ class V9CognitiveChapterValidator(
                     (analysis.paraContamProbs.isNotEmpty() &&
                         contamCount >= maxOf(2, analysis.paraContamProbs.size / 4))
                 )
-            val hasMidSplice = false
+            val cutIdx = analysis.cutParaIndex
+            val maxSuffixContam = if (cutIdx != null && cutIdx in analysis.paraContamProbs.indices) {
+                var m = 0f
+                for (i in cutIdx until analysis.paraContamProbs.size) {
+                    if (analysis.paraContamProbs[i] > m) m = analysis.paraContamProbs[i]
+                }
+                m
+            } else {
+                0f
+            }
+            val suffixHasCoreCast = coreCast.size >= 2 &&
+                cutIdx != null &&
+                cutIdx in 1 until paragraphs.size &&
+                run {
+                    val suffixText = paragraphs.subList(cutIdx, paragraphs.size).joinToString("\n")
+                    coreCast.any { anchor -> suffixText.contains(anchor) }
+                }
+            val hasMidSplice = hasLocalizedMidSplice &&
+                cutIdx in 1 until analysis.paraContamProbs.size &&
+                midSpliceProb >= maxOf(HIGH_CONVICTION_MID_SPLICE_PROB, thresholds.midSpliceProbThreshold) &&
+                analysis.cutProb >= maxOf(HIGH_CONVICTION_CUT_PROB, thresholds.cutProbThreshold) &&
+                cleanContiguousProb < HIGH_CONVICTION_SPLICE_MAX_CLEAN_PROB &&
+                maxSuffixContam >= maxOf(HIGH_CONVICTION_PARA_CONTAM_PROB, thresholds.paraContamThreshold) &&
+                !suffixHasCoreCast
 
             val nonStoryClassTriggered = nonStoryClassProb >= thresholds.nonStoryProbThreshold
             val localProbeLowOnly = !nonStoryClassTriggered &&
                 analysis.paraProbeSummary.isNotEmpty() &&
                 meanLocalProbe < thresholds.localCoherenceProbeMin
-            val nonStoryTriggered = false
+            val nonStoryTriggered = nonStoryClassProb >= maxOf(HIGH_CONVICTION_NON_STORY_PROB, thresholds.nonStoryProbThreshold) &&
+                cleanContiguousProb < HIGH_CONVICTION_NON_STORY_MAX_CLEAN_PROB
 
-            // 2) Whole-chapter foreign bleed signals are preserved for INCONCLUSIVE triage until V10 improves recall/FPR.
             val foreignLogOdds = ln(
                 ((wholeForeignProb + 1e-6f) / (cleanContiguousProb + 1e-6f)).toDouble()
             ).toFloat()
@@ -884,9 +935,27 @@ class V9CognitiveChapterValidator(
                 warmStyleMismatch &&
                 coreCastHits == 0 &&
                 cleanContiguousProb < 0.55f
-            val foreignTriggered = false
+            val crossAuthorForeignHigh = hasStyleBaseline &&
+                confirmedChapterCount >= 2 &&
+                coreCast.size >= 2 &&
+                coreCastHits == 0 &&
+                wholeForeignProb >= maxOf(WARM_START_FOREIGN_SKIP_PROB, thresholds.foreignChapterProbThreshold) &&
+                cleanContiguousProb < maxOf(0.03f, thresholds.jointForeignMaxCleanProb) &&
+                styleMatchProb < HIGH_CONVICTION_FOREIGN_MAX_STYLE_MATCH &&
+                styleCos < HIGH_CONVICTION_FOREIGN_MAX_STYLE_COS
+            // Submode 4b catches same-author / similar-style foreign book swaps using V10's distilled r_book plot probe.
+            val plotDisconnectedForeignHigh = hasStyleBaseline &&
+                confirmedChapterCount >= 3 &&
+                coreCast.size >= 3 &&
+                coreCastHits == 0 &&
+                wholeForeignProb >= 0.97f &&
+                cleanContiguousProb < 0.015f &&
+                analysis.paraProbeSummary.isNotEmpty() &&
+                meanBookProbe < 0.06f &&
+                meanLocalProbe >= thresholds.localCoherenceProbeMin
+            val foreignTriggered = !protectedByCoreCast && (crossAuthorForeignHigh || plotDisconnectedForeignHigh)
 
-            val hardFailure = soupTriggered
+            val hardFailure = soupTriggered || hasMidSplice || nonStoryTriggered || foreignTriggered
             val isUnfamiliarSideArc = !hardFailure &&
                 hasStyleBaseline &&
                 coreCast.size >= 3 &&
@@ -896,6 +965,13 @@ class V9CognitiveChapterValidator(
 
             val (state, reason) = when {
                 soupTriggered -> V9BranchState.CIRCUIT_BROKEN to "fragment_soup_high"
+                hasMidSplice -> V9BranchState.CIRCUIT_BROKEN to "mid_chapter_splice_high"
+                nonStoryTriggered -> V9BranchState.CIRCUIT_BROKEN to "non_story_corrupt_high"
+                foreignTriggered -> V9BranchState.CIRCUIT_BROKEN to if (plotDisconnectedForeignHigh && !crossAuthorForeignHigh) {
+                    "whole_chapter_foreign_plot_disconnect_high"
+                } else {
+                    "whole_chapter_foreign_high"
+                }
                 soupBorderline -> V9BranchState.SUSPENDED_BRANCH to "fragment_soup_borderline"
                 hasLocalizedMidSplice || hasWeakUnlocalizedMidSplice -> V9BranchState.SUSPENDED_BRANCH to "mid_chapter_splice_borderline"
                 nonStoryClassTriggered || localProbeLowOnly -> V9BranchState.SUSPENDED_BRANCH to "local_coherence_low_borderline"

@@ -624,7 +624,13 @@ internal class SourceEngineV9LocalInferenceEngine(
             )
         }
 
+        val memoryKey = V9CognitiveChapterValidator.buildBookMemoryKey(
+            sourceKey = memorySourceKey,
+            title = resolved.detail.name,
+            author = resolved.detail.author
+        )
         var cleanBaselineSnapshot: V9BookMemorySnapshot? = null
+        var evolvingSnapshot: V9BookMemorySnapshot? = null
         var windowCount = 0
         while (true) {
             coroutineContext.ensureActive()
@@ -707,6 +713,10 @@ internal class SourceEngineV9LocalInferenceEngine(
                         )
                     }
                     cleanBaselineSnapshot = baselineResult.memorySnapshot.deepCopy()
+                    evolvingSnapshot = baselineResult.memorySnapshot.deepCopy()
+                    if (cleanBaselineSnapshot.confirmedChapterCount > 0) {
+                        runCatching { v9MemoryStoreProvider()?.save(memoryKey, cleanBaselineSnapshot) }
+                    }
                     windowCount += 1
                     val committedIndexes = baselineResult.committedAnchorIndexes
                     for (pos in window.markablePositions) {
@@ -778,10 +788,19 @@ internal class SourceEngineV9LocalInferenceEngine(
                     diagnosticSink = diagnosticSink,
                     memorySourceKey = memorySourceKey
                 )
-                val snapshotForProbe = cleanBaselineSnapshot ?: V9BookMemorySnapshot.empty()
+                val currentEvolving = evolvingSnapshot ?: cleanBaselineSnapshot ?: V9BookMemorySnapshot.empty()
+                val isForwardWindow = markableInputs.first().index > currentEvolving.lastConfirmedChapterIndex
+                val snapshotForProbe = if (isForwardWindow) {
+                    currentEvolving
+                } else {
+                    cleanBaselineSnapshot ?: currentEvolving
+                }
                 val probeOut = inferenceSemaphore.withPermit {
                     coroutineContext.ensureActive()
                     cognitiveRunner(request, snapshotForProbe, false)
+                }
+                if (isForwardWindow && probeOut.memorySnapshot.confirmedChapterCount > currentEvolving.confirmedChapterCount) {
+                    evolvingSnapshot = probeOut.memorySnapshot.deepCopy()
                 }
                 windowCount += 1
 
@@ -893,6 +912,9 @@ internal class SourceEngineV9LocalInferenceEngine(
             )
         }
 
+        evolvingSnapshot?.takeIf { it.confirmedChapterCount > 0 }?.let { finalSnap ->
+            runCatching { v9MemoryStoreProvider()?.save(memoryKey, finalSnap) }
+        }
         onMarksUpdated(finalMarks, processedIndexes.toSet())
         val cacheableFinal = SourceEngineV8MarkCachePolicy.cacheableMarks(finalMarks, cumulativeLengths)
         if (cacheableFinal.isNotEmpty()) {

@@ -387,7 +387,7 @@ class SourceEngineV8MarkCacheTest {
                 Charsets.UTF_8
             )
 
-            assertEquals(45, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
+            assertEquals(47, SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION)
             assertNull(cache.load(identity))
         } finally {
             root.deleteRecursively()

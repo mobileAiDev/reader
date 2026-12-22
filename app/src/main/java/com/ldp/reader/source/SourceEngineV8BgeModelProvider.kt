@@ -4,6 +4,7 @@ import android.content.Context
 import com.ldp.reader.App
 import com.ldp.reader.sourceengine.content.v8.V8BgeSemanticModel
 import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
+import com.ldp.reader.sourceengine.content.v8.V8SparseSemanticModel
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunRequest
 import com.ldp.reader.sourceengine.content.v8.V8SourceRunResult
 import com.ldp.reader.sourceengine.content.v9.V9BookMemorySnapshot
@@ -26,12 +27,12 @@ internal object SourceEngineV8BgeModelProvider {
         releasedEvent = "source_v8_bge_model_released",
         factory = ::createV8Holder,
         onRelease = { holder ->
-            val stats = holder.model.cacheStats()
-            runCatching { holder.model.close() }
+            val stats = holder.model?.cacheStats()
+            runCatching { holder.model?.close() }
             AiBridgeTrace.fields(
                 "reason" to "idle",
-                "memoryEntries" to stats.memoryEntries,
-                "memoryValueKiB" to stats.memoryValueBytes / 1024L
+                "memoryEntries" to (stats?.memoryEntries ?: 0),
+                "memoryValueKiB" to ((stats?.memoryValueBytes ?: 0L) / 1024L)
             )
         }
     )
@@ -122,6 +123,14 @@ internal object SourceEngineV8BgeModelProvider {
         val context = requireNotNull(App.getContext()) {
             "App context is unavailable for V8 ONNX model initialization"
         }
+        val assetEntries = context.assets?.list(V8_ASSET_DIR)?.toSet().orEmpty()
+        if (MODEL_FILE !in assetEntries || VOCAB_FILE !in assetEntries) {
+            // Legacy BGE asset was retired in favor of V10 NovelGuard; degrade cleanly instead of crashing.
+            return V8Holder(
+                model = null,
+                validator = V8SourceChapterValidator(V8SparseSemanticModel())
+            )
+        }
         val modelDir = File(context.filesDir, V8_CACHE_DIR_NAME).apply { mkdirs() }
         ensureAssetsUpToDate(
             context = context,
@@ -152,7 +161,7 @@ internal object SourceEngineV8BgeModelProvider {
             "App context is unavailable for V9 NovelGuard ONNX model initialization"
         }
         val assetEntries = context.assets?.list(V9_ASSET_DIR)?.toSet().orEmpty()
-        check(MODEL_FILE in assetEntries && VOCAB_FILE in assetEntries) {
+        check(MODEL_FILE in assetEntries && VOCAB_FILE in assetEntries && CONFIG_FILE in assetEntries) {
             "Incomplete or missing V9 NovelGuard ONNX assets under assets/$V9_ASSET_DIR: found=$assetEntries"
         }
         val modelDir = File(context.filesDir, V9_CACHE_DIR_NAME).apply { mkdirs() }
@@ -161,7 +170,7 @@ internal object SourceEngineV8BgeModelProvider {
             assetDir = V9_ASSET_DIR,
             modelDir = modelDir,
             requiredFiles = V9_REQUIRED_ASSET_FILES,
-            optionalFiles = listOf(CONFIG_FILE, MODEL_DATA_FILE),
+            optionalFiles = listOf(MODEL_DATA_FILE),
             bundleStamp = V9_ASSET_BUNDLE_STAMP
         )
         val model = V9NovelGuardModel(
@@ -297,7 +306,7 @@ internal object SourceEngineV8BgeModelProvider {
 
     private const val V9_ASSET_DIR = "novel-guard-v9-onnx"
     private const val V9_CACHE_DIR_NAME = "source_engine_novel_guard_v9"
-    private const val V9_ASSET_BUNDLE_STAMP = "novel-guard-v9-v3-stage2c-early-l1011"
+    private const val V9_ASSET_BUNDLE_STAMP = "novel-guard-v10-dual-teacher-stage2c-l1011"
 
     private const val ASSET_STAMP_FILE = ".asset_stamp"
     private const val MODEL_FILE = "model_quantized.onnx"
@@ -307,10 +316,10 @@ internal object SourceEngineV8BgeModelProvider {
     private const val IDLE_RELEASE_MS = 60_000L
 
     private val V8_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
-    private val V9_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE)
+    private val V9_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
 
     private data class V8Holder(
-        val model: V8BgeSemanticModel,
+        val model: V8BgeSemanticModel?,
         val validator: V8SourceChapterValidator
     )
 

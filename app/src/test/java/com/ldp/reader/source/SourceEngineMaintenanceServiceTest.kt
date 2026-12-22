@@ -37,6 +37,6 @@ class SourceEngineMaintenanceServiceTest {
         assertTrue(provider.contains("v8MaintenanceLifecycleListener?.onMaintenanceActive()"))
         assertTrue(provider.contains("v8MaintenanceLifecycleListener?.onMaintenanceIdle(\"cycle-finished\")"))
         assertTrue(provider.contains("v8MaintenanceLifecycleListener?.onMaintenanceIdle(reason)"))
-        assertTrue(schema.contains("SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION = 45"))
+        assertTrue(schema.contains("SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION = 47"))
     }
 }

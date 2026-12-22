@@ -159,9 +159,13 @@ def _attention_with_q_chunks(
     """Compute exact scaled dot-product attention in bounded query chunks."""
     global _SCRIPTED_Q_CHUNKED_ATTENTION
     if torch.onnx.is_in_onnx_export():
-        if _SCRIPTED_Q_CHUNKED_ATTENTION is None:
-            _SCRIPTED_Q_CHUNKED_ATTENTION = torch.jit.script(_q_chunked_attention_loop)
-        return _SCRIPTED_Q_CHUNKED_ATTENTION(q, k, v, attn_bias, scale, chunk_size)
+        if hasattr(torch.jit, "script"):
+            if _SCRIPTED_Q_CHUNKED_ATTENTION is None:
+                _SCRIPTED_Q_CHUNKED_ATTENTION = torch.jit.script(_q_chunked_attention_loop)
+            return _SCRIPTED_Q_CHUNKED_ATTENTION(q, k, v, attn_bias, scale, chunk_size)
+        scores = torch.matmul(q, k.transpose(-1, -2)).float() * scale + attn_bias
+        probs = F.softmax(scores, dim=-1)
+        return torch.matmul(probs.to(v.dtype), v)
     if q.shape[2] <= chunk_size:
         scores = torch.matmul(q, k.transpose(-1, -2)).float() * scale + attn_bias
         probs = F.softmax(scores, dim=-1)

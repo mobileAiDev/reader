@@ -192,9 +192,22 @@ class V9SurgicalChapterStitcherTest {
         )
         val cfg = V9StitcherConfig.fromThresholds(thresholds)
         assertEquals(0.998f, cfg.paraContamThreshold, 1e-5f)
-        assertEquals(0.798f, cfg.cleanPrefixMaxContamProb, 1e-5f)
+        assertEquals(0.50f, cfg.cleanPrefixMaxContamProb, 1e-5f)
         assertEquals(0.90f, cfg.soupTriggerThreshold, 1e-5f)
         assertEquals(0.70f, cfg.maxSeamContamProb, 1e-5f)
         assertEquals(0.75f, cfg.maxSeamSoupIndex, 1e-5f)
+
+        val v10Cfg = V9StitcherConfig.fromThresholds(
+            V9ModelThresholds(
+                soupProbThreshold = 0.25f,
+                paraContamThreshold = 0.96f,
+                midSpliceProbThreshold = 0.85f
+            )
+        )
+        assertEquals(0.96f, v10Cfg.paraContamThreshold, 1e-5f)
+        assertEquals(0.50f, v10Cfg.cleanPrefixMaxContamProb, 1e-5f)
+        assertEquals(0.45f, v10Cfg.soupTriggerThreshold, 1e-5f)
+        assertEquals(0.70f, v10Cfg.maxSeamContamProb, 1e-5f)
+        assertEquals(0.25f, v10Cfg.maxSeamSoupIndex, 1e-5f)
     }
 }

@@ -773,8 +773,27 @@ object SourceEngineCatalogMarkRegistry {
                 chapter.sourceIntegrityState == V8ChapterMarkState.BAD_EXTRACTION.name)
     }
 
+    /**
+     * Returns true when [chapter] carries a current V10 `SUSPENDED_BRANCH` borderline mark that
+     * merits lazy non-blocking cross-source arbitration (explicitly excluding benign POV shifts
+     * and author postscripts / `local_coherence_low_borderline`).
+     */
+    fun hasActionableV10SuspendedMark(chapter: TxtChapter): Boolean {
+        val reason = chapter.sourceIntegrityReason ?: return false
+        if (!isCurrentSourceIntegrityReason(reason)) return false
+        if (chapter.sourceIntegrityState != V8ChapterMarkState.INCONCLUSIVE.name) return false
+        if (!reason.contains("v9 branch=SUSPENDED_BRANCH")) return false
+        return ACTIONABLE_SUSPENDED_REASONS.any { tag -> reason.contains(tag) }
+    }
+
     private const val CROSS_SOURCE_BOUNDARY_OVERRIDE_RADIUS = 8
     private const val AUTHORITATIVE_V9_MIN_MARKS = 8
+    private val ACTIONABLE_SUSPENDED_REASONS = listOf(
+        "mid_chapter_splice_borderline",
+        "whole_chapter_foreign_borderline",
+        "style_mismatch_borderline",
+        "fragment_soup_borderline"
+    )
 }
 
 fun TxtChapter.hasHiddenSourceIntegrityMark(): Boolean {

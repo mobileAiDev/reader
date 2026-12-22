@@ -1153,6 +1153,16 @@ class V9DecoupledCacheInferenceTest {
         }
         assertTrue("Long healthy book must complete: $summary", summary?.completed == true)
         assertEquals(0, summary?.wrong)
+        val memKey = V9CognitiveChapterValidator.buildBookMemoryKey(
+            sourceKey = SourceEngineBookRoute.sourceKey(book),
+            title = title,
+            author = author
+        )
+        val persistedSnap = memStore.load(memKey)
+        assertTrue(
+            "Dynamic probe must persist and evolve V9BookMemorySnapshot (>8 anchors), got ${persistedSnap?.confirmedChapterCount}",
+            (persistedSnap?.confirmedChapterCount ?: 0) > 8
+        )
         assertTrue("Expected dynamic probe early-stop <= 75 analyze calls, got ${analyzeCount.get()}", analyzeCount.get() <= 75)
         // Confirm P2 silent cache downloaded all 160 chapters back-to-front after P1 finished.
         assertEquals(160, chapters.count { ch -> netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile })
