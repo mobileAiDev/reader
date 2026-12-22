@@ -10,6 +10,7 @@ import com.ldp.reader.model.bean.BookChapterBean
 import com.ldp.reader.model.bean.CollBookBean
 import com.ldp.reader.model.local.BookRepository
 import com.ldp.reader.source.AiBridgeTrace
+import com.ldp.reader.source.BookCandidateSourceItem
 import com.ldp.reader.source.BookContentProviderRouter
 import com.ldp.reader.source.ReaderFeatureSwitches
 import com.ldp.reader.source.SourceChapterHotReplaceEvent
@@ -22,6 +23,7 @@ import com.ldp.reader.source.SourceEngineWrongChapterScanPolicy
 import com.ldp.reader.source.SourceContentTierMode
 import com.ldp.reader.source.SourceContentTierPrepareResult
 import com.ldp.reader.source.SourceRequestPriority
+import com.ldp.reader.sourceengine.catalog.ChapterNormalizer
 import com.ldp.reader.utils.BookManager
 import com.ldp.reader.utils.LogUtils
 import com.ldp.reader.widget.page.TxtChapter
@@ -40,6 +42,13 @@ class ReadViewModel : ViewModel() {
         val bookChapterList: List<BookChapterBean>,
         val bookId: String,
         val isBiqugeLoaded: Boolean
+    )
+
+    data class WholeBookSourceSwitchResult(
+        val newBookId: String,
+        val chapters: List<BookChapterBean>,
+        val targetChapterPos: Int,
+        val sourceName: String
     )
 
     data class V8AnalysisStatus(
@@ -191,11 +200,6 @@ class ReadViewModel : ViewModel() {
             if (!sessionCatalogPublished) {
                 publishReadingBootstrapCatalog(bookId, collBookBean, startedAt)
             }
-            if (isSourceEngineBookRequest(bookId, collBookBean) &&
-                !collBookBean.getBookChapters().isNullOrEmpty()
-            ) {
-                startReadingContentTierFill(bookId, collBookBean, persistToShelf, catalogSession)
-            }
             var attempt = 0
             while (true) {
                 attempt += 1
@@ -315,7 +319,6 @@ class ReadViewModel : ViewModel() {
                         BookRepository.getInstance()
                             .saveCollBookWithAsync(collBookBean)
                     }
-                    startReadingContentTierFill(bookId, collBookBean, persistToShelf, catalogSession)
                     startFullCatalogWrongChapterScan(bookId, collBookBean, reason = "catalog-complete")
                     return@launch
                 } catch (e: CancellationException) {
@@ -566,6 +569,12 @@ class ReadViewModel : ViewModel() {
                     chapterCacheFileName(bookId, bookChapter.title, bookChapter.link),
                     content
                 )
+                BookContentProviderRouter.notifyLocalChapterCached(
+                    bookId,
+                    sourceBook,
+                    bookChapter.link
+                )
+                remarkLocalCacheOffline(bookId, sourceBook, reason = "single-chapter-refresh")
                 _chapterFinishedEvents.value = true
             } catch (e: CancellationException) {
                 throw e
@@ -573,6 +582,198 @@ class ReadViewModel : ViewModel() {
                 _chapterErrorEvents.value = ++chapterErrorVersion
             }
         }
+    }
+
+    fun loadCandidateSources(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        onResult: (Result<List<BookCandidateSourceItem>>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = try {
+                val items = withContext(Dispatchers.IO) {
+                    BookContentProviderRouter.listCandidateBookSources(bookId, collBookBean)
+                }
+                Result.success(items)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                LogUtils.e(error)
+                Result.failure(error)
+            }
+            onResult(result)
+        }
+    }
+
+    @Synchronized
+    fun switchSingleChapterToSource(
+        bookId: String?,
+        sourceBook: CollBookBean,
+        bookChapter: TxtChapter,
+        targetRouteId: String,
+        onError: (Throwable) -> Unit = {}
+    ) {
+        bookIdInBiquge = sourceBook.get_id()
+        refreshChapterJob?.cancel()
+        refreshChapterJob = viewModelScope.launch {
+            try {
+                val content = BookContentProviderRouter.fetchSingleChapterFromSelectedSource(
+                    bookId = bookId,
+                    sourceBook = sourceBook,
+                    bookChapter = bookChapter,
+                    targetBookRouteId = targetRouteId
+                )
+                val cacheName = chapterCacheFileName(bookId, bookChapter.title, bookChapter.link)
+                BookRepository.getInstance().saveChapterInfo(bookId, cacheName, content)
+                BookContentProviderRouter.notifyLocalChapterCached(bookId, sourceBook, bookChapter.link)
+                remarkLocalCacheOffline(bookId, sourceBook, reason = "single-chapter-manual-switch")
+                _chapterFinishedEvents.value = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                LogUtils.e(error)
+                onError(error)
+            }
+        }
+    }
+
+    @Synchronized
+    fun switchWholeBookToSource(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        targetRouteId: String,
+        sourceName: String,
+        currentChapterPos: Int,
+        currentChapterTitle: String?,
+        persistToShelf: Boolean,
+        onSuccess: (WholeBookSourceSwitchResult) -> Unit,
+        onError: (Throwable) -> Unit
+    ) {
+        val previousRoute = collBookBean.bookIdInBiquge
+        val previousId = collBookBean.get_id()
+        val previousChapters = collBookBean.getBookChapters()
+        val previousChaptersCount = collBookBean.chaptersCount
+        val previousLastChapter = collBookBean.lastChapter
+        categoryJob?.cancel()
+        currentChapterJob?.cancel()
+        cancelPrefetchLoads()
+        refreshChapterJob?.cancel()
+        BookContentProviderRouter.cancelV8ValidationForBook(bookId, collBookBean, reason = "whole-book-source-switch")
+        viewModelScope.launch {
+            try {
+                val effectiveBookId = if (SourceEngineBookRoute.isBookId(bookId) || bookId.isNullOrBlank()) {
+                    targetRouteId
+                } else {
+                    bookId
+                }
+                collBookBean.bookIdInBiquge = targetRouteId
+                if (!persistToShelf && SourceEngineBookRoute.isBookId(previousId)) {
+                    collBookBean.set_id(targetRouteId)
+                }
+                val incomingChapters = BookContentProviderRouter.getBookFolder(
+                    targetRouteId,
+                    collBookBean,
+                    triggerV8ForReading = false
+                )
+                val newChapters = sanitizeSourceEngineCatalogBoundary(
+                    bookId = effectiveBookId,
+                    collBookBean = collBookBean,
+                    chapters = incomingChapters,
+                    boundary = "whole-book-switch"
+                )
+                if (newChapters.isEmpty()) {
+                    error("Empty catalog returned by selected source: $sourceName")
+                }
+                val mappedPos = mapChapterPositionAcrossCatalogs(
+                    currentChapterTitle = currentChapterTitle,
+                    fallbackPos = currentChapterPos,
+                    newChapters = newChapters
+                )
+                collBookBean.bookChapters = newChapters
+                collBookBean.chaptersCount = newChapters.size
+                collBookBean.lastChapter = newChapters.lastOrNull()?.title ?: collBookBean.lastChapter
+                withContext(Dispatchers.IO) {
+                    BookContentProviderRouter.enforcePerBookCacheQuota(effectiveBookId, collBookBean, newChapters)
+                }
+                if (persistToShelf) {
+                    BookRepository.getInstance().saveCollBookWithAsync(collBookBean)
+                    BookRepository.getInstance().saveBookChaptersWithAsync(newChapters)
+                }
+                onReadingChapterChanged(effectiveBookId, collBookBean, mappedPos)
+                onSuccess(
+                    WholeBookSourceSwitchResult(
+                        newBookId = effectiveBookId,
+                        chapters = newChapters,
+                        targetChapterPos = mappedPos,
+                        sourceName = sourceName
+                    )
+                )
+                startFullCatalogWrongChapterScan(
+                    effectiveBookId,
+                    collBookBean,
+                    reason = "whole-book-source-switch"
+                )
+            } catch (cancelled: CancellationException) {
+                collBookBean.bookIdInBiquge = previousRoute
+                collBookBean.set_id(previousId)
+                collBookBean.bookChapters = previousChapters
+                collBookBean.chaptersCount = previousChaptersCount
+                collBookBean.lastChapter = previousLastChapter
+                throw cancelled
+            } catch (error: Throwable) {
+                collBookBean.bookIdInBiquge = previousRoute
+                collBookBean.set_id(previousId)
+                collBookBean.bookChapters = previousChapters
+                collBookBean.chaptersCount = previousChaptersCount
+                collBookBean.lastChapter = previousLastChapter
+                LogUtils.e(error)
+                onError(error)
+            }
+        }
+    }
+
+    fun remarkLocalCacheOffline(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        reason: String
+    ) {
+        if (!isSourceEngineBookRequest(bookId, collBookBean)) return
+        if (!ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                BookContentProviderRouter.remarkCachedChaptersOffline(bookId, collBookBean, reason)
+            }
+        }
+    }
+
+    private fun mapChapterPositionAcrossCatalogs(
+        currentChapterTitle: String?,
+        fallbackPos: Int,
+        newChapters: List<BookChapterBean>
+    ): Int {
+        if (newChapters.isEmpty()) return 0
+        val targetTitle = currentChapterTitle?.trim().orEmpty()
+        if (targetTitle.isNotBlank()) {
+            val normalizer = ChapterNormalizer()
+            val targetNorm = normalizer.normalize(targetTitle)
+            if (targetNorm.ordinal != null) {
+                newChapters.indexOfFirst { bean ->
+                    val beanNorm = normalizer.normalize(bean.title.orEmpty())
+                    beanNorm.ordinal == targetNorm.ordinal &&
+                        beanNorm.key.isNotBlank() &&
+                        beanNorm.key == targetNorm.key
+                }.takeIf { it >= 0 }?.let { return it }
+            }
+            newChapters.indexOfFirst { bean ->
+                bean.title?.trim() == targetTitle
+            }.takeIf { it >= 0 }?.let { return it }
+            if (targetNorm.ordinal != null) {
+                newChapters.indexOfFirst { bean ->
+                    normalizer.normalize(bean.title.orEmpty()).ordinal == targetNorm.ordinal
+                }.takeIf { it >= 0 }?.let { return it }
+            }
+        }
+        return fallbackPos.coerceIn(0, newChapters.lastIndex)
     }
 
     fun syncCatalogForTailRefresh(
@@ -1287,7 +1488,6 @@ class ReadViewModel : ViewModel() {
                 )
                 currentChapterKey = null
                 currentChapterJob = null
-                startReadingContentTierFill(request.bookId, request.sourceBook, request.persistToShelf)
                 drainPrefetchQueue()
             }
         }

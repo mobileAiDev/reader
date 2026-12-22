@@ -213,7 +213,6 @@ class BookDetailViewModel : ViewModel() {
                             "durationMs" to (System.currentTimeMillis() - startedAt)
                         )
                     )
-                    startDetailContentTierFill(detail, refreshRouteId)
                 }
 
                 is BookDetailRefreshOutcome.Failed -> {

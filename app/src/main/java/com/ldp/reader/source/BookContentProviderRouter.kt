@@ -18,6 +18,15 @@ data class SourceChapterHotReplaceEvent(
     val sourceHost: String?
 )
 
+data class BookCandidateSourceItem(
+    val routeId: String,
+    val sourceUrl: String,
+    val sourceName: String,
+    val bookUrl: String,
+    val lastChapter: String,
+    val isCurrentPrimary: Boolean
+)
+
 object BookContentProviderRouter {
     private const val TAG = "BookContentProvider"
 
@@ -25,8 +34,9 @@ object BookContentProviderRouter {
     private val backendProvider = BackendReaderContentProvider()
     private val sourceEngineProvider = SourceEngineReaderContentProvider(
         v9ChapterHotReplacedListener = ::dispatchChapterHotReplaced,
-        enableV9ProgressivePrefixDisplay = true,
-        v8MaintenanceLifecycleListener = SourceEngineMaintenanceService.lifecycleListener
+        enableV9ProgressivePrefixDisplay = false,
+        v8MaintenanceLifecycleListener = SourceEngineMaintenanceService.lifecycleListener,
+        strictSingleSourceLock = { true }
     )
 
     fun addChapterHotReplaceListener(listener: (SourceChapterHotReplaceEvent) -> Unit) {
@@ -276,6 +286,56 @@ object BookContentProviderRouter {
         val routeBookId = routeBookIdFor(bookId, collBookBean)
         if (!SourceEngineBookRoute.isBookId(routeBookId)) return 0
         return sourceEngineProvider.cancelV8ValidationForBook(routeBookId, collBookBean, reason)
+    }
+
+    suspend fun listCandidateBookSources(
+        bookId: String?,
+        collBookBean: CollBookBean
+    ): List<BookCandidateSourceItem> {
+        if (!SourceEngineSwitch.isEnabled()) return emptyList()
+        val routeBookId = routeBookIdFor(bookId, collBookBean)
+        if (!SourceEngineBookRoute.isBookId(routeBookId)) return emptyList()
+        return sourceEngineProvider.listCandidateBookSources(routeBookId, collBookBean)
+    }
+
+    suspend fun fetchSingleChapterFromSelectedSource(
+        bookId: String?,
+        sourceBook: CollBookBean,
+        bookChapter: TxtChapter,
+        targetBookRouteId: String
+    ): String {
+        val routeBookId = routeBookIdFor(bookId, sourceBook)
+        require(SourceEngineBookRoute.isBookId(routeBookId) || SourceEngineBookRoute.isChapterId(bookChapter.link)) {
+            "Not a source-engine chapter."
+        }
+        return sourceEngineProvider.fetchSingleChapterFromSelectedSource(
+            bookId = routeBookId,
+            sourceBook = sourceBook,
+            bookChapter = bookChapter,
+            targetBookRouteId = targetBookRouteId
+        )
+    }
+
+    suspend fun remarkCachedChaptersOffline(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        reason: String = "manual-local-remark"
+    ): Boolean {
+        if (!SourceEngineSwitch.isEnabled()) return false
+        if (!ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) return false
+        val routeBookId = routeBookIdFor(bookId, collBookBean)
+        if (!SourceEngineBookRoute.isBookId(routeBookId)) return false
+        return sourceEngineProvider.remarkCachedChaptersOffline(routeBookId, collBookBean, reason)
+    }
+
+    fun enforcePerBookCacheQuota(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        activeChapters: List<BookChapterBean>
+    ): Int {
+        if (!SourceEngineSwitch.isEnabled()) return 0
+        val routeBookId = routeBookIdFor(bookId, collBookBean)
+        return sourceEngineProvider.enforcePerBookCacheQuota(routeBookId, collBookBean, activeChapters)
     }
 
     suspend fun getBookContent(

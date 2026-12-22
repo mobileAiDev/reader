@@ -217,6 +217,63 @@ class V9DynamicProbePlanner(
         return required.toList()
     }
 
+    /**
+     * Returns the full offline marking bootstrap set with headroom (`豁余`):
+     * active focus window, baseline anchors + backup safe-zone headroom, Round 1 radar windows,
+     * active focus neighborhood headroom, Round 2 tail extend headroom, and tail cushion headroom.
+     */
+    fun initialP1RequiredPositionsWithHeadroom(
+        focusWindowPositions: Collection<Int> = emptyList()
+    ): List<Int> {
+        if (!shouldUseDynamicProbe()) {
+            return chapters.indices.toList()
+        }
+        val required = LinkedHashSet<Int>()
+        focusWindowPositions.forEach { pos ->
+            if (pos in chapters.indices) required.add(pos)
+        }
+        // Baseline anchors + up to 2 backup safe-zone anchors as headroom.
+        baselinePositions.forEach { required.add(it) }
+        val baselineSet = baselinePositions.toHashSet()
+        var backupAdded = 0
+        for (pos in baselinePositions) {
+            val backupPos = pos + 1
+            if (backupPos in 0..safeZoneEnd && backupPos in chapters.indices && backupPos !in baselineSet) {
+                required.add(backupPos)
+                backupAdded += 1
+                if (backupAdded >= BASELINE_HEADROOM_BACKUP_ANCHORS) break
+            }
+        }
+        // Round 1 radar windows.
+        round1Plan.forEach { window ->
+            window.allRequiredPositions.forEach { pos ->
+                if (pos in chapters.indices) required.add(pos)
+            }
+        }
+        // Active focus neighborhood headroom.
+        if (validFocusPos != null) {
+            val start = max(0, validFocusPos - 2)
+            val end = min(total - 1, validFocusPos + config.focusForwardCount + 1)
+            for (pos in start..end) {
+                required.add(pos)
+            }
+        }
+        // Round 2 tail extension headroom.
+        round2Plan.forEach { window ->
+            window.allRequiredPositions.forEach { pos ->
+                if (pos in chapters.indices) required.add(pos)
+            }
+        }
+        // Tail cushion headroom strictly left of Round 2 / Round 1 tail edge (plus 1 prevTail context).
+        val tailLeft = min(tailDenseStart, max(0, tailDenseStart - config.round2TailExtendSize))
+        val cushionStart = max(0, tailLeft - config.tailCushionSize)
+        val cushionWithCtxStart = (cushionStart - 1).coerceAtLeast(0)
+        for (pos in cushionWithCtxStart until tailLeft) {
+            if (pos in chapters.indices) required.add(pos)
+        }
+        return required.toList()
+    }
+
     /** Records the validation outcome for a single chapter position (baseline or markable). */
     fun recordOutcome(
         position: Int,
@@ -1049,6 +1106,7 @@ class V9DynamicProbePlanner(
     }
 
     companion object {
+        private const val BASELINE_HEADROOM_BACKUP_ANCHORS = 2
         private val PROLOGUE_KEYWORDS = listOf("序章", "楔子", "前言", "引子", "简介", "公告", "感言", "说明")
 
         /** Returns true when [totalChapters] meets the dynamic long-book probing threshold. */

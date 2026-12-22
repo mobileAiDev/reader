@@ -38,6 +38,7 @@ import com.ldp.reader.model.bean.CollBookBean
 import com.ldp.reader.model.local.BookRepository
 import com.ldp.reader.model.local.ReadSettingManager
 import com.ldp.reader.source.AiBridgeTrace
+import com.ldp.reader.source.BookCandidateSourceItem
 import com.ldp.reader.source.BookContentProviderRouter
 import com.ldp.reader.source.ReaderFeatureSwitches
 import com.ldp.reader.source.SourceEngineCatalogMarkRegistry
@@ -760,6 +761,11 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
                 )
             }
         }
+        binding.tvChangeSource.setOnLongClickListener { view ->
+            Haptics.tick(view)
+            showSourceSwitchModeDialog()
+            true
+        }
         mSettingDialog!!.onDismiss = {
             if (!isMenuVisible && !binding!!.readDlSlide.isDrawerOpen(Gravity.LEFT)) {
                 applySystemUi(controlsVisible = false)
@@ -1299,13 +1305,9 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
             mHandler.sendEmptyMessage(WHAT_CHAPTER)
             Log.d("+finishChapter", "加载")
         }
-        if (ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) {
+        if (ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled() && !isRefresh) {
             mCollBook?.let { book ->
-                if (isRefresh) {
-                    viewModel.triggerV8ForChapterRefresh(mBookId, book)
-                } else {
-                    viewModel.ensureV8ForCurrentReading(mBookId, book, "chapter-finish")
-                }
+                viewModel.ensureV8ForCurrentReading(mBookId, book, "chapter-finish")
             }
         }
         persistSourceIntegrityMarksFromTxtChapters(
@@ -1386,6 +1388,108 @@ class ReadActivity : BaseActivity<ActivityReadBinding>() {
             ReaderCatalogManualRetryAction.NO_RETRY -> return false
         }
         return true
+    }
+
+    private fun showSourceSwitchModeDialog() {
+        val collBook = mCollBook ?: return
+        if (collBook.isLocal()) {
+            com.ldp.reader.utils.ToastUtils.show("本地书籍不支持换源")
+            return
+        }
+        val chapterPos = mPageLoader?.chapterPos ?: 0
+        val chapter = mPageLoader?.chapterCategory?.getOrNull(chapterPos)
+        if (chapter == null) {
+            com.ldp.reader.utils.ToastUtils.show("目录加载中，请稍后再试")
+            return
+        }
+        val modes = arrayOf("单章换源（仅替换当前章）", "整书换源（切换全书目录与主源）")
+        MaterialAlertDialogBuilder(this)
+            .setTitle("换源方式")
+            .setItems(modes) { _, which ->
+                val wholeBook = which == 1
+                showCandidateSourcePickerDialog(collBook, chapterPos, chapter, wholeBook)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showCandidateSourcePickerDialog(
+        collBook: CollBookBean,
+        chapterPos: Int,
+        chapter: TxtChapter,
+        wholeBook: Boolean
+    ) {
+        com.ldp.reader.utils.ToastUtils.show("正在获取候选书源…")
+        viewModel.loadCandidateSources(mBookId, collBook) { result ->
+            if (isFinishing || isDestroyed) return@loadCandidateSources
+            val candidates = result.getOrElse {
+                com.ldp.reader.utils.ToastUtils.show("获取候选书源失败，请稍后重试")
+                return@loadCandidateSources
+            }
+            if (candidates.isEmpty()) {
+                com.ldp.reader.utils.ToastUtils.show("未找到其他可用书源")
+                return@loadCandidateSources
+            }
+            val labels = candidates.map { item ->
+                val title = "${item.sourceName}${if (item.isCurrentPrimary) "（当前书源）" else ""}"
+                val latest = item.lastChapter.ifBlank { "暂无最新章节信息" }
+                "$title\n最新：$latest"
+            }.toTypedArray()
+            MaterialAlertDialogBuilder(this)
+                .setTitle(if (wholeBook) "选择书源 · 整书换源" else "选择书源 · 单章换源")
+                .setItems(labels) { _, idx ->
+                    val chosen = candidates[idx]
+                    if (wholeBook) {
+                        if (chosen.isCurrentPrimary) {
+                            com.ldp.reader.utils.ToastUtils.show("当前已是该书源")
+                            return@setItems
+                        }
+                        com.ldp.reader.utils.ToastUtils.show("正在切换整书至「${chosen.sourceName}」…")
+                        viewModel.switchWholeBookToSource(
+                            bookId = mBookId,
+                            collBookBean = collBook,
+                            targetRouteId = chosen.routeId,
+                            sourceName = chosen.sourceName,
+                            currentChapterPos = chapterPos,
+                            currentChapterTitle = chapter.title,
+                            persistToShelf = isCollected,
+                            onSuccess = { res ->
+                                if (isFinishing || isDestroyed) return@switchWholeBookToSource
+                                mBookId = res.newBookId
+                                sourceIndex = 0
+                                persistedBookChaptersSnapshot = res.chapters
+                                val loader = mPageLoader ?: return@switchWholeBookToSource
+                                loader.collBook.bookChapters = res.chapters
+                                loader.refreshChapterList()
+                                loader.skipToChapter(res.targetChapterPos)
+                                loader.refreshSourceIntegrityMarks()
+                                refreshCategoryAdapter(loader.chapterCategory)
+                                updateWrongChapterControl()
+                                com.ldp.reader.utils.ToastUtils.show("已切换至「${res.sourceName}」")
+                            },
+                            onError = {
+                                if (isFinishing || isDestroyed) return@switchWholeBookToSource
+                                com.ldp.reader.utils.ToastUtils.show("切换至「${chosen.sourceName}」失败")
+                            }
+                        )
+                    } else {
+                        sourceIndex = 0
+                        com.ldp.reader.utils.ToastUtils.show("正在从「${chosen.sourceName}」加载本章…")
+                        viewModel.switchSingleChapterToSource(
+                            bookId = mBookId,
+                            sourceBook = collBook,
+                            bookChapter = chapter,
+                            targetRouteId = chosen.routeId,
+                            onError = {
+                                if (isFinishing || isDestroyed) return@switchSingleChapterToSource
+                                com.ldp.reader.utils.ToastUtils.show("从「${chosen.sourceName}」加载本章失败")
+                            }
+                        )
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
     }
 
     override fun onBackPressed() {

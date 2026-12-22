@@ -517,32 +517,20 @@ class V9DecoupledCacheInferenceTest {
             sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
         }
 
-        val repaired = provider.getBookContent(shelfBookId, collBook, markedCh10, sourceIndex = 0)
-        assertTrue("Healthy prefix from primary cache must be kept: $repaired", repaired.contains("林渊提着青钢剑沿着山道缓步前行"))
-        assertTrue("Clean alternate continuation must be grafted: $repaired", repaired.contains("苏晴取出玉符催动护山大阵灵枢"))
-        assertFalse("Cyber splice must be removed", repaired.contains("电磁脉冲枪"))
-        assertFalse("Stale hidden mark must be cleared", SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(markedCh10))
+        val primaryText = provider.getBookContent(shelfBookId, collBook, markedCh10, sourceIndex = 0)
+        assertEquals("sourceIndex=0 must return cached primary text untouched", ch10Spliced, primaryText)
+        assertTrue("Hidden mark remains intact when reading is decoupled from marking", SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(markedCh10))
+        assertTrue("Decoupled foreground read must make 0 network requests: $requestedUrls", requestedUrls.isEmpty())
+        assertTrue("Decoupled foreground read must invoke 0 V9 analyzer calls", analyzerCalls.isEmpty())
 
-        // Cached primary (ch10) and prevTail (ch9) must NOT be refetched over the network!
-        assertFalse(
-            "Cached primary ch10 must be read from disk cache without refetching: $requestedUrls",
-            requestedUrls.any { it == ch10.chapterUrl }
-        )
-        assertFalse(
-            "Cached prevTail ch9 must be read from disk cache without refetching: $requestedUrls",
-            requestedUrls.any { it == ch9.chapterUrl }
-        )
+        // Local cache file must remain untouched on sourceIndex=0.
+        val cachedFile = netPageLoaderCacheFile(cacheDir, shelfBookId, ch10)
+        assertEquals(ch10Spliced, cachedFile.readText(Charsets.UTF_8))
 
-        assertTrue(analyzerCalls.isNotEmpty())
-        val firstCall = analyzerCalls.first()
-        assertTrue("Cached memStyle must be passed to V9 repair", firstCall.memStyleNonZero)
-        assertTrue("Cached memPlot must be passed to V9 repair", firstCall.memPlotNonZero)
-        assertEquals(ch9Clean.takeLast(V9CognitiveChapterValidator.DEFAULT_CONTEXT_SNIPPET_CHARS), firstCall.prevTail)
-        assertNull("nextHead must remain null across foreground surgical repair", firstCall.nextHead)
-
-        // Repaired text must overwrite the local NetPageLoader cache file.
-        val repairedCachedFile = netPageLoaderCacheFile(cacheDir, shelfBookId, ch10)
-        assertEquals(repaired, repairedCachedFile.readText(Charsets.UTF_8))
+        // Manual single-chapter rotation (sourceIndex=1) fetches alternate source cleanly.
+        val rotated = provider.getBookContent(shelfBookId, collBook, markedCh10, sourceIndex = 1)
+        assertTrue("sourceIndex=1 must return clean alternate source content: $rotated", rotated.contains("苏晴取出玉符催动护山大阵灵枢"))
+        assertFalse("Alternate source must not contain cyber splice", rotated.contains("电磁脉冲枪"))
     }
 
     @Test
@@ -594,8 +582,8 @@ class V9DecoupledCacheInferenceTest {
 
         val priorityOrder = downloader.buildPriorityOrder(chapters, focusChapterIndex = 10)
         assertEquals(
-            "Priority order must run Wave1 anchors (0..4), Wave2 focus window (9, 10..15, 8), Wave3 remaining (5..7)",
-            listOf(0, 1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 15, 8, 5, 6, 7),
+            "Priority order must run P0 reading window (10,11,12,9,13..15,8) before baseline anchors (0..4) and remaining (5..7)",
+            listOf(10, 11, 12, 9, 13, 14, 15, 8, 0, 1, 2, 3, 4, 5, 6, 7),
             priorityOrder
         )
 
@@ -610,8 +598,8 @@ class V9DecoupledCacheInferenceTest {
         assertEquals(15, dlSummary.downloaded)
         assertFalse("Pre-cached ch12 must be skipped by downloader", fetchedIndexes.contains(12))
         assertEquals(
-            "Download execution with concurrency=1 must match priority waves skipping ch12",
-            listOf(0, 1, 2, 3, 4, 9, 10, 11, 13, 14, 15, 8, 5, 6, 7),
+            "Download execution with concurrency=1 must match P0-first priority order skipping ch12",
+            listOf(10, 11, 9, 13, 14, 15, 8, 0, 1, 2, 3, 4, 5, 6, 7),
             fetchedIndexes.toList()
         )
         assertTrue("Downloader must wake local inference on saved batches", wakeSignals.get() >= 2)
@@ -1098,12 +1086,22 @@ class V9DecoupledCacheInferenceTest {
         }
         val resolved = buildResolvedBook(source, book, chapters, routeId)
         val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val p1 = com.ldp.reader.sourceengine.content.v9.V9DynamicProbePlanner(
+            chapters.mapIndexed { pos, ch ->
+                com.ldp.reader.sourceengine.content.v9.V9ChapterDescriptor(pos, ch.index, ch.name)
+            }
+        ).initialP1RequiredPositionsWithHeadroom().toSet()
+        val p2ReleaseLatch = java.util.concurrent.CountDownLatch(1)
         val fetchedChapterIndexes = CopyOnWriteArrayList<Int>()
         val chapterRegex = Regex("""/book/1/(\d+)\.html$""")
         val fetcher = object : HttpFetcher {
             override fun fetch(request: HttpRequest): HttpResponse {
                 chapterRegex.find(request.url)?.groupValues?.get(1)?.toIntOrNull()?.let { oneBased ->
-                    fetchedChapterIndexes.add(oneBased - 1)
+                    val idx = oneBased - 1
+                    if (idx !in p1) {
+                        p2ReleaseLatch.await(15, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    fetchedChapterIndexes.add(idx)
                 }
                 val body = responses[request.url] ?: error("Unexpected HTTP fetch: ${request.url}")
                 return HttpResponse(request.url, body)
@@ -1143,12 +1141,6 @@ class V9DecoupledCacheInferenceTest {
                     delay(20L)
                 }
             }
-            // Wait for detached P2 full-book silent cache to finish all 160 chapters on disk.
-            withTimeout(25_000L) {
-                while (chapters.any { ch -> !netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile }) {
-                    delay(25L)
-                }
-            }
             fullCatalogV8ProgressForBook(routeId, collBook)
         }
         assertTrue("Long healthy book must complete: $summary", summary?.completed == true)
@@ -1164,15 +1156,22 @@ class V9DecoupledCacheInferenceTest {
             (persistedSnap?.confirmedChapterCount ?: 0) > 8
         )
         assertTrue("Expected dynamic probe early-stop <= 75 analyze calls, got ${analyzeCount.get()}", analyzeCount.get() <= 75)
-        // Confirm P2 silent cache downloaded all 160 chapters back-to-front after P1 finished.
-        assertEquals(160, chapters.count { ch -> netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile })
-        val p1 = com.ldp.reader.sourceengine.content.v9.V9DynamicProbePlanner(
-            chapters.mapIndexed { pos, ch ->
-                com.ldp.reader.sourceengine.content.v9.V9ChapterDescriptor(pos, ch.index, ch.name)
+        // Release P2 silent cache and wait for all 160 chapters on disk + post-P2 offline sweep.
+        p2ReleaseLatch.countDown()
+        withTimeout(25_000L) {
+            while (chapters.any { ch -> !netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile }) {
+                delay(25L)
             }
-        ).initialP1RequiredPositions().toSet()
+        }
+        assertEquals(160, chapters.count { ch -> netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile })
         val nonP1Order = fetchedChapterIndexes.filter { it !in p1 }
         assertTrue("Non-P1 P2 chapters must trend back-to-front: first=${nonP1Order.first()} last=${nonP1Order.last()}", nonP1Order.first() > nonP1Order.last())
+        withTimeout(25_000L) {
+            while ((provider.fullCatalogV8ProgressForBook(routeId, collBook)?.processed ?: 0) < 160) {
+                delay(25L)
+            }
+        }
+        assertEquals(160, provider.fullCatalogV8ProgressForBook(routeId, collBook)?.processed)
     }
 
     @Test
@@ -1258,8 +1257,11 @@ class V9DecoupledCacheInferenceTest {
             50,
             progress?.wrong
         )
-        // 152 = all 160 chapters minus the 8 Phase-0 baseline context-only anchors.
-        assertEquals("processed must reflect honest markable evaluations on 160-ch rotten book", 152, progress?.processed)
+        // 152 right after P1 dynamic probe (minus 8 baseline anchors), or 160 if post-P2 offline sweep already ran.
+        assertTrue(
+            "processed must reflect honest evaluations (152 or 160 after post-P2 sweep), got ${progress?.processed}",
+            progress?.processed in setOf(152, 160)
+        )
         assertFalse(
             "ch109 must remain clean, got ${txtChapters[109].sourceIntegrityState}",
             txtChapters[109].sourceIntegrityState == V8ChapterMarkState.WRONG.name
@@ -1354,7 +1356,7 @@ class V9DecoupledCacheInferenceTest {
         provider.getBookContent(shelfBookId, collBook, cleanTxt, sourceIndex = 0)
         assertEquals("Clean chapter must reuse cached diagnostic with 0 ONNX calls", 0, primaryTextsAnalyzed.size)
 
-        // Reading CIRCUIT_BROKEN ch7 should reuse cached paraContamProbs/cutParaIndex without re-analyzing primary polluted text.
+        // Decoupled reading: even on WRONG-marked ch7, sourceIndex=0 returns local primary cache with 0 ONNX calls.
         val badTxt = TxtChapter().apply {
             start = 7L
             this.title = ch7.name
@@ -1364,12 +1366,9 @@ class V9DecoupledCacheInferenceTest {
             sourceIntegrityConfidence = 0.94
             sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
         }
-        val repaired = provider.getBookContent(shelfBookId, collBook, badTxt, sourceIndex = 0)
-        assertTrue("Expected surgical repair output, got: $repaired", repaired.contains("林渊") && !repaired.contains("电磁脉冲枪"))
-        assertTrue(
-            "Primary polluted ch7 text must NOT be re-analyzed when cached diagnostic exists",
-            primaryTextsAnalyzed.none { it.contains("电磁脉冲枪") }
-        )
+        val primaryCached = provider.getBookContent(shelfBookId, collBook, badTxt, sourceIndex = 0)
+        assertEquals("sourceIndex=0 must return cached primary text untouched", buildSplicedBody(7), primaryCached)
+        assertEquals("Decoupled foreground read must trigger 0 ONNX calls even on WRONG mark", 0, primaryTextsAnalyzed.size)
     }
 
     @Test
@@ -1410,8 +1409,8 @@ class V9DecoupledCacheInferenceTest {
             p1ProbePositions = listOf(0, 1, 2, 118, 119),
             urgentPositions = listOf(90, 91)
         )
-        // P0 immediate focus cushion (49, 50, 51, 52) MUST lead ahead of urgent (90, 91) and P1 probe (0, 1, 2, 118, 119)
-        assertEquals(listOf(49, 50, 51, 52), order.take(4))
+        // P0 immediate focus cushion (50, 51, 52, 49) MUST lead ahead of urgent (90, 91) and P1 probe (0, 1, 2, 118, 119)
+        assertEquals(listOf(50, 51, 52, 49), order.take(4))
 
         downloader.downloadBookChapters(
             resolved = resolved,
@@ -1523,5 +1522,197 @@ class V9DecoupledCacheInferenceTest {
             emptyList<String>(),
             backupRequestUrls.toList()
         )
+    }
+
+    @Test
+    fun triggerGateDoesNotRunWhenJumpToChapter1500HasInsufficientCache() = runBlocking {
+        val cacheDir = tempFolder.newFolder("gate_1500_cache")
+        val markDir = tempFolder.newFolder("gate_1500_marks")
+        val baseUrl = "https://gate-1500.example"
+        val source = buildBookSource("门禁测试源", baseUrl)
+        val title = "长篇门禁传"
+        val author = "试炼者"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 2000)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        for (idx in 1499..1505) {
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[idx], buildCleanBody(idx))
+        }
+        val analyzeCalls = AtomicInteger(0)
+        val analyzer = buildKeywordV9Analyzer(onAnalyze = { analyzeCalls.incrementAndGet() })
+        val noNetworkFetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                error("Unexpected network fetch during offline gate check: ${request.url}")
+            }
+        }
+        val engine = LegadoSourceEngine(noNetworkFetcher)
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = InMemoryV9BookMemoryStore(),
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        provider.updateReadingChapterFocus(routeId, collBook, chapterIndex = 1500)
+        val summary = provider.runLocalCacheOnlyV9InferenceForResolvedBook(resolved, routeId, collBook, reason = "jump-1500-gate")
+
+        assertEquals(SourceEngineV8ScanPhase.CANCELLED, summary.phase)
+        assertEquals("Insufficient local cache at ch1500 must invoke 0 ONNX calls", 0, analyzeCalls.get())
+        assertNull(
+            "Trigger gate must not emit RUNNING/COMPLETED progress when cache is insufficient",
+            provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        )
+    }
+
+    @Test
+    fun p2FullCacheCompletionAndSingleChapterSwitchRunOfflineIncrementalRemark() = runBlocking {
+        val cacheDir = tempFolder.newFolder("offline_remark_cache")
+        val markDir = tempFolder.newFolder("offline_remark_marks")
+        val baseUrl = "https://offline-remark.example"
+        val source = buildBookSource("离线重标源", baseUrl)
+        val title = "离线重标录"
+        val author = "玄清"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 20)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+            setBookChapters(
+                chapters.map { ch ->
+                    BookChapterBean().apply {
+                        id = "c_${ch.index}"
+                        this.title = ch.name
+                        link = SourceEngineBookRoute.chapterId(ch)
+                        start = ch.index.toLong()
+                    }
+                }
+            )
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        for (idx in 0..11) {
+            val text = if (idx == 10) buildSplicedBody(idx) else buildCleanBody(idx)
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[idx], text)
+        }
+        val noNetworkFetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                error("Offline marking/remarking must make 0 HTTP requests: ${request.url}")
+            }
+        }
+        val engine = LegadoSourceEngine(noNetworkFetcher)
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzer = buildKeywordV9Analyzer()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val initialSummary = provider.runLocalCacheOnlyV9InferenceForResolvedBook(resolved, routeId, collBook, reason = "initial-offline")
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, initialSummary.phase)
+        val initialCh10Mark = initialSummary.marks.firstOrNull { it.chapterIndex == 10 }
+        assertEquals(V8ChapterMarkState.WRONG, initialCh10Mark?.state)
+
+        // Simulate P2 full cache completing (ch12..19) + manual single-chapter switch replacing ch10 cleanly.
+        writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[10], buildCleanBody(10))
+        for (idx in 12..19) {
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[idx], buildCleanBody(idx))
+        }
+
+        val remarked = provider.remarkCachedChaptersOffline(shelfBookId, collBook, reason = "test-remark")
+        assertTrue("Offline incremental remark must succeed with 0 HTTP requests", remarked)
+
+        val txtChapters = chapters.map { ch ->
+            TxtChapter().apply {
+                this.title = ch.name
+                link = SourceEngineBookRoute.chapterId(ch)
+            }
+        }
+        SourceEngineCatalogMarkRegistry.applyTo(txtChapters)
+        assertEquals(
+            "Replacing ch10 locally and running offline remark must flip ch10 from WRONG to NORMAL",
+            V8ChapterMarkState.NORMAL.name,
+            txtChapters[10].sourceIntegrityState
+        )
+        val savedMarks = SourceEngineV8MarkCache { markDir }.summariesForBook(title, author)
+            .mapNotNull { SourceEngineV8MarkCache { markDir }.load(it.identity) }
+            .firstOrNull()
+        assertEquals(20, savedMarks?.targetChapterIndexes?.size)
+        assertEquals(
+            V8ChapterMarkState.NORMAL,
+            savedMarks?.marks?.firstOrNull { it.chapterIndex == 10 }?.state
+        )
+    }
+
+    @Test
+    fun perBookCacheQuotaProtectsActiveSourceAndEvictsOldestHistoricalSourceFiles() {
+        val folder = tempFolder.newFolder("quota_lru_cache")
+        val cacheBookId = "source_engine_shelf_quota_book"
+        val activeLinks = listOf("source_engine_chapter_active_1", "source_engine_chapter_active_2")
+        val activeTitles = listOf("第1章 现用", "第2章 现用")
+        val protectedNames = SourceEngineContentCachePolicy.activeCatalogCacheFileNames(
+            cacheBookId = cacheBookId,
+            chapterLinks = activeLinks,
+            chapterTitles = activeTitles
+        )
+        assertEquals(2, protectedNames.size)
+
+        val payload = "A".repeat(1024).toByteArray(Charsets.UTF_8)
+        val activeFiles = protectedNames.mapIndexed { idx, name ->
+            File(folder, name).apply {
+                writeBytes(payload)
+                setLastModified(1_000L + idx)
+            }
+        }
+        val historicalFiles = (0 until 6).map { idx ->
+            File(folder, "hist_old_$idx${FileUtils.SUFFIX_CHAPTER_CACHE}").apply {
+                writeBytes(payload)
+                setLastModified(2_000L + idx * 1_000L)
+            }
+        }
+
+        // Allow 4 KB total (2 active = 2 KB protected + 2 newest historical = 2 KB); oldest 4 historical must be evicted.
+        val evicted = SourceEngineContentCachePolicy.enforcePerBookQuota(
+            folder = folder,
+            protectedActiveFileNames = protectedNames,
+            maxTotalBytes = 4L * 1024L,
+            maxChapterFiles = 10
+        )
+        assertEquals(4, evicted)
+        activeFiles.forEach { file ->
+            assertTrue("Active catalog cache file must be protected despite oldest timestamp: ${file.name}", file.isFile)
+        }
+        (0..3).forEach { idx ->
+            assertFalse("Oldest historical cache file hist_old_$idx must be evicted", historicalFiles[idx].exists())
+        }
+        (4..5).forEach { idx ->
+            assertTrue("Newest historical cache file hist_old_$idx fitting under quota must be kept", historicalFiles[idx].isFile)
+        }
     }
 }

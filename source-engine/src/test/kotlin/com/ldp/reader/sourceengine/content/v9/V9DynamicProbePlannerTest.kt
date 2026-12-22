@@ -317,4 +317,27 @@ class V9DynamicProbePlannerTest {
             assertTrue("Expected scattered bad ch $pos caught by tail-160 sweep", pos in summary.verifiedBadPositions)
         }
     }
+
+    @Test
+    fun initialP1RequiredPositionsWithHeadroomIncludesFocusBaselineBackupRound1Round2AndTailCushion() {
+        val planner = V9DynamicProbePlanner(buildDescriptors(2000), focusPosition = 1500)
+        val focusWindow = (1498..1508).toList()
+        val withHeadroom = planner.initialP1RequiredPositionsWithHeadroom(focusWindow).toSet()
+        val baseline = planner.baselineWindow().markablePositions
+        val r1Only = planner.initialP1RequiredPositions()
+
+        // Includes entire focus reading window
+        assertTrue(focusWindow.all { it in withHeadroom })
+        // Includes all baseline + Round 1 positions
+        assertTrue(r1Only.all { it in withHeadroom })
+        // Includes baseline backup headroom (at least 1 extra safe-zone neighbor not in baseline)
+        val baselineSet = baseline.toSet()
+        assertTrue(withHeadroom.any { pos -> pos !in baselineSet && baseline.any { it + 1 == pos } })
+        // Includes Round 2 tail extension (2000 - 24 - 24 .. 2000 - 24 - 1 = 1952..1975)
+        assertTrue((1952..1975).all { it in withHeadroom })
+        // Includes tail cushion headroom left of Round 2 (1944..1951)
+        assertTrue((1944..1951).all { it in withHeadroom })
+        // Strictly larger than bare Round 1 pack
+        assertTrue(withHeadroom.size > r1Only.size)
+    }
 }

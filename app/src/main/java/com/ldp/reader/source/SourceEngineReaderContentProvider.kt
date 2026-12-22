@@ -208,7 +208,8 @@ class SourceEngineReaderContentProvider internal constructor(
     private val enableV9ProgressivePrefixDisplay: Boolean = false,
     private val v9DecoupledPipelineEnabled: () -> Boolean = { SourceEngineV8BgeModelProvider.isV9ModelBundled() },
     private val v9Validator: ((V8SourceRunRequest) -> V8SourceRunResult)? = null,
-    private val v8MaintenanceLifecycleListener: SourceEngineMaintenanceLifecycleListener? = null
+    private val v8MaintenanceLifecycleListener: SourceEngineMaintenanceLifecycleListener? = null,
+    private val strictSingleSourceLock: () -> Boolean = { true }
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -276,9 +277,7 @@ class SourceEngineReaderContentProvider internal constructor(
             wrongChapterAnalysisEnabled = wrongChapterAnalysisEnabled,
             isChapterCachedOnDisk = ::isDiskChapterCached,
             writeChapterToDisk = ::writeDiskCachedChapterText,
-            isChapterRepairedOrProtected = { chapterLink ->
-                SourceEngineCatalogMarkRegistry.isRuntimeReadableContent(chapterLink)
-            },
+            isChapterRepairedOrProtected = { false },
             fetchCleanChapterText = { chapter, _ ->
                 loadCleanContentWithTimeout(
                     chapter = chapter,
@@ -1636,6 +1635,7 @@ class SourceEngineReaderContentProvider internal constructor(
         SourceNetworkTimingTracer.traceSummary(keyword, "rank_end:$stage", currentSourceRequestScope())
         val output = coverFilledRanked.mapIndexed { index, rankedBook ->
             val book = rankedBook.book
+            rememberWaterfallSearchCandidates(book, candidateSnapshot)
             val sameBookCovers = sameSearchBookCoverCandidates(book, candidateSnapshot)
             val coverCandidates = coverCandidateUrls(book.coverUrl, rankedBook.coverCandidates + sameBookCovers)
             if (index < SEARCH_COVER_TRACE_RESULT_LIMIT && sameBookCovers.isNotEmpty()) {
@@ -6065,7 +6065,9 @@ class SourceEngineReaderContentProvider internal constructor(
                 }
             }
             withTimeoutOrNull(DETAIL_FALLBACK_SEARCH_TIMEOUT_MS) {
-                jobs.awaitAll()
+                for (job in jobs) {
+                    job.join()
+                }
             }
         } finally {
             watchdogSupervisor.cancel()
@@ -6564,8 +6566,10 @@ class SourceEngineReaderContentProvider internal constructor(
         cachedResolvedBook(waterfall, sourceBook)?.let { resolved ->
             return DetailPreviewResolved(resolved, "session-cached")
         }
-        bestFirstDisplayBook(waterfall)?.let { resolved ->
-            return DetailPreviewResolved(resolved, "session-evidence")
+        if (!strictSingleSourceLock()) {
+            bestFirstDisplayBook(waterfall)?.let { resolved ->
+                return DetailPreviewResolved(resolved, "session-evidence")
+            }
         }
         val resolved = loadReadableBookWithTimeout(sourceBook, engine, DETAIL_PREVIEW_TIMEOUT_MS)
             ?: error("Source-engine detail preview failed: ${sourceBook.name} ${sourceBook.bookUrl}")
@@ -6840,18 +6844,23 @@ class SourceEngineReaderContentProvider internal constructor(
                 DETAIL_DIRECT_TIMEOUT_MS,
                 materializationMemo
             )
-        val resolved = anchorResolved
-            ?.let { resolved ->
-                refreshStaleCatalogAnchorIfNeeded(
-                    sourceBook = sourceBook,
-                    waterfall = waterfall,
-                    collBookBean = collBookBean,
-                    resolved = resolved,
-                    startedAt = startedAt,
-                    materializationMemo = materializationMemo
-                )
-            }
-            ?: resolveReadableBook(sourceBook).also { anchor -> cacheResolvedBookInWaterfall(waterfall, anchor) }
+        val resolved = if (strictSingleSourceLock()) {
+            anchorResolved
+                ?: error("Primary source catalog load failed: ${sourceBook.name} ${sourceBook.bookUrl}")
+        } else {
+            anchorResolved
+                ?.let { resolved ->
+                    refreshStaleCatalogAnchorIfNeeded(
+                        sourceBook = sourceBook,
+                        waterfall = waterfall,
+                        collBookBean = collBookBean,
+                        resolved = resolved,
+                        startedAt = startedAt,
+                        materializationMemo = materializationMemo
+                    )
+                }
+                ?: resolveReadableBook(sourceBook).also { anchor -> cacheResolvedBookInWaterfall(waterfall, anchor) }
+        }
         val detail = resolved.detail
         val canonicalCatalog = resolved.catalog
         val chapters = displayAnchorCatalogChapters(resolved, waterfall)
@@ -6994,7 +7003,11 @@ class SourceEngineReaderContentProvider internal constructor(
             )
             return emptyList()
         }
-        val resolved = cachedReadingResolvedBook(sourceBook, waterfall) ?: run {
+        val resolved = if (strictSingleSourceLock()) {
+            cachedResolvedBook(waterfall, sourceBook)
+        } else {
+            cachedReadingResolvedBook(sourceBook, waterfall)
+        } ?: run {
             AiBridgeTrace.event(
                 "source_catalog_session_cache_skipped",
                 sourceBook.name,
@@ -7047,8 +7060,12 @@ class SourceEngineReaderContentProvider internal constructor(
             val source = sourceFinder(route.sourceUrl)
             val chapter = SourceEngineBookRoute.toSourceChapter(source, route)
             if (bookChapter.sourceEngineCurrentReadRequest) {
-                readingFocusKeysForBook(bookId, sourceBook, sourceBook = chapter.book).forEach { key ->
+                val focusKeys = readingFocusKeysForBook(bookId, sourceBook, sourceBook = chapter.book)
+                focusKeys.forEach { key ->
                     readingFocusChapterIndexByBook[key] = chapter.index
+                    activeLocalInferenceWakeChannels[key]?.forEach { channel ->
+                        channel.trySend(Unit)
+                    }
                 }
             }
             val startedAt = System.currentTimeMillis()
@@ -7060,23 +7077,42 @@ class SourceEngineReaderContentProvider internal constructor(
                     "_source_${sourceLabel(chapter.book).debugToken()}"
             )
             val text = withTimeoutOrNull(CONTENT_REQUEST_TOTAL_TIMEOUT_MS) {
+                if (strictSingleSourceLock()) {
+                    if (sourceIndex == 0) {
+                        val cacheBookIds = resolveChapterCacheBookIds(
+                            bookId = bookId,
+                            collBookBean = sourceBook,
+                            sourceBook = chapter.book
+                        )
+                        val expectedTitle = expectedChapterTitle(chapter, bookChapter)
+                        val chapterLink = bookChapter.link ?: SourceEngineBookRoute.chapterId(chapter)
+                        runCatching {
+                            readDiskCachedChapterText(cacheBookIds, expectedTitle, chapterLink)
+                        }.getOrNull()?.let { cached ->
+                            completed = true
+                            return@withTimeoutOrNull cached
+                        }
+                        val primary = loadCleanContentInCurrentRequestWithTimeout(
+                            chapter,
+                            CONTENT_REQUEST_TOTAL_TIMEOUT_MS,
+                            fingerprint = null,
+                            expectedChapterTitle = expectedTitle
+                        )?.takeIf(::hasDisplayableContent)
+                        if (primary != null) {
+                            sourceQualityRouter.recordContentResolved(chapter, primary)
+                            completed = true
+                            return@withTimeoutOrNull primary.cleanedContent
+                        }
+                        completed = true
+                        return@withTimeoutOrNull null
+                    }
+                    val rotated = readRotatedSingleChapterAlternate(chapter, sourceBook, bookChapter, sourceIndex)
+                    completed = true
+                    return@withTimeoutOrNull rotated?.cleanedContent
+                }
                 val hasHiddenMark = wrongChapterAnalysisEnabled() && hasHiddenSourceIntegrityMark(bookChapter)
                 if (!hasHiddenMark && sourceIndex == 0) {
                     readFastRoutedChapterContent(chapter, sourceBook, bookChapter)?.let { content ->
-                        if (bookChapter.sourceEngineCurrentReadRequest &&
-                            wrongChapterAnalysisEnabled() &&
-                            SourceEngineCatalogMarkRegistry.hasActionableV10SuspendedMark(bookChapter) &&
-                            v9ChapterHotReplacedListener != null &&
-                            isV9AnalyzerAvailable()
-                        ) {
-                            scheduleAsyncV10SuspendedArbitration(
-                                bookId = bookId,
-                                chapter = chapter,
-                                sourceBook = sourceBook,
-                                bookChapter = bookChapter,
-                                primaryCleanText = content.cleanedContent
-                            )
-                        }
                         completed = true
                         return@withTimeoutOrNull content.cleanedContent
                     }
@@ -7090,36 +7126,6 @@ class SourceEngineReaderContentProvider internal constructor(
                             "reason" to if (hasHiddenMark) "v8_mark" else "source_index"
                         )
                     )
-                    if (hasHiddenMark && sourceIndex == 0 && isV9AnalyzerAvailable()) {
-                        val cacheBookIds = resolveChapterCacheBookIds(
-                            bookId = bookId,
-                            collBookBean = sourceBook,
-                            sourceBook = chapter.book
-                        )
-                        val primaryTextForRepair = readDiskCachedChapterText(
-                            cacheBookIds = cacheBookIds,
-                            chapterTitle = expectedChapterTitle(chapter, bookChapter),
-                            chapterLink = bookChapter.link ?: SourceEngineBookRoute.chapterId(chapter)
-                        ) ?: loadCleanContentInCurrentRequestWithTimeout(
-                            chapter,
-                            FIRST_CHAPTER_FAST_CONTENT_TIMEOUT_MS,
-                            fingerprint = null,
-                            expectedChapterTitle = expectedChapterTitle(chapter, bookChapter)
-                        )?.takeIf(::hasDisplayableContent)?.cleanedContent
-                        if (!primaryTextForRepair.isNullOrBlank()) {
-                            val repaired = tryRepairMarkedChapterWithV9(
-                                bookId = bookId,
-                                chapter = chapter,
-                                sourceBook = sourceBook,
-                                bookChapter = bookChapter,
-                                primaryCleanText = primaryTextForRepair
-                            )
-                            if (repaired != null) {
-                                completed = true
-                                return@withTimeoutOrNull repaired
-                            }
-                        }
-                    }
                 }
                 val content = readFirstDisplayChapterContent(chapter, sourceBook, bookChapter, sourceIndex)
                     ?: if (hasHiddenMark && sourceIndex == 0) {
@@ -7141,7 +7147,11 @@ class SourceEngineReaderContentProvider internal constructor(
                 resolvedText
             }
             if (text != null) return@withContext text
-            val reason = if (completed) "trusted_content_missing" else "timeout"
+            val reason = if (completed) {
+                if (strictSingleSourceLock() && sourceIndex == 0) "primary_source_load_failed" else "trusted_content_missing"
+            } else {
+                "timeout"
+            }
             AiBridgeTrace.state(
                 "source_content_request_failed",
                 sourceBook.title ?: chapter.book.name,
@@ -7187,6 +7197,16 @@ class SourceEngineReaderContentProvider internal constructor(
         directTimeoutMs: Long,
         materializationMemo: RequestCatalogMaterializationMemo? = null
     ): ResolvedSourceBook? {
+        if (strictSingleSourceLock()) {
+            cachedResolvedBook(waterfall, sourceBook)?.let { return it }
+            return loadReadableBookWithTimeout(
+                sourceBook,
+                engine,
+                directTimeoutMs,
+                materializationMemo,
+                pinMaterializationMemoResult = materializationMemo != null
+            )?.also { resolved -> traceCatalogAnchorLoaded(waterfall, sourceBook, resolved) }
+        }
         val trustedResolved = fastCatalogResolvedBook(waterfall)
         val cachedResolved = cachedResolvedBook(waterfall, sourceBook)
         val sessionResolved = if (
@@ -7622,15 +7642,31 @@ class SourceEngineReaderContentProvider internal constructor(
                     )
                 }
                 scheduleV8Once("reading-tier-persisted")
-                if (v9DecoupledPipelineEnabled() && triggerV8 && !maintenanceOnly && wrongChapterAnalysisEnabled()) {
-                    val primaryResolved = v8ValidationResolvedBookForContentTier(waterfall, collBookBean, mode)
+                if (strictSingleSourceLock() || (v9DecoupledPipelineEnabled() && !maintenanceOnly)) {
+                    val primaryResolved = cachedResolvedBook(waterfall, sourceBook)
+                        ?: v8ValidationResolvedBookForContentTier(waterfall, collBookBean, mode)
+                            ?.takeIf { !strictSingleSourceLock() || sourceBookKey(it.book) == sourceBookKey(sourceBook) }
                         ?: loadReadableBookWithTimeout(sourceBook, detailProbeEngine, DETAIL_PROBE_TIMEOUT_MS)?.also { resolved ->
-                            promoteTrustedResolvedBookInWaterfall(waterfall, resolved, mode)
+                            if (strictSingleSourceLock()) {
+                                cacheResolvedBookInWaterfall(waterfall, resolved)
+                                synchronized(waterfall.verifiedBooks) {
+                                    if (waterfall.verifiedBooks.none { sourceBookKey(it.book) == sourceBookKey(resolved.book) }) {
+                                        waterfall.verifiedBooks.add(0, resolved)
+                                    }
+                                }
+                            } else {
+                                promoteTrustedResolvedBookInWaterfall(waterfall, resolved, mode)
+                            }
                         }
                     if (primaryResolved != null) {
-                        scheduleV8Once("reading-tier-v9-single-source")
+                        if (triggerV8 && wrongChapterAnalysisEnabled()) {
+                            scheduleV8Once("reading-tier-v9-single-source")
+                        }
                         if (persist) {
-                            persistVerifiedTier(waterfall, tierShelfBookId(collBookBean))
+                            persistCandidateRoutesToTierFile(waterfall, primaryResolved, tierShelfBookId(collBookBean))
+                        }
+                        if (maintenanceOnly) {
+                            scheduledV8Jobs.forEach { job -> job.join() }
                         }
                         AiBridgeTrace.state(
                             "source_content_tier_prepare_finished",
@@ -7641,12 +7677,16 @@ class SourceEngineReaderContentProvider internal constructor(
                                 "mode" to mode.name.lowercase(),
                                 "persist" to persist,
                                 "singleSourceV9Isolation" to true,
+                                "strictSingleSourceLock" to strictSingleSourceLock(),
                                 "trustedAfter" to verifiedBookCount(waterfall),
                                 "hasCover" to hasTrustedCover(waterfall),
                                 "durationMs" to (System.currentTimeMillis() - startedAt)
                             )
                         )
                         return@withContext SourceContentTierPrepareResult.READY
+                    }
+                    if (strictSingleSourceLock()) {
+                        return@withContext SourceContentTierPrepareResult.EXHAUSTED
                     }
                 }
                 val skipReadingLightPersonalRefresh =
@@ -8507,6 +8547,18 @@ class SourceEngineReaderContentProvider internal constructor(
         val diagnosticSink = V8DiagnosticSink { line -> traceV8Diagnostic(resolved, line) }
         val initialFocusIndex = resolveReadingFocusChapterIndex(focusKeys)
         val useDynamicProbe = V9DynamicProbePlanner.shouldUseDynamicProbe(storyChapters.size)
+        val p0FocusPositions = if (initialFocusIndex >= 0 && storyChapters.isNotEmpty()) {
+            val focusPos = storyChapters.indexOfFirst { it.index == initialFocusIndex }
+                .takeIf { it >= 0 }
+                ?: initialFocusIndex.takeIf { it in storyChapters.indices }
+            if (focusPos != null) {
+                ((focusPos - 2)..(focusPos + 8)).filter { it in storyChapters.indices }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
         val p1ProbePositions = if (useDynamicProbe) {
             val descriptors = storyChapters.mapIndexed { pos, ch ->
                 V9ChapterDescriptor(position = pos, chapterIndex = ch.index, title = ch.name)
@@ -8518,7 +8570,8 @@ class SourceEngineReaderContentProvider internal constructor(
             } else {
                 null
             }
-            V9DynamicProbePlanner(descriptors, focusPosition = focusPos).initialP1RequiredPositions()
+            V9DynamicProbePlanner(descriptors, focusPosition = focusPos)
+                .initialP1RequiredPositionsWithHeadroom(p0FocusPositions)
         } else {
             emptyList()
         }
@@ -8564,9 +8617,10 @@ class SourceEngineReaderContentProvider internal constructor(
                     priority = SourceRequestPriority.BACKGROUND_LOW
                 )
                 val downloadJob = v8BackgroundScope.launch(start = CoroutineStart.LAZY) {
+                    var dlSummary: SourceEngineLocalChapterDownloader.DownloadSummary? = null
                     try {
                         withContext(sourceRequestContext(p1RequestScope)) {
-                            localChapterDownloader.downloadBookChapters(
+                            dlSummary = localChapterDownloader.downloadBookChapters(
                                 resolved = resolved,
                                 storyChapters = storyChapters,
                                 cacheBookIds = cacheBookIds,
@@ -8579,9 +8633,7 @@ class SourceEngineReaderContentProvider internal constructor(
                                 onPositionsFailed = { failed ->
                                     failedPositions.addAll(failed)
                                 },
-                                onPositionsSkippedProtected = { skipped ->
-                                    failedPositions.addAll(skipped)
-                                },
+                                onPositionsSkippedProtected = {},
                                 isP1ProbeActiveProvider = { p1ProbeActive.get() },
                                 batchExecutionContextProvider = { tier ->
                                     if (tier == SourceEngineLocalChapterDownloader.DownloadTier.P2_SILENT_FULL_CACHE) {
@@ -8598,6 +8650,33 @@ class SourceEngineReaderContentProvider internal constructor(
                         downloadDone.set(true)
                         wakeChannel.trySend(Unit)
                         wakeChannel.close()
+                    }
+                    val finished = dlSummary
+                    if (finished != null && !finished.disabled) {
+                        enforcePerBookCacheQuotaForStoryChapters(cacheBookIds.firstOrNull(), storyChapters)
+                        val activeJob = v8ValidationTracker.activeJob(trackerKey)
+                        if (finished.downloaded > 0 && wrongChapterAnalysisEnabled() && (activeJob == null || activeJob === validationJob)) {
+                            runCatching {
+                                runLocalCacheOnlyV9InferenceInternal(
+                                    waterfall = waterfall,
+                                    resolved = resolved,
+                                    storyChapters = storyChapters,
+                                    cacheBookIds = cacheBookIds,
+                                    cacheIdentity = cacheIdentity,
+                                    validationKey = validationKey,
+                                    trackerKey = trackerKey,
+                                    validationJob = null,
+                                    sourceKey = sourceKey,
+                                    memorySourceKey = memorySourceKey,
+                                    wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
+                                    downloadDone = AtomicBoolean(true),
+                                    reason = "p2-full-cache-complete",
+                                    diagnosticSink = diagnosticSink,
+                                    focusChapterIndex = resolveReadingFocusChapterIndex(focusKeys),
+                                    allowIncrementalSweep = true
+                                )
+                            }
+                        }
                     }
                 }
                 val p2Entry = ActiveP2Download(
@@ -8665,7 +8744,14 @@ class SourceEngineReaderContentProvider internal constructor(
                                     storyChapters = storyChapters,
                                     cacheBookIds = cacheBookIds,
                                     focusChapterIndexProvider = { resolveReadingFocusChapterIndex(focusKeys) },
-                                    onChaptersAvailableOnDisk = { wakeChannel.trySend(Unit) }
+                                    onChaptersAvailableOnDisk = { wakeChannel.trySend(Unit) },
+                                    urgentPositionsProvider = {
+                                        synchronized(urgentLock) { urgentPositions.toList() }
+                                    },
+                                    onPositionsFailed = { failed ->
+                                        failedPositions.addAll(failed)
+                                    },
+                                    onPositionsSkippedProtected = {}
                                 )
                             }
                         } finally {
@@ -8689,7 +8775,12 @@ class SourceEngineReaderContentProvider internal constructor(
                             wakeChannel = wakeChannel,
                             downloadDone = downloadDone,
                             reason = reason,
-                            diagnosticSink = diagnosticSink
+                            diagnosticSink = diagnosticSink,
+                            focusChapterIndex = initialFocusIndex,
+                            requestPriorityDownload = { missing ->
+                                synchronized(urgentLock) { urgentPositions.addAll(missing) }
+                            },
+                            failedDownloadPositionsProvider = { failedPositions.toSet() }
                         )
                     } catch (t: Throwable) {
                         if (downloadJob.isActive) {
@@ -8705,6 +8796,7 @@ class SourceEngineReaderContentProvider internal constructor(
                         }
                     }
                     downloadJob.join()
+                    enforcePerBookCacheQuotaForStoryChapters(cacheBookIds.firstOrNull(), storyChapters)
                 }
             }
         } finally {
@@ -8773,7 +8865,8 @@ class SourceEngineReaderContentProvider internal constructor(
         diagnosticSink: V8DiagnosticSink,
         focusChapterIndex: Int = -1,
         requestPriorityDownload: (Collection<Int>) -> Unit = {},
-        failedDownloadPositionsProvider: () -> Set<Int> = { emptySet() }
+        failedDownloadPositionsProvider: () -> Set<Int> = { emptySet() },
+        allowIncrementalSweep: Boolean = false
     ): SourceEngineV9LocalInferenceEngine.InferenceSummary {
         val bookKey = sourceBookKey(resolved.book)
         return v9LocalInferenceEngine.inferFromLocalCache(
@@ -8788,6 +8881,7 @@ class SourceEngineReaderContentProvider internal constructor(
             focusChapterIndex = focusChapterIndex,
             requestPriorityDownload = requestPriorityDownload,
             failedDownloadPositionsProvider = failedDownloadPositionsProvider,
+            allowIncrementalSweep = allowIncrementalSweep,
             onDiagnosticsUpdated = { updated ->
                 if (updated.isNotEmpty()) {
                     v9ParagraphDiagnostics
@@ -8819,23 +8913,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 )
             },
             onQualitySummary = { finalMarks, firstBadIndex ->
-                val finalCounts = finalMarks.groupingBy { it.state }.eachCount()
-                val latestObserved = finalMarks.maxOfOrNull { it.chapterIndex + 1 } ?: 0
-                val latestNormal = finalMarks
-                    .filter { it.state == V8ChapterMarkState.NORMAL }
-                    .maxOfOrNull { it.chapterIndex + 1 }
-                    ?: 0
-                sourceQualityRouter.recordV8ChapterMarks(
-                    book = resolved.book,
-                    latestObservedOrdinal = latestObserved,
-                    latestNormalOrdinal = latestNormal,
-                    firstBadTailOrdinal = firstBadIndex?.plus(1),
-                    normalCount = finalCounts[V8ChapterMarkState.NORMAL] ?: 0,
-                    wrongCount = finalCounts[V8ChapterMarkState.WRONG] ?: 0,
-                    nonStoryCount = finalCounts[V8ChapterMarkState.NON_STORY] ?: 0,
-                    badExtractionCount = finalCounts[V8ChapterMarkState.BAD_EXTRACTION] ?: 0,
-                    inconclusiveCount = finalCounts[V8ChapterMarkState.INCONCLUSIVE] ?: 0
-                )
+                // Marks are strictly offline local-cache annotations; never feed them into source routing.
                 traceV8MarkDetails(
                     origin = "v9_local_cache_commit",
                     bookName = resolved.detail.name,
@@ -8849,6 +8927,380 @@ class SourceEngineReaderContentProvider internal constructor(
                 )
             },
             diagnosticSink = diagnosticSink
+        )
+    }
+
+    private fun rememberWaterfallSearchCandidates(
+        primaryBook: SourceBook,
+        candidates: List<SearchCandidate>
+    ) {
+        val titleKey = searchRanker.canonicalTitleKey(primaryBook)
+        if (titleKey.isBlank()) return
+        val matched = candidates.asSequence()
+            .filter { candidate ->
+                searchRanker.canonicalTitleKey(candidate.book) == titleKey &&
+                    BookIdentity.authorsCompatible(candidate.book.author, primaryBook.author)
+            }
+            .mapIndexed { idx, candidate ->
+                RankedSearchBook(
+                    book = candidate.book,
+                    score = MAX_SOURCE_SCORE,
+                    evidence = "search_metadata",
+                    sourceIndex = idx,
+                    resultIndex = candidate.resultIndex
+                )
+            }
+            .toList()
+        if (matched.isNotEmpty()) {
+            rememberBookContentWaterfall(primaryBook, matched)
+        }
+    }
+
+    private fun persistCandidateRoutesToTierFile(
+        waterfall: BookContentWaterfall,
+        primaryResolved: ResolvedSourceBook?,
+        shelfBookId: String?
+    ) {
+        val file = persistedTierFile(shelfBookId) ?: return
+        val existingRouteIds = if (file.exists()) {
+            distinctPersistedTierRouteIds(
+                file.readLines()
+                    .map { line -> line.trim() }
+                    .filter { routeId -> SourceEngineBookRoute.isBookId(routeId) }
+            )
+        } else {
+            emptyList()
+        }
+        val candidateRouteIds = buildList {
+            primaryResolved?.let { add(SourceEngineBookRoute.bookId(it.book)) }
+            verifiedBooksSnapshot(waterfall).forEach { add(SourceEngineBookRoute.bookId(it.book)) }
+            synchronized(waterfall.candidates) { waterfall.candidates.toList() }
+                .forEach { add(SourceEngineBookRoute.bookId(it.book)) }
+            addAll(existingRouteIds)
+        }.let(::distinctPersistedTierRouteIds).take(BOOK_CONTENT_TIER_TARGET_SIZE)
+        if (candidateRouteIds.isEmpty() || candidateRouteIds == existingRouteIds) return
+        file.parentFile?.mkdirs()
+        file.writeText(candidateRouteIds.joinToString("\n"))
+    }
+
+    private fun enforcePerBookCacheQuotaForStoryChapters(
+        cacheBookId: String?,
+        storyChapters: List<SourceChapter>
+    ): Int {
+        val id = cacheBookId?.takeIf { it.isNotBlank() } ?: return 0
+        val protected = SourceEngineContentCachePolicy.activeCatalogCacheFileNames(
+            cacheBookId = id,
+            chapterLinks = storyChapters.map { SourceEngineBookRoute.chapterId(it) },
+            chapterTitles = storyChapters.map { it.name }
+        )
+        return SourceEngineContentCachePolicy.enforcePerBookQuota(
+            folder = File(bookCacheFolderPath(id)),
+            protectedActiveFileNames = protected
+        )
+    }
+
+    fun enforcePerBookCacheQuota(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        activeChapters: List<BookChapterBean>
+    ): Int {
+        val cacheBookId = resolveChapterCacheBookIds(bookId, collBookBean, null).firstOrNull()
+            ?: return 0
+        val protected = SourceEngineContentCachePolicy.activeCatalogCacheFileNames(
+            cacheBookId = cacheBookId,
+            chapterLinks = activeChapters.map { it.link },
+            chapterTitles = activeChapters.map { it.title }
+        )
+        return SourceEngineContentCachePolicy.enforcePerBookQuota(
+            folder = File(bookCacheFolderPath(cacheBookId)),
+            protectedActiveFileNames = protected
+        )
+    }
+
+    private suspend fun readRotatedSingleChapterAlternate(
+        chapter: SourceChapter,
+        sourceBook: CollBookBean,
+        bookChapter: TxtChapter,
+        sourceIndex: Int
+    ): CleanContent? {
+        val waterfall = rememberBookContentWaterfall(chapter.book)
+        loadPersistedTierIntoWaterfall(waterfall, tierShelfBookId(sourceBook))
+        val primaryKey = sourceBookKey(chapter.book)
+        val primarySourceKey = SourceEngineBookRoute.sourceKey(chapter.book)
+        var alternateBooks = collectAlternateSourceBooksLightweight(waterfall, primaryKey, primarySourceKey)
+        if (alternateBooks.isEmpty()) {
+            refreshBookContentWaterfall(
+                chapter.book,
+                FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
+                maxGlobalSources = MAX_TIER_GLOBAL_FALLBACK_SOURCES,
+                globalTargetCandidates = MAX_TIER_GLOBAL_FALLBACK_TARGETS
+            )
+            persistCandidateRoutesToTierFile(waterfall, null, tierShelfBookId(sourceBook))
+            alternateBooks = collectAlternateSourceBooksLightweight(waterfall, primaryKey, primarySourceKey)
+        }
+        if (alternateBooks.isEmpty()) return null
+        val offset = (sourceIndex - 1).coerceAtLeast(0) % alternateBooks.size
+        val rotated = alternateBooks.drop(offset) + alternateBooks.take(offset)
+        val targetTitle = chapterNormalizer.normalize(chapter.name.ifBlank { bookChapter.title.orEmpty() })
+        val expectedTitle = expectedChapterTitle(chapter, bookChapter)
+        for (altBook in rotated) {
+            val resolved = cachedResolvedBook(waterfall, altBook)
+                ?: loadReadableBookWithTimeout(altBook, detailProbeEngine, CONTENT_FALLBACK_DETAIL_TIMEOUT_MS)?.also {
+                    cacheResolvedBookInWaterfall(waterfall, it)
+                }
+                ?: continue
+            val matched = matchingChapter(resolved.catalog, targetTitle, preferredChapterIndex = chapter.index)
+                ?: continue
+            val content = loadCleanContentInCurrentRequestWithTimeout(
+                matched,
+                CONTENT_FALLBACK_CONTENT_TIMEOUT_MS,
+                fingerprint = null,
+                expectedChapterTitle = expectedTitle
+            )?.takeIf(::hasDisplayableContent) ?: continue
+            val heading = leadingChapterHeading(expectedTitle, content.cleanedContent)
+            if (heading is LeadingChapterHeading.Conflict && rotated.size > 1) {
+                continue
+            }
+            return content
+        }
+        return null
+    }
+
+    private fun collectAlternateSourceBooksLightweight(
+        waterfall: BookContentWaterfall,
+        primaryKey: String,
+        primarySourceKey: String
+    ): List<SourceBook> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<SourceBook>()
+        fun addIfCandidate(book: SourceBook) {
+            val key = sourceBookKey(book)
+            val sKey = SourceEngineBookRoute.sourceKey(book)
+            if (key == primaryKey || sKey == primarySourceKey) return
+            if (seen.add(sKey)) {
+                result.add(book)
+            }
+        }
+        verifiedBooksSnapshot(waterfall).forEach { addIfCandidate(it.book) }
+        synchronized(waterfall.candidates) { waterfall.candidates.toList() }
+            .sortedWith(contentWaterfallComparator)
+            .forEach { addIfCandidate(it.book) }
+        return result
+    }
+
+    private fun resolveEffectiveBookRouteId(
+        bookId: String?,
+        collBookBean: CollBookBean
+    ): String? {
+        bookId?.takeIf(SourceEngineBookRoute::isBookId)?.let { return it }
+        collBookBean.bookIdInBiquge?.takeIf(SourceEngineBookRoute::isBookId)?.let { return it }
+        collBookBean.get_id()?.takeIf(SourceEngineBookRoute::isBookId)?.let { return it }
+        val firstChapterLink = collBookBean.getBookChapters()
+            ?.firstOrNull { !it.link.isNullOrBlank() && SourceEngineBookRoute.isChapterId(it.link) }
+            ?.link
+            ?: return null
+        val payload = runCatching { SourceEngineBookRoute.decodeChapterId(firstChapterLink) }.getOrNull()
+            ?: return null
+        val source = runCatching { sourceFinder(payload.sourceUrl) }.getOrNull() ?: return null
+        val reconstructedBook = SourceBook(
+            source = source,
+            name = payload.bookName.ifBlank { collBookBean.title.orEmpty() },
+            author = payload.author.ifBlank { collBookBean.author.orEmpty() },
+            bookUrl = payload.bookUrl,
+            coverUrl = collBookBean.cover.orEmpty(),
+            intro = collBookBean.shortIntro.orEmpty(),
+            kind = "",
+            lastChapter = collBookBean.lastChapter.orEmpty()
+        )
+        return SourceEngineBookRoute.bookId(reconstructedBook)
+    }
+
+    suspend fun listCandidateBookSources(
+        bookId: String?,
+        collBookBean: CollBookBean
+    ): List<BookCandidateSourceItem> = withSourceRequestScope("candidateSources", bookId) {
+        withContext(activeSourceRequestDispatcher()) {
+            val effectiveRouteId = requireNotNull(resolveEffectiveBookRouteId(bookId, collBookBean)) {
+                "Unable to resolve source-engine book route"
+            }
+            val route = SourceEngineBookRoute.decodeBookId(effectiveRouteId)
+            val source = sourceFinder(route.sourceUrl)
+            val sourceBook = SourceEngineBookRoute.toSourceBook(source, route)
+            val waterfall = rememberBookContentWaterfall(sourceBook)
+            loadPersistedTierIntoWaterfall(waterfall, tierShelfBookId(collBookBean))
+            val primaryKey = sourceBookKey(sourceBook)
+            val primarySourceKey = SourceEngineBookRoute.sourceKey(sourceBook)
+            var altBooks = collectAlternateSourceBooksLightweight(waterfall, primaryKey, primarySourceKey)
+            if (altBooks.isEmpty()) {
+                refreshBookContentWaterfall(
+                    sourceBook,
+                    FallbackSearchPolicy.PERSONAL_THEN_GLOBAL,
+                    maxGlobalSources = MAX_TIER_GLOBAL_FALLBACK_SOURCES,
+                    globalTargetCandidates = MAX_TIER_GLOBAL_FALLBACK_TARGETS
+                )
+                persistCandidateRoutesToTierFile(waterfall, cachedResolvedBook(waterfall, sourceBook), tierShelfBookId(collBookBean))
+                altBooks = collectAlternateSourceBooksLightweight(waterfall, primaryKey, primarySourceKey)
+            }
+            val primaryResolved = cachedResolvedBook(waterfall, sourceBook)
+            val primaryLast = SourceEngineMetadataCleaner.cleanText(
+                primaryResolved?.catalog?.chapters?.lastOrNull()?.displayTitle
+                    ?: primaryResolved?.detail?.lastChapter
+                    ?: collBookBean.lastChapter
+                    ?: sourceBook.lastChapter
+            )
+            val items = ArrayList<BookCandidateSourceItem>(altBooks.size + 1)
+            items.add(
+                BookCandidateSourceItem(
+                    routeId = SourceEngineBookRoute.bookId(sourceBook),
+                    sourceUrl = sourceBook.source.sourceUrl,
+                    sourceName = sourceBook.source.sourceName.ifBlank { sourceBook.source.sourceUrl },
+                    bookUrl = sourceBook.bookUrl,
+                    lastChapter = primaryLast,
+                    isCurrentPrimary = true
+                )
+            )
+            for (alt in altBooks) {
+                val cachedAlt = cachedResolvedBook(waterfall, alt)
+                val last = SourceEngineMetadataCleaner.cleanText(
+                    cachedAlt?.catalog?.chapters?.lastOrNull()?.displayTitle
+                        ?: cachedAlt?.detail?.lastChapter
+                        ?: alt.lastChapter
+                )
+                items.add(
+                    BookCandidateSourceItem(
+                        routeId = SourceEngineBookRoute.bookId(alt),
+                        sourceUrl = alt.source.sourceUrl,
+                        sourceName = alt.source.sourceName.ifBlank { alt.source.sourceUrl },
+                        bookUrl = alt.bookUrl,
+                        lastChapter = last,
+                        isCurrentPrimary = false
+                    )
+                )
+            }
+            items
+        }
+    }
+
+    suspend fun fetchSingleChapterFromSelectedSource(
+        bookId: String?,
+        sourceBook: CollBookBean,
+        bookChapter: TxtChapter,
+        targetBookRouteId: String
+    ): String = withSourceRequestScope("singleChapterSwitch", targetBookRouteId) {
+        withContext(activeSourceRequestDispatcher()) {
+            val targetPayload = SourceEngineBookRoute.decodeBookId(targetBookRouteId)
+            val targetSource = sourceFinder(targetPayload.sourceUrl)
+            val targetBook = SourceEngineBookRoute.toSourceBook(targetSource, targetPayload)
+            val waterfall = rememberBookContentWaterfall(targetBook)
+            val targetResolved = cachedResolvedBook(waterfall, targetBook)
+                ?: loadReadableBookWithTimeout(targetBook, engine, DETAIL_DIRECT_TIMEOUT_MS)?.also {
+                    cacheResolvedBookInWaterfall(waterfall, it)
+                }
+                ?: error("Selected source catalog load failed: ${targetBook.source.sourceName}")
+            val primaryTitle = bookChapter.title.orEmpty()
+            val primaryNorm = chapterNormalizer.normalize(primaryTitle)
+            val matched = matchingChapter(
+                targetResolved.catalog,
+                primaryNorm,
+                preferredChapterIndex = bookChapter.start.toInt()
+            ) ?: error("Selected source has no matching chapter: $primaryTitle")
+            val content = loadCleanContentInCurrentRequestWithTimeout(
+                matched,
+                CONTENT_REQUEST_TOTAL_TIMEOUT_MS,
+                fingerprint = null,
+                expectedChapterTitle = matched.name
+            )?.takeIf(::hasDisplayableContent)
+                ?: error("Selected source chapter load failed: ${targetBook.source.sourceName} ${matched.name}")
+            content.cleanedContent
+        }
+    }
+
+    suspend fun remarkCachedChaptersOffline(
+        bookId: String?,
+        collBookBean: CollBookBean,
+        reason: String = "manual-local-remark"
+    ): Boolean {
+        if (!wrongChapterAnalysisEnabled()) return false
+        val resolved = buildOfflineResolvedBookFromCatalogBeans(bookId, collBookBean) ?: return false
+        val waterfall = rememberBookContentWaterfall(resolved.book)
+        val rawStoryChapters = extractStoryChapters(resolved)
+        if (rawStoryChapters.isEmpty()) return false
+        val storyChapters = if (rawStoryChapters.size >= 2 &&
+            rawStoryChapters.first().index > rawStoryChapters.last().index &&
+            rawStoryChapters.zipWithNext().count { (a, b) -> a.index > b.index } >= rawStoryChapters.size / 2
+        ) {
+            rawStoryChapters.sortedBy { it.index }
+        } else {
+            rawStoryChapters
+        }
+        val cacheBookIds = resolveChapterCacheBookIds(bookId, collBookBean, resolved)
+        val cacheIdentity = v8MarkCacheIdentity(resolved)
+        val validationKey = v8ValidationKey(resolved)
+        val trackerKey = fullCatalogValidationTrackerKey(validationKey)
+        val summary = runLocalCacheOnlyV9InferenceInternal(
+            waterfall = waterfall,
+            resolved = resolved,
+            storyChapters = storyChapters,
+            cacheBookIds = cacheBookIds,
+            cacheIdentity = cacheIdentity,
+            validationKey = validationKey,
+            trackerKey = trackerKey,
+            validationJob = null,
+            sourceKey = sourceLabel(resolved.book),
+            memorySourceKey = v9MemorySourceKey(resolved.book),
+            wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
+            downloadDone = AtomicBoolean(true),
+            reason = reason,
+            diagnosticSink = V8DiagnosticSink { line -> traceV8Diagnostic(resolved, line) },
+            allowIncrementalSweep = true
+        )
+        return summary.phase == SourceEngineV8ScanPhase.COMPLETED ||
+            summary.phase == SourceEngineV8ScanPhase.CACHE_HIT
+    }
+
+    private fun buildOfflineResolvedBookFromCatalogBeans(
+        bookId: String?,
+        collBookBean: CollBookBean
+    ): ResolvedSourceBook? {
+        val effectiveRouteId = resolveEffectiveBookRouteId(bookId, collBookBean) ?: return null
+        val route = runCatching { SourceEngineBookRoute.decodeBookId(effectiveRouteId) }.getOrNull() ?: return null
+        val source = runCatching { sourceFinder(route.sourceUrl) }.getOrNull() ?: return null
+        val sourceBook = SourceEngineBookRoute.toSourceBook(source, route)
+        val waterfall = rememberBookContentWaterfall(sourceBook)
+        cachedResolvedBook(waterfall, sourceBook)?.let { return it }
+        val beans = collBookBean.getBookChapters().orEmpty()
+        if (beans.isEmpty()) return null
+        val canonical = beans.mapIndexedNotNull { idx, bean ->
+            val link = bean.link?.takeIf(SourceEngineBookRoute::isChapterId) ?: return@mapIndexedNotNull null
+            val payload = runCatching { SourceEngineBookRoute.decodeChapterId(link) }.getOrNull() ?: return@mapIndexedNotNull null
+            val chSource = runCatching { sourceFinder(payload.sourceUrl) }.getOrNull() ?: source
+            val ch = SourceEngineBookRoute.toSourceChapter(chSource, payload)
+            CanonicalChapter(
+                key = ch.chapterUrl,
+                displayTitle = bean.title.orEmpty().ifBlank { ch.name },
+                ordinal = chapterNormalizer.normalize(bean.title.orEmpty().ifBlank { ch.name }).ordinal ?: idx,
+                sourceChapters = listOf(ch)
+            )
+        }
+        if (canonical.isEmpty()) return null
+        return ResolvedSourceBook(
+            book = sourceBook,
+            detail = SourceBookDetail(
+                book = sourceBook,
+                name = collBookBean.title.orEmpty().ifBlank { sourceBook.name },
+                author = collBookBean.author.orEmpty().ifBlank { sourceBook.author },
+                coverUrl = sourceBook.coverUrl,
+                intro = sourceBook.intro,
+                kind = sourceBook.kind,
+                lastChapter = canonical.lastOrNull()?.displayTitle.orEmpty(),
+                tocUrl = sourceBook.bookUrl
+            ),
+            catalog = CanonicalChapterList(
+                chapters = canonical,
+                duplicateCount = 0,
+                missingOrdinalRanges = emptyList()
+            ),
+            routeId = SourceEngineBookRoute.bookId(sourceBook)
         )
     }
 
@@ -9962,7 +10414,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 targetChapterIndexes = persistedTargets,
                 inputFingerprintsByChapterIndex = cumulativeFingerprints
             )
-            if (finalMarks.isNotEmpty()) {
+            if (finalMarks.isNotEmpty() && !strictSingleSourceLock()) {
                 val latestObserved = finalMarks.maxOfOrNull { mark -> mark.chapterIndex + 1 } ?: 0
                 val latestNormal = finalMarks
                     .filter { mark -> mark.state == V8ChapterMarkState.NORMAL }
@@ -10121,7 +10573,7 @@ class SourceEngineReaderContentProvider internal constructor(
         )
         val resultCounts = result.marks.groupingBy { mark -> mark.state }.eachCount()
         val shouldCommitQuality = result.marks.isNotEmpty()
-        if (shouldCommitQuality) {
+        if (shouldCommitQuality && !strictSingleSourceLock()) {
             sourceQualityRouter.recordV8ChapterMarks(
                 book = resolved.book,
                 latestObservedOrdinal = result.latestObservedOrdinal,
@@ -10133,7 +10585,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 badExtractionCount = resultCounts[V8ChapterMarkState.BAD_EXTRACTION] ?: 0,
                 inconclusiveCount = resultCounts[V8ChapterMarkState.INCONCLUSIVE] ?: 0
             )
-        } else {
+        } else if (!shouldCommitQuality) {
             AiBridgeTrace.event(
                 "source_catalog_v8_quality_commit_skipped",
                 resolved.detail.name,

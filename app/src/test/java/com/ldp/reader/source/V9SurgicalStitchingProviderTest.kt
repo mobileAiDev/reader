@@ -152,16 +152,30 @@ class V9SurgicalStitchingProviderTest {
             sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
         }
 
-        val repairedText = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 0)
-        assertTrue("Healthy prefix must be preserved: $repairedText", repairedText.contains("林渊拎着旧剑匣踏上青云宗外门长长的石阶"))
-        assertTrue("Clean continuation must be grafted", repairedText.contains("林渊随即取出玄铁古剑置于石案中央"))
-        assertFalse("Polluted cyber splice must be completely removed", repairedText.contains("电磁脉冲枪"))
-        assertFalse("Stale WRONG mark must be cleared", SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(txtChapter))
+        val primaryText = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 0)
+        assertTrue("sourceIndex=0 must return primary text untouched even when WRONG-marked: $primaryText", primaryText.contains("电磁脉冲枪"))
+        assertTrue("Hidden mark remains untouched when reading is decoupled", SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(txtChapter))
 
         val cacheFileName = SourceEngineChapterContentCacheKey.fileName(collBook.get_id(), txtChapter.title, txtChapter.link)!!
         val cachedFile = File(cacheDir, BookCacheKey.fileSegment(cacheFileName) + FileUtils.SUFFIX_CHAPTER_CACHE)
-        assertTrue("Repaired chapter cache must be persisted", cachedFile.isFile)
-        assertEquals(repairedText, cachedFile.readText(Charsets.UTF_8))
+        assertFalse("Decoupled sourceIndex=0 must not overwrite cache with stitched text", cachedFile.isFile)
+
+        // Manual rotation (sourceIndex=1) and explicit candidate switch return alternate clean content.
+        val rotated = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 1)
+        assertTrue("sourceIndex=1 must return clean alternate source", rotated.contains("林渊随即取出玄铁古剑置于石案中央"))
+        assertFalse(rotated.contains("电磁脉冲枪"))
+
+        val explicit = provider.fetchSingleChapterFromSelectedSource(
+            bookId = SourceEngineBookRoute.bookId(primaryBook),
+            sourceBook = collBook,
+            bookChapter = txtChapter,
+            targetBookRouteId = SourceEngineBookRoute.bookId(altBook)
+        )
+        assertTrue("fetchSingleChapterFromSelectedSource must return chosen alt content", explicit.contains("林渊随即取出玄铁古剑置于石案中央"))
+
+        val candidates = provider.listCandidateBookSources(SourceEngineBookRoute.bookId(primaryBook), collBook)
+        assertTrue("listCandidateBookSources must mark primary source", candidates.any { it.isCurrentPrimary && it.sourceUrl == primaryUrl })
+        assertTrue("listCandidateBookSources must include alternate source metadata", candidates.any { !it.isCurrentPrimary && it.sourceUrl == altUrl && it.lastChapter.contains("第五章") })
     }
 
     @Test
@@ -261,16 +275,15 @@ class V9SurgicalStitchingProviderTest {
             sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
         }
 
-        val immediatePrefix = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 0)
-        assertTrue(immediatePrefix.contains("青铜灯盏在石案两侧静静燃烧"))
-        assertFalse("Immediate progressive prefix must omit cyber splice", immediatePrefix.contains("电磁脉冲枪"))
-        assertFalse("Immediate progressive prefix waits cleanly for async suffix", immediatePrefix.contains("玄铁古剑置于石案中央"))
+        val primaryText = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 0)
+        assertTrue("sourceIndex=0 must return primary text directly without progressive prefix slicing", primaryText.contains("青铜灯盏在石案两侧静静燃烧"))
+        assertTrue("Primary splice must remain untouched on decoupled sourceIndex=0", primaryText.contains("电磁脉冲枪"))
+        assertFalse("Decoupled reading must emit 0 async hot-replace events", eventLatch.await(300, TimeUnit.MILLISECONDS))
+        assertTrue("No hot-replace events expected", events.isEmpty())
 
-        assertTrue("Hot replace event must arrive asynchronously", eventLatch.await(10, TimeUnit.SECONDS))
-        val event = events.single()
-        assertEquals(0, event.chapterIndex)
-        assertTrue(event.updatedText.contains("林渊随即取出玄铁古剑置于石案中央"))
-        assertFalse(event.updatedText.contains("电磁脉冲枪"))
+        val rotated = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 1)
+        assertTrue(rotated.contains("林渊随即取出玄铁古剑置于石案中央"))
+        assertFalse(rotated.contains("电磁脉冲枪"))
     }
 
     @Test
@@ -340,10 +353,13 @@ class V9SurgicalStitchingProviderTest {
             sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
         }
 
-        val repaired = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 0)
-        assertTrue("Repaired chapter should keep clean story", repaired.contains("林渊拎着旧剑匣踏入青云宗外门演武场"))
-        assertFalse(repaired.contains("重型机甲推进器"))
-        assertFalse(SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(txtChapter))
+        val primaryText = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 0)
+        assertTrue("sourceIndex=0 must return primary text untouched even when WRONG-marked", primaryText.contains("重型机甲推进器"))
+        assertTrue(SourceEngineCatalogMarkRegistry.hasHiddenSourceIntegrityMark(txtChapter))
+
+        val rotated = provider.getBookContent(collBook.get_id(), collBook, txtChapter, sourceIndex = 1)
+        assertTrue("sourceIndex=1 must return clean alternate chapter", rotated.contains("林渊拎着旧剑匣踏入青云宗外门演武场"))
+        assertFalse(rotated.contains("重型机甲推进器"))
 
         // Verify V9CrossSourceVerifier + V9CognitiveChapterValidator do NOT false-kill shifted generic chapters!
         val altOffsetResponses = mapOf(
@@ -618,8 +634,9 @@ class V9SurgicalStitchingProviderTest {
         )
         assertFalse("Clean SUSPENDED_BRANCH must not trigger repair", povGate.shouldTriggerRepair)
 
-        // 2) Marked WRONG splice triggers foreground surgical repair with snapshot + prevTail parity and nextHead=null.
+        // 2) Marked WRONG splice stays decoupled on sourceIndex=0: 0 ONNX calls and 0 alternate-source HTTP requests.
         recordedCalls.clear()
+        fetcher.requestedUrls.clear()
         currentMode = "true_splice"
         primaryBody = splicedText
         val txtCh800Marked = TxtChapter().apply {
@@ -631,14 +648,14 @@ class V9SurgicalStitchingProviderTest {
             sourceIntegrityConfidence = 0.91
             sourceIntegrityReason = sourceIntegrityPersistedReason(listOf("v9 branch=CIRCUIT_BROKEN"))
         }
-        val repairedResult = provider.getBookContent(shelfBookId, collBook, txtCh800Marked, sourceIndex = 0)
-        assertTrue("Marked WRONG splice must invoke analyzer", recordedCalls.isNotEmpty())
-        assertTrue("memStyle must be restored across sourceLabel/URL key parity", recordedCalls[0].memStyleNonZero)
-        assertTrue("memPlot must be restored across sourceLabel/URL key parity", recordedCalls[0].memPlotNonZero)
-        assertEquals(ch799Text.takeLast(600), recordedCalls[0].prevTail)
-        assertTrue("nextHead must remain null across repair & seam verification", recordedCalls.all { it.nextHead == null })
-        assertTrue(repairedResult.contains("林渊随即取出玄铁剑匣里的古玉钥匙开启主殿暗格"))
-        assertFalse(repairedResult.contains("电磁脉冲枪"))
+        val primaryResult = provider.getBookContent(shelfBookId, collBook, txtCh800Marked, sourceIndex = 0)
+        assertEquals("Decoupled sourceIndex=0 must return primary text untouched", splicedText, primaryResult)
+        assertTrue("Decoupled WRONG-marked read must invoke 0 ONNX calls", recordedCalls.isEmpty())
+        assertTrue("Decoupled WRONG-marked read must make 0 alternate HTTP fetches: ${fetcher.requestedUrls}", fetcher.requestedUrls.none { it.startsWith(altUrl) })
+
+        val rotatedResult = provider.getBookContent(shelfBookId, collBook, txtCh800Marked, sourceIndex = 1)
+        assertTrue(rotatedResult.contains("林渊随即取出玄铁剑匣里的古玉钥匙开启主殿暗格"))
+        assertFalse(rotatedResult.contains("电磁脉冲枪"))
         assertTrue(fetcher.requestedUrls.any { it.startsWith(altUrl) })
     }
 
@@ -869,19 +886,12 @@ class V9SurgicalStitchingProviderTest {
                 )
             )
         }
-        // Returns primary text immediately without blocking foreground UI.
+        // Returns primary text directly with ZERO async cross-source arbitration or hot-replace events.
         val immediate = provider.getBookContent(shelfBookId, collBook, txtCh800Suspended, sourceIndex = 0)
         assertEquals(primarySplicedText, immediate)
-        // Background arbitration confirms wrong against alt, grafts suffix, overwrites cache, and fires hot-replace!
-        assertTrue("Expected async SUSPENDED_BRANCH hot-replace within 10s", hotReplaceLatch.await(10, TimeUnit.SECONDS))
-        val event = hotReplaceEvents.single()
-        assertTrue(event.updatedText.contains("林渊随即取出玄铁剑匣里的古玉钥匙开启主殿暗格"))
-        assertFalse(event.updatedText.contains("电磁脉冲枪"))
-        assertTrue(
-            "Poisoned ch799 must never be passed as prevTail: $observedPrevTails",
-            observedPrevTails.all { it == "<NULL>" }
-        )
-        assertTrue(SourceEngineCatalogMarkRegistry.isRuntimeReadableContent(txtCh800Suspended.link))
+        assertFalse("Decoupled reading must NOT schedule async SUSPENDED_BRANCH arbitration", hotReplaceLatch.await(300, TimeUnit.MILLISECONDS))
+        assertTrue(hotReplaceEvents.isEmpty())
+        assertTrue("Decoupled reading must invoke 0 foreground ONNX calls", observedPrevTails.isEmpty())
     }
 
     @Test
@@ -1054,10 +1064,10 @@ class V9SurgicalStitchingProviderTest {
         val text = provider.getBookContent(aliasedCollBook.get_id(), aliasedCollBook, markedChapter, sourceIndex = 0)
         assertTrue(text.contains("林渊背着旧剑匣"))
         val fgCalls = analyzerCalls.subList(fgStartIdx, analyzerCalls.size)
-        assertTrue("Marked foreground read must invoke V9 analyzer", fgCalls.isNotEmpty())
+        assertEquals("Decoupled WRONG-marked foreground read must trigger 0 ONNX calls", 0, fgCalls.size)
         assertTrue(
-            "Foreground must load background snapshot despite non-HTTP sourceUrl and CollBookBean shelf alias: $fgCalls",
-            fgCalls.any { (styleOk, plotOk) -> styleOk && plotOk }
+            "Background snapshot must be saved under non-HTTP sourceUrl + canonical title/author parity",
+            memStore.load("$nonHttpSourceUrl\n$canonicalTitle\n$canonicalAuthor")?.confirmedChapterCount ?: 0 > 0
         )
         // Also verify blank sourceUrl fallback parity matches SourceEngineBookRoute.sourceKey(book)
         val blankSource = primarySource.copy(sourceName = "http://无名书源", sourceUrl = "")
@@ -1240,5 +1250,64 @@ class V9SurgicalStitchingProviderTest {
             val body = responses[request.url] ?: error("Missing fixture response for ${request.url}")
             return HttpResponse(request.url, body)
         }
+    }
+
+    @Test
+    fun listCandidateBookSourcesReturnsCleanlyWhenEarlyStopCancelsStragglerSources() = runBlocking {
+        val cacheDir = tempFolder.newFolder("early_stop_candidates")
+        val title = "神墓"
+        val author = "辰东"
+        val primaryUrl = "https://es-primary.example"
+        val primarySource = testSource("主源", primaryUrl)
+        val altSources = (1..22).map { idx ->
+            testSource("备源$idx", "https://es-alt-$idx.example")
+        }
+        val allSources = listOf(primarySource) + altSources
+        val responses = HashMap<String, String>()
+        allSources.forEach { src ->
+            val base = src.sourceUrl
+            responses["$base/modules/article/search.php"] = searchHtml("$base/books/1/", title, "第七百章 终局", author)
+        }
+        val slowUrls = (18..22).mapTo(HashSet()) { idx -> "https://es-alt-$idx.example/modules/article/search.php" }
+        val fetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                if (request.url in slowUrls) {
+                    try {
+                        Thread.sleep(500L)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        throw java.io.InterruptedIOException("interrupted")
+                    }
+                }
+                val body = responses[request.url] ?: error("Missing fixture response for ${request.url}")
+                return HttpResponse(request.url, body)
+            }
+        }
+        val engine = LegadoSourceEngine(fetcher)
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { allSources },
+            sourceFinder = { url -> allSources.first { it.sourceUrl == url } },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { false }
+        )
+        val primaryBook = SourceBook(primarySource, title, author, "$primaryUrl/books/1/", "", "", "玄幻", "第七百章 终局")
+        val collBook = CollBookBean().apply {
+            set_id("source_engine_shelf_es_candidates")
+            bookIdInBiquge = SourceEngineBookRoute.bookId(primaryBook)
+            this.title = title
+            this.author = author
+        }
+
+        val candidates = provider.listCandidateBookSources(SourceEngineBookRoute.bookId(primaryBook), collBook)
+
+        assertTrue("Expected primary + >=16 alternates, got ${candidates.size}", candidates.size >= 17)
+        assertTrue("First entry must be current primary", candidates.first().isCurrentPrimary)
+        assertTrue(
+            "Expected >=16 alternate candidate sources, got ${candidates.count { !it.isCurrentPrimary }}",
+            candidates.count { !it.isCurrentPrimary } >= 16
+        )
     }
 }

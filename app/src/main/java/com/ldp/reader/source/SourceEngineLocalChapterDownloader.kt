@@ -29,7 +29,7 @@ internal class SourceEngineLocalChapterDownloader(
     private val wrongChapterAnalysisEnabled: () -> Boolean,
     private val isChapterCachedOnDisk: (List<String>, SourceChapter) -> Boolean,
     private val writeChapterToDisk: (String, SourceChapter, String) -> Boolean,
-    private val isChapterRepairedOrProtected: (String) -> Boolean,
+    private val isChapterRepairedOrProtected: (String) -> Boolean = { false },
     private val fetchCleanChapterText: suspend (SourceChapter, ResolvedSourceBook) -> String?,
     private val waitForForegroundNetworkIdle: suspend (String, String) -> Unit,
     private val recommendedConcurrency: (String) -> Int,
@@ -57,18 +57,35 @@ internal class SourceEngineLocalChapterDownloader(
             ?: focusChapterIndex.takeIf { it in storyChapters.indices }
     }
 
+    /**
+     * Full active reading cache window ordered strictly for reading smoothness:
+     * `focusPos`, `+1`, `+2`, `-1`, `+3..+8`, `-2`.
+     */
+    fun buildP0ReadingWindowPositions(
+        storyChapters: List<SourceChapter>,
+        focusChapterIndex: Int
+    ): List<Int> {
+        val focusPos = resolveFocusPosition(storyChapters, focusChapterIndex) ?: return emptyList()
+        val ordered = LinkedHashSet<Int>(FOCUS_FORWARD_WINDOW + 3)
+        fun addIfValid(pos: Int) {
+            if (pos in storyChapters.indices) ordered.add(pos)
+        }
+        addIfValid(focusPos)
+        addIfValid(focusPos + 1)
+        addIfValid(focusPos + 2)
+        addIfValid(focusPos - 1)
+        for (pos in (focusPos + 3)..(focusPos + FOCUS_FORWARD_WINDOW)) {
+            addIfValid(pos)
+        }
+        addIfValid(focusPos - 2)
+        return ordered.toList()
+    }
+
     fun buildP0ImmediateCushionPositions(
         storyChapters: List<SourceChapter>,
         focusChapterIndex: Int
     ): Set<Int> {
-        val focusPos = resolveFocusPosition(storyChapters, focusChapterIndex) ?: return emptySet()
-        val out = LinkedHashSet<Int>(4)
-        for (pos in (focusPos - 1)..(focusPos + P0_IMMEDIATE_FORWARD_CUSHION)) {
-            if (pos in storyChapters.indices) {
-                out.add(pos)
-            }
-        }
-        return out
+        return buildP0ReadingWindowPositions(storyChapters, focusChapterIndex).toSet()
     }
 
     fun buildPriorityOrder(
@@ -79,23 +96,24 @@ internal class SourceEngineLocalChapterDownloader(
     ): List<Int> {
         if (storyChapters.isEmpty()) return emptyList()
         val ordered = LinkedHashSet<Int>(storyChapters.size)
+        // Stage 1 (P0): active reading chapter & full surrounding reading cache window ALWAYS leads
+        // in both short and long books.
+        ordered.addAll(buildP0ReadingWindowPositions(storyChapters, focusChapterIndex))
+
         val useDynamicLayout = p1ProbePositions.isNotEmpty() || urgentPositions.isNotEmpty()
         if (!useDynamicLayout) {
-            // Short-book sequential layout: Wave 1 early anchors (0..4), Wave 2 focus window, Wave 3 ascending.
-            for (pos in 0 until minOf(EARLY_ANCHOR_COUNT, storyChapters.size)) {
+            // Stage 2 (P1 + headroom) for short books: early baseline + first chunk + headroom.
+            for (pos in 0 until minOf(SHORT_BOOK_BOOT_READY_COUNT, storyChapters.size)) {
                 ordered.add(pos)
             }
-            addFocusWindow(ordered, storyChapters, focusChapterIndex)
+            // Stage 4 (P2): remaining chapters in ascending order.
             for (pos in storyChapters.indices) {
                 ordered.add(pos)
             }
             return ordered.toList()
         }
 
-        // Dynamic long-book P0 -> P1 -> P2 tiered order:
-        // 1) P0 immediate reading cushion (`focusPos - 1 .. focusPos + 2`) when actively reading
-        ordered.addAll(buildP0ImmediateCushionPositions(storyChapters, focusChapterIndex))
-        // 2) P1 urgent probe expansions & initial P1 radar positions
+        // Stage 2 (P1 + headroom) for long books: urgent probe expansions -> P1 bundle with headroom.
         for (pos in urgentPositions) {
             if (pos in storyChapters.indices) {
                 ordered.add(pos)
@@ -106,9 +124,7 @@ internal class SourceEngineLocalChapterDownloader(
                 ordered.add(pos)
             }
         }
-        // 3) Extended reading focus lookahead window (`focusPos .. focusPos + 8`, `focusPos - 2`)
-        addFocusWindow(ordered, storyChapters, focusChapterIndex)
-        // 4) P2 silent back-to-front full-book cache
+        // Stage 4 (P2): silent back-to-front full-book cache.
         for (pos in storyChapters.lastIndex downTo 0) {
             ordered.add(pos)
         }
@@ -248,12 +264,21 @@ internal class SourceEngineLocalChapterDownloader(
                 p1ProbePositions = p1ProbePositions,
                 urgentPositions = urgentPositions
             )
+            val useDynamicLayout = p1Set.isNotEmpty() || urgentSet.isNotEmpty()
             val batchPositions = ArrayList<Int>(BATCH_SIZE)
+            var targetBatchTier: DownloadTier? = null
             var discoveredOnDisk = false
             val skippedProtectedInScan = ArrayList<Int>()
 
             for (pos in priorityOrder) {
                 if (pos !in pendingPositions) continue
+                val posTier = when {
+                    pos in p0Set -> DownloadTier.P0_READING_FOCUS
+                    useDynamicLayout && (pos in p1Set || pos in urgentSet) -> DownloadTier.P1_ACTIVE_PROBE
+                    !useDynamicLayout && pos < SHORT_BOOK_BOOT_READY_COUNT -> DownloadTier.P1_ACTIVE_PROBE
+                    else -> DownloadTier.P2_SILENT_FULL_CACHE
+                }
+                if (targetBatchTier != null && posTier != targetBatchTier) break
                 val chapter = storyChapters[pos]
                 val link = SourceEngineBookRoute.chapterId(chapter)
                 if (isChapterRepairedOrProtected(link)) {
@@ -267,6 +292,9 @@ internal class SourceEngineLocalChapterDownloader(
                     alreadyCached += 1
                     discoveredOnDisk = true
                     continue
+                }
+                if (targetBatchTier == null) {
+                    targetBatchTier = posTier
                 }
                 batchPositions.add(pos)
                 if (batchPositions.size >= BATCH_SIZE) break
@@ -479,8 +507,7 @@ internal class SourceEngineLocalChapterDownloader(
     }
 
     private companion object {
-        private const val EARLY_ANCHOR_COUNT = 5
-        private const val P0_IMMEDIATE_FORWARD_CUSHION = 2
+        private const val SHORT_BOOK_BOOT_READY_COUNT = 24
         private const val FOCUS_FORWARD_WINDOW = 8
         private const val BATCH_SIZE = 8
         private const val MAX_BATCH_CONCURRENCY = 4

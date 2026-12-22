@@ -253,7 +253,6 @@ class SearchViewModel : ViewModel() {
             if (final && visibleBooks.take(SEARCH_COVER_CHECK_LIMIT).any { book -> !hasSearchResultCover(book) }) {
                 refreshSearchCovers(query, visibleBooks, requestVersion)
             }
-            startSearchContentTierFill(query, visibleBooks, requestVersion)
             publishBookSearchProgress(query, visibleBooks.size, requestVersion, final)
         }
     }

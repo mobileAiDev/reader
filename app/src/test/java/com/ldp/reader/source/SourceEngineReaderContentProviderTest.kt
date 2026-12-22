@@ -2946,7 +2946,9 @@ class SourceEngineReaderContentProviderTest {
             detailProbeEngine = engine,
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
 
         provider.searchBooks("叩问仙道")
@@ -3027,7 +3029,9 @@ class SourceEngineReaderContentProviderTest {
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
             sourceQualityRouter = sourceQualityRouter,
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = SourceBook(
             source = currentSource,
@@ -3154,7 +3158,9 @@ class SourceEngineReaderContentProviderTest {
                 } else {
                     activeMaterializations.decrementAndGet()
                 }
-            }
+            },
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = sourceBook(currentSource, title, author, currentTitles.last())
         val collBook = CollBookBean().apply {
@@ -3235,7 +3241,9 @@ class SourceEngineReaderContentProviderTest {
             detailProbeEngine = engine,
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { source -> source.sourceUrl == sourceUrl } },
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val primaryBook = sourceBook(stalePrimary, title, author, staleTitles.last())
         val mirrorBook = sourceBook(staleMirror, title, author, staleTitles.last())
@@ -3442,7 +3450,9 @@ class SourceEngineReaderContentProviderTest {
             detailProbeEngine = engine,
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val sourceBook = SourceBook(
             source = source,
@@ -3495,7 +3505,9 @@ class SourceEngineReaderContentProviderTest {
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
             sourceQualityRouter = sourceQualityRouter,
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val sourceBook = SourceBook(
             source = source,
@@ -3557,7 +3569,9 @@ class SourceEngineReaderContentProviderTest {
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
             sourceQualityRouter = sourceQualityRouter,
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = SourceBook(
             source = currentSource,
@@ -3642,7 +3656,9 @@ class SourceEngineReaderContentProviderTest {
             detailProbeEngine = engine,
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = sourceBook(currentSource, title, author, titles.last())
         val goodPersistedBook = sourceBook(goodPersistedSource, title, author, titles.last())
@@ -3718,7 +3734,9 @@ class SourceEngineReaderContentProviderTest {
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
             sourceQualityRouter = sourceQualityRouter,
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = sourceBook(currentSource, title, author, titles.last())
         val collBook = CollBookBean().apply {
@@ -3874,7 +3892,9 @@ class SourceEngineReaderContentProviderTest {
             sourceProvider = { activeSources },
             sourceFinder = { sourceUrl -> allSources.first { it.sourceUrl == sourceUrl } },
             sourceQualityRouter = sourceQualityRouter,
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = sourceBook(currentSource, title, author, titles.last())
         seedIdentityProfile(
@@ -3974,7 +3994,9 @@ class SourceEngineReaderContentProviderTest {
             sourceProvider = { sources },
             sourceFinder = { sourceUrl -> sources.first { it.sourceUrl == sourceUrl } },
             sourceQualityRouter = sourceQualityRouter,
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = sourceBook(currentSource, title, author, titles.last())
         val persistedAliasBook = sourceBook(persistedAliasSource, aliasTitle, author, titles.last())
@@ -5834,7 +5856,17 @@ class SourceEngineReaderContentProviderTest {
             title = chapters.first().title
             start = 0L
         }
-        val content = provider.getBookContent(detail.routeId, detail.collBookBean, firstChapter, 0)
+        val primaryFailure = try {
+            provider.getBookContent(detail.routeId, detail.collBookBean, firstChapter, 0)
+            null
+        } catch (e: IllegalStateException) {
+            e
+        }
+        assertTrue(
+            "Locked primary source dead chapter must fail directly without auto-jumping: $primaryFailure",
+            primaryFailure?.message.orEmpty().contains("primary_source_load_failed")
+        )
+        val rotatedContent = provider.getBookContent(detail.routeId, detail.collBookBean, firstChapter, 1)
 
         assertEquals("灵源仙路", books.single().title)
         assertEquals(alias, searchRoute.sourceUrl)
@@ -5843,7 +5875,7 @@ class SourceEngineReaderContentProviderTest {
         assertEquals(alias, detailRoute.sourceUrl)
         assertEquals("灵源仙途：我养的灵兽太懂感恩了", firstChapterRoute.bookName)
         assertEquals(alias, firstChapterRoute.sourceUrl)
-        assertTrue(content.contains("灵源仙路 的故事继续推进"))
+        assertTrue(rotatedContent.contains("灵源仙路 的故事继续推进"))
         assertEquals(SourceEngineBookRoute.shelfBookId(SourceEngineBookRoute.toSourceBook(sources[1], detailRoute)), detail.shelfBookId)
         assertEquals(180, detail.chaptersCount)
         assertEquals(180, chapters.size)
@@ -5918,7 +5950,9 @@ class SourceEngineReaderContentProviderTest {
             detailProbeEngine = engine,
             sourceProvider = { listOf(current, wrongAuthorAlias, freshAlias) },
             sourceFinder = { sourceUrl -> allSources.first { it.sourceUrl == sourceUrl } },
-            bookCacheFolderPath = ::testBookCacheFolderPath
+            bookCacheFolderPath = ::testBookCacheFolderPath,
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val currentBook = sourceBook(current, title, author, oldAliasTitles.last())
         val persistedAliasBook = sourceBook(persistedAlias, aliasTitle, author, oldAliasTitles.last())
@@ -7366,8 +7400,8 @@ class SourceEngineReaderContentProviderTest {
                 sourceIntegrityReason = markReason("v8")
             }
             val contentOnMark = provider.getBookContent(markedChapter.bookId, collBook, markedChapter, 0)
-            assertFalse("V8-marked chapter must bypass polluted anchor source", contentOnMark.contains("AnchorWrongTag"))
-            assertTrue(contentOnMark.contains("AltAContentTag") || contentOnMark.contains("AltBContentTag"))
+            assertTrue("sourceIndex=0 must stay locked to primary source even when WRONG-marked", contentOnMark.contains("AnchorWrongTag"))
+            assertFalse(contentOnMark.contains("AltAContentTag") || contentOnMark.contains("AltBContentTag"))
 
             // 2. sourceIndex > 0 must bypass fast-routed chapter content and rotate across alternate sources
             val cleanChapter = TxtChapter().apply {
@@ -7783,10 +7817,20 @@ class SourceEngineReaderContentProviderTest {
             sourceEngineCurrentReadRequest = true
         }
 
-        val content = provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 0)
+        val primaryFailure = try {
+            provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 0)
+            null
+        } catch (e: IllegalStateException) {
+            e
+        }
+        assertTrue(
+            "sourceIndex=0 must fail directly on unreadable primary source without auto-jumping: $primaryFailure",
+            primaryFailure?.message.orEmpty().contains("primary_source_load_failed")
+        )
+        val rotatedContent = provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 1)
 
-        assertTrue(content.contains("第12章 正文"))
-        assertTrue(content.contains("萧炎"))
+        assertTrue(rotatedContent.contains("第12章 正文"))
+        assertTrue(rotatedContent.contains("萧炎"))
     }
 
     @Test
@@ -7883,11 +7927,13 @@ class SourceEngineReaderContentProviderTest {
             sourceEngineCurrentReadRequest = false
         }
 
-        val content = provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 0)
+        val primaryContent = provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 0)
+        assertTrue("sourceIndex=0 must stay locked to primary source", primaryContent.contains("第486章 飞天鼠王"))
 
-        assertTrue(content.contains("第12章 正文"))
-        assertTrue(content.contains("萧炎"))
-        assertFalse(content.contains("第486章 飞天鼠王"))
+        val rotatedContent = provider.getBookContent(txtChapter.bookId, collBook, txtChapter, 1)
+        assertTrue(rotatedContent.contains("第12章 正文"))
+        assertTrue(rotatedContent.contains("萧炎"))
+        assertFalse(rotatedContent.contains("第486章 飞天鼠王"))
     }
 
     @Test
@@ -8824,7 +8870,9 @@ class SourceEngineReaderContentProviderTest {
             },
             sourceQualityRouter = sourceQualityRouter,
             bookCacheFolderPath = ::testBookCacheFolderPath,
-            wrongChapterAnalysisEnabled = { false }
+            wrongChapterAnalysisEnabled = { false },
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val routeId = SourceEngineBookRoute.bookId(anchorBook)
         // Search/detail sessions carry the route id as _id; the tier must land under the shelf id.
@@ -8891,7 +8939,9 @@ class SourceEngineReaderContentProviderTest {
             },
             sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
             bookCacheFolderPath = ::testBookCacheFolderPath,
-            wrongChapterAnalysisEnabled = { false }
+            wrongChapterAnalysisEnabled = { false },
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         val anchorBook = SourceBook(
             source = anchorSource,
@@ -8965,7 +9015,9 @@ class SourceEngineReaderContentProviderTest {
             sourceFinder = { sourceUrl -> sources.first { source -> source.sourceUrl == sourceUrl } },
             sourceQualityRouter = SourceQualityRouter(storage = InMemorySourceQualityStorage()),
             bookCacheFolderPath = ::testBookCacheFolderPath,
-            wrongChapterAnalysisEnabled = { false }
+            wrongChapterAnalysisEnabled = { false },
+            strictSingleSourceLock = { false },
+            v9DecoupledPipelineEnabled = { false }
         )
         fun routeFor(source: BookSource): String {
             return SourceEngineBookRoute.bookId(

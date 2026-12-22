@@ -76,7 +76,8 @@ internal class SourceEngineV9LocalInferenceEngine(
         focusChapterIndex: Int = -1,
         requestPriorityDownload: (Collection<Int>) -> Unit = {},
         failedDownloadPositionsProvider: () -> Set<Int> = { emptySet() },
-        onDiagnosticsUpdated: (Map<Int, V9ParagraphDiagnostic>) -> Unit = {}
+        onDiagnosticsUpdated: (Map<Int, V9ParagraphDiagnostic>) -> Unit = {},
+        allowIncrementalSweep: Boolean = false
     ): InferenceSummary {
         if (!wrongChapterAnalysisEnabled()) {
             return InferenceSummary(
@@ -133,6 +134,38 @@ internal class SourceEngineV9LocalInferenceEngine(
             }
         }
 
+        val memoryKey = V9CognitiveChapterValidator.buildBookMemoryKey(
+            sourceKey = memorySourceKey,
+            title = resolved.detail.name,
+            author = resolved.detail.author
+        )
+
+        fun cachedTextAt(pos: Int): String? {
+            val chapter = storyChapters.getOrNull(pos) ?: return null
+            return readCachedChapterText(cacheBookIds, chapter)?.takeIf { it.isNotBlank() }
+        }
+
+        val cognitiveRunner = runV9CognitiveValidator
+        if (allowIncrementalSweep && existingCached != null) {
+            return inferIncrementalFromLocalCache(
+                resolved = resolved,
+                storyChapters = storyChapters,
+                orderedTargetIndexes = orderedTargetIndexes,
+                cacheIdentity = cacheIdentity,
+                sourceKey = sourceKey,
+                memorySourceKey = memorySourceKey,
+                memoryKey = memoryKey,
+                existingCached = existingCached,
+                cachedTextAt = ::cachedTextAt,
+                cognitiveRunner = cognitiveRunner,
+                onMarksUpdated = onMarksUpdated,
+                onDiagnosticsUpdated = onDiagnosticsUpdated,
+                onProgress = onProgress,
+                onQualitySummary = onQualitySummary,
+                diagnosticSink = diagnosticSink
+            )
+        }
+
         val hasDecisiveCachedMark = marksByIndex.values.any { it.state != V8ChapterMarkState.INCONCLUSIVE }
         val dynamicProbeSatisfied = existingCached?.probeCompleted == true && hasDecisiveCachedMark
         if ((processedIndexes.size == allTargetSet.size || dynamicProbeSatisfied) &&
@@ -169,11 +202,6 @@ internal class SourceEngineV9LocalInferenceEngine(
             )
         }
 
-        val memoryKey = V9CognitiveChapterValidator.buildBookMemoryKey(
-            sourceKey = memorySourceKey,
-            title = resolved.detail.name,
-            author = resolved.detail.author
-        )
         // Fresh full re-scan of a short book (<80) must start clean instead of reusing a tail snapshot
         // from an earlier catalog run (which drifted styleCentroid and double-committed chapters).
         val resetWarmSnapshotForShortRescan = processedIndexes.isEmpty() && existingCached == null
@@ -181,12 +209,6 @@ internal class SourceEngineV9LocalInferenceEngine(
         val earlyAnchorCount = minOf(EARLY_ANCHOR_COUNT, storyChapters.size)
         val earlyAnchorIndexes = (0 until earlyAnchorCount).map { storyChapters[it].index }.toSet()
 
-        fun cachedTextAt(pos: Int): String? {
-            val chapter = storyChapters.getOrNull(pos) ?: return null
-            return readCachedChapterText(cacheBookIds, chapter)?.takeIf { it.isNotBlank() }
-        }
-
-        val cognitiveRunner = runV9CognitiveValidator
         if (cognitiveRunner != null &&
             V9DynamicProbePlanner.shouldUseDynamicProbe(storyChapters.size, dynamicProbeConfig.shortBookThreshold)
         ) {
@@ -226,6 +248,60 @@ internal class SourceEngineV9LocalInferenceEngine(
         }
 
         val diagnosticsByIndex = LinkedHashMap<Int, V9ParagraphDiagnostic>()
+
+        // Strict trigger gate for short books: wait until P0 reading window + initial chunk + headroom
+        // are cached on disk before emitting RUNNING or starting offline inference.
+        if (processedIndexes.isEmpty() && !coldAnchorBootstrapped) {
+            val p0Positions = focusWindowPositions(storyChapters, focusChapterIndex)
+            val bootEnd = minOf(storyChapters.size, SHORT_BOOK_BOOT_WINDOW_WITH_HEADROOM)
+            val bootRequired = LinkedHashSet<Int>(p0Positions.size + bootEnd).apply {
+                addAll(p0Positions)
+                for (pos in 0 until bootEnd) add(pos)
+            }
+            while (true) {
+                coroutineContext.ensureActive()
+                if (!wrongChapterAnalysisEnabled()) {
+                    return InferenceSummary(
+                        phase = SourceEngineV8ScanPhase.CANCELLED,
+                        marks = emptyList(),
+                        processedCount = 0,
+                        targetCount = targetCount,
+                        wrongCount = 0
+                    )
+                }
+                val failed = failedDownloadPositionsProvider()
+                val missing = bootRequired.filter { pos ->
+                    pos in storyChapters.indices && cachedTextAt(pos) == null && pos !in failed
+                }
+                if (missing.isEmpty()) break
+                requestPriorityDownload(missing)
+                if (downloadDone.get()) break
+                val recv = wakeChannel.receiveCatching()
+                if (recv.isClosed && !downloadDone.get()) break
+            }
+            val totalCached = storyChapters.indices.count { pos -> cachedTextAt(pos) != null }
+            val minTriggerCached = minOf(storyChapters.size, MIN_SHORT_BOOK_TRIGGER_CACHED_CHAPTERS)
+            if (totalCached < minTriggerCached) {
+                AiBridgeTrace.event(
+                    "source_v9_local_inference_gate_skipped",
+                    resolved.detail.name,
+                    AiBridgeTrace.fields(
+                        "source" to sourceKey,
+                        "dynamicProbe" to false,
+                        "cached" to totalCached,
+                        "minRequired" to minTriggerCached,
+                        "total" to targetCount
+                    )
+                )
+                return InferenceSummary(
+                    phase = SourceEngineV8ScanPhase.CANCELLED,
+                    marks = emptyList(),
+                    processedCount = 0,
+                    targetCount = targetCount,
+                    wrongCount = 0
+                )
+            }
+        }
 
         onProgress(
             SourceEngineV8ScanProgress(
@@ -271,7 +347,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                         continue
                     }
                     val totalCached = storyChapters.indices.count { pos -> cachedTextAt(pos) != null }
-                    if (totalCached < MIN_COLD_START_CACHED_CHAPTERS) {
+                    if (totalCached < minOf(storyChapters.size, MIN_SHORT_BOOK_TRIGGER_CACHED_CHAPTERS)) {
                         break
                     }
                 }
@@ -575,16 +651,6 @@ internal class SourceEngineV9LocalInferenceEngine(
         val cumulativeLengths = LinkedHashMap<Int, Int>()
         val positionByChapterIndex = storyChapters.mapIndexed { pos, ch -> ch.index to pos }.toMap()
 
-        onProgress(
-            SourceEngineV8ScanProgress(
-                phase = SourceEngineV8ScanPhase.RUNNING,
-                processed = 0,
-                target = targetCount,
-                wrong = 0,
-                progressPercent = 0
-            )
-        )
-
         suspend fun waitForPositions(requiredPositions: List<Int>): Boolean {
             if (requiredPositions.isEmpty()) return true
             while (true) {
@@ -602,15 +668,38 @@ internal class SourceEngineV9LocalInferenceEngine(
             }
         }
 
-        // Wait until the P1 probe pack (Phase 0 baseline + Round 1 radar) is fully cached on disk.
-        val p1Positions = planner.initialP1RequiredPositions()
+        // Strict trigger gate ("缓存不够压根不触发"): wait until P0 reading window + P1 probe bundle
+        // + headroom (`豁余`) are cached on disk BEFORE emitting RUNNING or invoking the model.
+        val p0FocusPositions = focusWindowPositions(storyChapters, focusChapterIndex)
+        val p1Positions = planner.initialP1RequiredPositionsWithHeadroom(p0FocusPositions)
         if (!waitForPositions(p1Positions)) {
-            onProgress(
-                SourceEngineV8ScanProgress(
-                    phase = SourceEngineV8ScanPhase.CANCELLED,
-                    processed = 0,
-                    target = targetCount,
-                    wrong = 0
+            return InferenceSummary(
+                phase = SourceEngineV8ScanPhase.CANCELLED,
+                marks = emptyList(),
+                processedCount = 0,
+                targetCount = targetCount,
+                wrongCount = 0,
+                dynamicProbeUsed = true,
+                evaluatedChapterCount = 0
+            )
+        }
+        val baselineAnchors = planner.baselineWindow().markablePositions
+        val cachedBaselineAnchors = baselineAnchors.count { pos -> cachedTextAt(pos) != null }
+        val minRequiredAnchors = minOf(baselineAnchors.size, MIN_DYNAMIC_BOOT_CACHED_ANCHORS)
+        val cachedBootCount = p1Positions.count { pos -> cachedTextAt(pos) != null }
+        val minRequiredBoot = minOf(p1Positions.size, MIN_DYNAMIC_BOOT_REQUIRED_CHAPTERS)
+        if (cachedBaselineAnchors < minRequiredAnchors || cachedBootCount < minRequiredBoot) {
+            AiBridgeTrace.event(
+                "source_v9_local_inference_gate_skipped",
+                resolved.detail.name,
+                AiBridgeTrace.fields(
+                    "source" to sourceKey,
+                    "dynamicProbe" to true,
+                    "cachedAnchors" to cachedBaselineAnchors,
+                    "minAnchors" to minRequiredAnchors,
+                    "cachedBoot" to cachedBootCount,
+                    "minBoot" to minRequiredBoot,
+                    "total" to targetCount
                 )
             )
             return InferenceSummary(
@@ -623,6 +712,16 @@ internal class SourceEngineV9LocalInferenceEngine(
                 evaluatedChapterCount = 0
             )
         }
+
+        onProgress(
+            SourceEngineV8ScanProgress(
+                phase = SourceEngineV8ScanPhase.RUNNING,
+                processed = 0,
+                target = targetCount,
+                wrong = 0,
+                progressPercent = 0
+            )
+        )
 
         val memoryKey = V9CognitiveChapterValidator.buildBookMemoryKey(
             sourceKey = memorySourceKey,
@@ -975,6 +1074,280 @@ internal class SourceEngineV9LocalInferenceEngine(
         )
     }
 
+    private suspend fun inferIncrementalFromLocalCache(
+        resolved: ResolvedSourceBook,
+        storyChapters: List<SourceChapter>,
+        orderedTargetIndexes: List<Int>,
+        cacheIdentity: SourceEngineV8MarkCache.Identity,
+        sourceKey: String,
+        memorySourceKey: String,
+        memoryKey: String,
+        existingCached: SourceEngineV8MarkCache.CachedMarks,
+        cachedTextAt: (Int) -> String?,
+        cognitiveRunner: ((V8SourceRunRequest, V9BookMemorySnapshot?, Boolean?) -> V9CognitiveRunResult)?,
+        onMarksUpdated: (marks: List<V8ChapterMarkResult>, coveredIndexes: Set<Int>) -> Unit,
+        onDiagnosticsUpdated: (Map<Int, V9ParagraphDiagnostic>) -> Unit,
+        onProgress: (SourceEngineV8ScanProgress) -> Unit,
+        onQualitySummary: (marks: List<V8ChapterMarkResult>, firstBadIndex: Int?) -> Unit,
+        diagnosticSink: V8DiagnosticSink
+    ): InferenceSummary {
+        val targetCount = orderedTargetIndexes.size
+        val allTargetSet = orderedTargetIndexes.toSet()
+        val marksByIndex = LinkedHashMap<Int, V8ChapterMarkResult>(targetCount)
+        val processedIndexes = LinkedHashSet<Int>(targetCount)
+        val cumulativeFingerprints = LinkedHashMap<Int, SourceEngineV8MarkCache.InputFingerprint>(targetCount)
+        val cumulativeLengths = LinkedHashMap<Int, Int>(targetCount)
+        existingCached.marks.forEach { mark ->
+            if (mark.chapterIndex in allTargetSet) marksByIndex[mark.chapterIndex] = mark
+        }
+        existingCached.targetChapterIndexes.forEach { idx ->
+            if (idx in allTargetSet) processedIndexes.add(idx)
+        }
+        cumulativeFingerprints.putAll(existingCached.inputFingerprintsByChapterIndex)
+        existingCached.inputFingerprintsByChapterIndex.forEach { (idx, fp) ->
+            cumulativeLengths[idx] = fp.normalizedLength
+        }
+
+        // Identify locally cached chapters that are either newly cached (P2 full cache) or content-changed
+        // (single-chapter manual source switch).
+        val dirtyPositions = ArrayList<Int>()
+        val cachedTextsByPos = HashMap<Int, String>()
+        for (pos in storyChapters.indices) {
+            val ch = storyChapters[pos]
+            val text = cachedTextAt(pos) ?: continue
+            cachedTextsByPos[pos] = text
+            val prevFp = cumulativeFingerprints[ch.index]
+            if (prevFp == null) {
+                dirtyPositions.add(pos)
+            } else {
+                val input = V8ChapterInput(index = ch.index, title = ch.name, content = text)
+                val curDigest = SourceEngineV8ValidationDigest.computeInputFingerprints(listOf(input))[ch.index]?.inputDigest
+                if (curDigest != prevFp.inputDigest) {
+                    dirtyPositions.add(pos)
+                }
+            }
+        }
+        if (dirtyPositions.isEmpty()) {
+            val cachedMarks = orderedTargetIndexes.mapNotNull { marksByIndex[it] }
+            val wrongCount = cachedMarks.count { it.state.isBadForTail }
+            onMarksUpdated(cachedMarks, processedIndexes.toSet())
+            return InferenceSummary(
+                phase = SourceEngineV8ScanPhase.CACHE_HIT,
+                marks = cachedMarks,
+                processedCount = processedIndexes.size,
+                targetCount = targetCount,
+                wrongCount = wrongCount
+            )
+        }
+
+        var currentSnapshot = runCatching { v9MemoryStoreProvider()?.load(memoryKey) }.getOrNull()
+        if ((currentSnapshot == null || currentSnapshot.confirmedChapterCount <= 0) && cognitiveRunner != null) {
+            val baselinePositions = storyChapters.indices.filter { it in cachedTextsByPos }.take(8)
+            val minBootstrap = minOf(storyChapters.size, MIN_INCREMENTAL_BOOTSTRAP_CHAPTERS)
+            if (baselinePositions.size < minBootstrap) {
+                return InferenceSummary(
+                    phase = SourceEngineV8ScanPhase.CANCELLED,
+                    marks = orderedTargetIndexes.mapNotNull { marksByIndex[it] },
+                    processedCount = processedIndexes.size,
+                    targetCount = targetCount,
+                    wrongCount = marksByIndex.values.count { it.state.isBadForTail }
+                )
+            }
+            val baseInputs = baselinePositions.map { pos ->
+                val ch = storyChapters[pos]
+                V8ChapterInput(index = ch.index, title = ch.name, content = cachedTextsByPos.getValue(pos))
+            }
+            val baseReq = V8SourceRunRequest(
+                title = resolved.detail.name,
+                author = resolved.detail.author,
+                sourceKey = sourceKey,
+                chapters = baseInputs,
+                markableChapterIndexes = emptySet(),
+                contextChapterIndexes = baseInputs.mapTo(LinkedHashSet()) { it.index },
+                diagnosticSink = diagnosticSink,
+                memorySourceKey = memorySourceKey
+            )
+            val baseOut = inferenceSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                cognitiveRunner(baseReq, V9BookMemorySnapshot.empty(), false)
+            }
+            currentSnapshot = baseOut.memorySnapshot.deepCopy()
+            if (currentSnapshot.confirmedChapterCount > 0) {
+                runCatching { v9MemoryStoreProvider()?.save(memoryKey, currentSnapshot) }
+            }
+        }
+
+        val diagnosticsByIndex = LinkedHashMap<Int, V9ParagraphDiagnostic>()
+        onProgress(
+            SourceEngineV8ScanProgress(
+                phase = SourceEngineV8ScanPhase.RUNNING,
+                processed = processedIndexes.size.coerceAtMost(targetCount),
+                target = targetCount,
+                wrong = marksByIndex.values.count { it.state.isBadForTail },
+                progressPercent = runningPercent(processedIndexes.size, targetCount)
+            )
+        )
+
+        val dirtyChunks = ArrayList<List<Int>>()
+        var cursor = 0
+        while (cursor < dirtyPositions.size) {
+            val chunk = ArrayList<Int>(CHUNK_SIZE)
+            chunk.add(dirtyPositions[cursor])
+            cursor += 1
+            while (cursor < dirtyPositions.size &&
+                chunk.size < CHUNK_SIZE &&
+                dirtyPositions[cursor] == chunk.last() + 1
+            ) {
+                chunk.add(dirtyPositions[cursor])
+                cursor += 1
+            }
+            dirtyChunks.add(chunk)
+        }
+
+        var updatedCount = 0
+        for (chunkPositions in dirtyChunks) {
+            coroutineContext.ensureActive()
+            if (!wrongChapterAnalysisEnabled()) break
+            val markableInputs = chunkPositions.map { pos ->
+                val ch = storyChapters[pos]
+                V8ChapterInput(index = ch.index, title = ch.name, content = cachedTextsByPos.getValue(pos))
+            }
+            val markableIndexes = markableInputs.mapTo(LinkedHashSet(markableInputs.size)) { it.index }
+            val prevPos = chunkPositions.first() - 1
+            val prevContextInput = if (prevPos >= 0) {
+                val prevCh = storyChapters[prevPos]
+                val curCh = storyChapters[chunkPositions.first()]
+                val prevMark = marksByIndex[prevCh.index]
+                val prevAllowed = (prevMark == null || prevMark.state == V8ChapterMarkState.NORMAL) &&
+                    V9CognitiveChapterValidator.areChaptersOrdinalContiguous(
+                        prevTitle = prevCh.name,
+                        prevIndex = prevCh.index,
+                        currentTitle = curCh.name,
+                        currentIndex = curCh.index
+                    )
+                if (prevAllowed) {
+                    cachedTextsByPos[prevPos]?.let { prevText ->
+                        V8ChapterInput(index = prevCh.index, title = prevCh.name, content = prevText)
+                    }
+                } else null
+            } else null
+
+            val allInputs = if (prevContextInput != null && prevContextInput.index !in markableIndexes) {
+                listOf(prevContextInput) + markableInputs
+            } else {
+                markableInputs
+            }
+            val request = V8SourceRunRequest(
+                title = resolved.detail.name,
+                author = resolved.detail.author,
+                sourceKey = sourceKey,
+                chapters = allInputs,
+                markableChapterIndexes = markableIndexes,
+                contextChapterIndexes = emptySet(),
+                diagnosticSink = diagnosticSink,
+                memorySourceKey = memorySourceKey
+            )
+            val (result, windowDiagnostics) = inferenceSemaphore.withPermit {
+                coroutineContext.ensureActive()
+                if (cognitiveRunner != null) {
+                    val snapIn = currentSnapshot ?: V9BookMemorySnapshot.empty()
+                    val isForward = markableInputs.first().index > snapIn.lastConfirmedChapterIndex
+                    val cognitiveOut = cognitiveRunner(request, snapIn, false)
+                    if (isForward && cognitiveOut.memorySnapshot.confirmedChapterCount > snapIn.confirmedChapterCount) {
+                        currentSnapshot = cognitiveOut.memorySnapshot.deepCopy()
+                    }
+                    cognitiveOut.runResult to cognitiveOut.diagnosticsByChapterIndex
+                } else {
+                    runV9Validator(request) to emptyMap()
+                }
+            }
+            if (windowDiagnostics.isNotEmpty()) {
+                diagnosticsByIndex.putAll(windowDiagnostics)
+                onDiagnosticsUpdated(windowDiagnostics)
+            }
+            result.marks.forEach { mark ->
+                if (mark.chapterIndex in markableIndexes) {
+                    marksByIndex[mark.chapterIndex] = mark
+                }
+            }
+            processedIndexes.addAll(markableIndexes)
+            cumulativeFingerprints.putAll(SourceEngineV8ValidationDigest.computeInputFingerprints(markableInputs))
+            markableInputs.forEach { input ->
+                cumulativeLengths[input.index] = input.content.length
+            }
+            updatedCount += markableInputs.size
+        }
+
+        currentSnapshot?.takeIf { it.confirmedChapterCount > 0 }?.let { finalSnap ->
+            runCatching { v9MemoryStoreProvider()?.save(memoryKey, finalSnap) }
+        }
+        val finalMarks = orderedTargetIndexes.mapNotNull { marksByIndex[it] }
+        if (finalMarks.any { it.state != V8ChapterMarkState.INCONCLUSIVE }) {
+            onMarksUpdated(finalMarks, processedIndexes.toSet())
+            val cacheableFinal = SourceEngineV8MarkCachePolicy.cacheableMarks(finalMarks, cumulativeLengths)
+            if (cacheableFinal.isNotEmpty()) {
+                v8MarkCacheProvider().save(
+                    identity = cacheIdentity,
+                    sourceLabel = sourceKey,
+                    marks = finalMarks,
+                    contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
+                    targetChapterIndexes = processedIndexes.sorted(),
+                    inputFingerprintsByChapterIndex = cumulativeFingerprints,
+                    probeCompleted = true
+                )
+            }
+        }
+        val finalWrongCount = finalMarks.count { it.state.isBadForTail }
+        val firstBadIndex = finalMarks.firstOrNull { it.state.isBadForTail }?.chapterIndex
+        onQualitySummary(finalMarks, firstBadIndex)
+        onProgress(
+            SourceEngineV8ScanProgress(
+                phase = SourceEngineV8ScanPhase.COMPLETED,
+                processed = processedIndexes.size.coerceAtMost(targetCount),
+                target = targetCount,
+                wrong = finalWrongCount,
+                progressPercent = 100
+            )
+        )
+        AiBridgeTrace.state(
+            "source_v9_local_incremental_finished",
+            resolved.detail.name,
+            AiBridgeTrace.fields(
+                "source" to sourceKey,
+                "updated" to updatedCount,
+                "processed" to processedIndexes.size,
+                "total" to targetCount,
+                "wrong" to finalWrongCount
+            )
+        )
+        return InferenceSummary(
+            phase = SourceEngineV8ScanPhase.COMPLETED,
+            marks = finalMarks,
+            processedCount = processedIndexes.size,
+            targetCount = targetCount,
+            wrongCount = finalWrongCount,
+            diagnosticsByChapterIndex = diagnosticsByIndex,
+            dynamicProbeUsed = existingCached.probeCompleted == true,
+            evaluatedChapterCount = updatedCount
+        )
+    }
+
+    private fun focusWindowPositions(
+        storyChapters: List<SourceChapter>,
+        focusChapterIndex: Int
+    ): List<Int> {
+        if (focusChapterIndex < 0 || storyChapters.isEmpty()) return emptyList()
+        val focusPos = storyChapters.indexOfFirst { it.index == focusChapterIndex }
+            .takeIf { it >= 0 }
+            ?: focusChapterIndex.takeIf { it in storyChapters.indices }
+            ?: return emptyList()
+        val out = LinkedHashSet<Int>(FOCUS_WINDOW_FORWARD + 3)
+        for (pos in (focusPos - FOCUS_WINDOW_BACKWARD)..(focusPos + FOCUS_WINDOW_FORWARD)) {
+            if (pos in storyChapters.indices) out.add(pos)
+        }
+        return out.toList()
+    }
+
     private fun hasWarmSnapshot(memoryKey: String): Boolean {
         val snapshot = runCatching { v9MemoryStoreProvider()?.load(memoryKey) }.getOrNull()
         return snapshot != null && snapshot.confirmedChapterCount > 0
@@ -1002,7 +1375,13 @@ internal class SourceEngineV9LocalInferenceEngine(
 
     private companion object {
         private const val EARLY_ANCHOR_COUNT = 5
-        private const val MIN_COLD_START_CACHED_CHAPTERS = 2
+        private const val SHORT_BOOK_BOOT_WINDOW_WITH_HEADROOM = 24
+        private const val MIN_SHORT_BOOK_TRIGGER_CACHED_CHAPTERS = 8
+        private const val MIN_DYNAMIC_BOOT_CACHED_ANCHORS = 4
+        private const val MIN_DYNAMIC_BOOT_REQUIRED_CHAPTERS = 12
+        private const val MIN_INCREMENTAL_BOOTSTRAP_CHAPTERS = 4
+        private const val FOCUS_WINDOW_BACKWARD = 2
+        private const val FOCUS_WINDOW_FORWARD = 8
         private const val CHUNK_SIZE = 16
     }
 }
