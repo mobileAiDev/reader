@@ -1715,4 +1715,789 @@ class V9DecoupledCacheInferenceTest {
             assertTrue("Newest historical cache file hist_old_$idx fitting under quota must be kept", historicalFiles[idx].isFile)
         }
     }
+
+    @Test
+    fun dirtyLocalOverwriteOnProbeCompletedBookReEvaluatesInsteadOfStaleCacheHit() = runBlocking {
+        val cacheDir = tempFolder.newFolder("dirty_overwrite_cache")
+        val markDir = tempFolder.newFolder("dirty_overwrite_marks")
+        val baseUrl = "https://dirty-overwrite.example"
+        val source = buildBookSource("脏缓存重评源", baseUrl)
+        val title = "脏缓存重评录"
+        val author = "玄清"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 20)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+            setBookChapters(
+                chapters.map { ch ->
+                    BookChapterBean().apply {
+                        id = "c_${ch.index}"
+                        this.title = ch.name
+                        link = SourceEngineBookRoute.chapterId(ch)
+                        start = ch.index.toLong()
+                    }
+                }
+            )
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        for (idx in 0..19) {
+            val text = if (idx == 7) buildSplicedBody(idx) else buildCleanBody(idx)
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[idx], text)
+        }
+        val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val engine = LegadoSourceEngine(mapFetcher(responses))
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzer = buildKeywordV9Analyzer()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val initialSummary = provider.runLocalCacheOnlyV9InferenceForResolvedBook(resolved, routeId, collBook, reason = "initial-seed")
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, initialSummary.phase)
+        assertEquals(V8ChapterMarkState.WRONG, initialSummary.marks.firstOrNull { it.chapterIndex == 7 }?.state)
+
+        // Force probeCompleted = true on persisted cache to verify dirty local text bypasses probeCompleted CACHE_HIT.
+        val seededEntry = markCache.summariesForBook(title, author)
+            .mapNotNull { markCache.load(it.identity) }
+            .first()
+        markCache.save(
+            identity = seededEntry.identity,
+            sourceLabel = seededEntry.sourceLabel,
+            marks = seededEntry.marks,
+            contentDigest = seededEntry.contentDigest,
+            targetChapterIndexes = seededEntry.targetChapterIndexes,
+            inputFingerprintsByChapterIndex = seededEntry.inputFingerprintsByChapterIndex,
+            probeCompleted = true
+        )
+
+        // Overwrite ch7 on disk with clean text.
+        writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[7], buildCleanBody(7))
+
+        val prepResult = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.FOREGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prepResult)
+        withTimeout(20_000L) {
+            while (provider.fullCatalogV8ProgressForBook(routeId, collBook)?.completed != true) {
+                delay(20L)
+            }
+        }
+        val finalProgress = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        assertFalse("Dirty disk overwrite must not return stale CACHE_HIT", finalProgress?.cacheHit == true)
+        assertEquals(0, finalProgress?.wrong)
+        val updatedEntry = markCache.load(seededEntry.identity)
+        assertEquals(
+            V8ChapterMarkState.NORMAL,
+            updatedEntry?.marks?.firstOrNull { it.chapterIndex == 7 }?.state
+        )
+    }
+
+    @Test
+    fun scheduledDecoupledV9WithInsufficientCacheKeepsProgressNull() = runBlocking {
+        val cacheDir = tempFolder.newFolder("insufficient_sched_cache")
+        val markDir = tempFolder.newFolder("insufficient_sched_marks")
+        val baseUrl = "https://insufficient-sched.example"
+        val source = buildBookSource("门禁空进度源", baseUrl)
+        val title = "长篇空进度录"
+        val author = "试炼者"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 200)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        // Only 2 chapters on disk, far below dynamic probe trigger gate.
+        writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[0], buildCleanBody(0))
+        writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[1], buildCleanBody(1))
+
+        val chapterUrls = chapters.map { it.chapterUrl }.toSet()
+        val baseResponses = buildBookResponses(baseUrl, title, author, chapters)
+        val failingChapterFetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                return if (request.url in chapterUrls) {
+                    throw java.io.IOException("simulated 404 for ${request.url}")
+                } else {
+                    mapFetcher(baseResponses).fetch(request)
+                }
+            }
+        }
+        val engine = LegadoSourceEngine(failingChapterFetcher)
+        val analyzer = buildKeywordV9Analyzer()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = InMemoryV9BookMemoryStore(),
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val prepResult = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.FOREGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prepResult)
+        withTimeout(20_000L) {
+            while (provider.hasActiveV8ValidationForBook(routeId, collBook)) {
+                delay(20L)
+            }
+        }
+        assertNull(
+            "Insufficient cache trigger gate must leave fullCatalogV8ProgressForBook null (never RUNNING or CANCELLED)",
+            provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        )
+    }
+
+    @Test
+    fun v9InferencePriorityGatePreemptsLowPriorityAndDoesNotLeakOnCancel() = runBlocking {
+        val gate = V9InferencePriorityGate()
+        val holderEntered = CompletableDeferred<Unit>()
+        val releaseHolder = CompletableDeferred<Unit>()
+        val executionOrder = CopyOnWriteArrayList<String>()
+
+        val holder = async {
+            gate.withPermit(highPriority = false) {
+                executionOrder.add("holder")
+                holderEntered.complete(Unit)
+                releaseHolder.await()
+            }
+        }
+        holderEntered.await()
+
+        val low1 = async {
+            gate.withPermit(highPriority = false) { executionOrder.add("low1") }
+        }
+        val cancelledHigh = async {
+            gate.withPermit(highPriority = true) { executionOrder.add("cancelledHigh") }
+        }
+        val high1 = async {
+            gate.withPermit(highPriority = true) { executionOrder.add("high1") }
+        }
+        val low2 = async {
+            gate.withPermit(highPriority = false) { executionOrder.add("low2") }
+        }
+        delay(30L)
+        cancelledHigh.cancel()
+        delay(20L)
+        releaseHolder.complete(Unit)
+
+        holder.await()
+        low1.await()
+        high1.await()
+        low2.await()
+        assertEquals(listOf("holder", "high1", "low1", "low2"), executionOrder)
+
+        // Ensure no permit leak after cancellation.
+        val after = withTimeout(2_000L) {
+            gate.withPermit(highPriority = false) { "ok" }
+        }
+        assertEquals("ok", after)
+    }
+
+    @Test
+    fun allowIncrementalSweepWithNoExistingCacheReturnsCancelledWithoutDynamicProbe() = runBlocking {
+        val markDir = tempFolder.newFolder("inc_nocache_marks")
+        val baseUrl = "https://inc-nocache.example"
+        val source = buildBookSource("无缓存增量跳过源", baseUrl)
+        val title = "无缓存增量书"
+        val author = "作者"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 200)
+        val book = chapters.first().book
+        val analyzerCalls = AtomicInteger(0)
+
+        val localInference = SourceEngineV9LocalInferenceEngine(
+            wrongChapterAnalysisEnabled = { true },
+            readCachedChapterText = { _, ch -> buildCleanBody(ch.index) },
+            runV9Validator = { error("Must never run validator when allowIncrementalSweep has no cache") },
+            v9MemoryStoreProvider = { InMemoryV9BookMemoryStore() },
+            v8MarkCacheProvider = { SourceEngineV8MarkCache { markDir } },
+            inferenceSemaphore = Semaphore(1),
+            runV9CognitiveValidator = { _, _, _ ->
+                analyzerCalls.incrementAndGet()
+                error("Must never invoke dynamic probe when allowIncrementalSweep && existingCached == null")
+            }
+        )
+        val wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() }
+        val summary = localInference.inferFromLocalCache(
+            resolved = buildResolvedBook(source, book, chapters, SourceEngineBookRoute.bookId(book)),
+            storyChapters = chapters,
+            cacheBookIds = listOf("shelf_none"),
+            cacheIdentity = SourceEngineV8MarkCache.Identity(
+                sourceBookKey = SourceEngineBookRoute.sourceBookKey(book),
+                sourceUrl = source.sourceUrl,
+                bookUrl = book.bookUrl,
+                bookName = title,
+                author = author,
+                catalogSize = chapters.size,
+                firstTitle = chapters.first().name,
+                lastTitle = chapters.last().name,
+                tailTitleDigest = "digest"
+            ),
+            sourceKey = "${source.sourceName}@${source.sourceUrl}",
+            memorySourceKey = SourceEngineBookRoute.sourceKey(book),
+            wakeChannel = wakeChannel,
+            downloadDone = AtomicBoolean(true),
+            allowIncrementalSweep = true
+        )
+        assertEquals(SourceEngineV8ScanPhase.CANCELLED, summary.phase)
+        assertEquals(0, summary.evaluatedChapterCount)
+        assertEquals(0, analyzerCalls.get())
+    }
+
+    @Test
+    fun clearingReadingFocusAndCancellingWithViewModelCancelledDoNotCancelDecoupledRun() = runBlocking {
+        val cacheDir = tempFolder.newFolder("focus_clear_cache")
+        val markDir = tempFolder.newFolder("focus_clear_marks")
+        val baseUrl = "https://focus-clear.example"
+        val source = buildBookSource("退出不停后台源", baseUrl)
+        val title = "后台续跑测试"
+        val author = "林客"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 20)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        chapters.forEach { ch ->
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, ch, buildCleanBody(ch.index))
+        }
+        val baseResponses = buildBookResponses(baseUrl, title, author, chapters)
+        val engine = LegadoSourceEngine(mapFetcher(baseResponses))
+        val gateEntered = CompletableDeferred<Unit>()
+        val releaseGate = CompletableDeferred<Unit>()
+        val realAnalyzer = buildKeywordV9Analyzer()
+        val gatedAnalyzer = object : V9ChapterAnalyzer {
+            override val thresholds = V9ModelThresholds()
+
+            override fun analyzeChapter(
+                prevTail: String?,
+                paragraphs: List<String>,
+                nextHead: String?,
+                memStyleIn: FloatArray,
+                memPlotIn: FloatArray,
+                maxSeqLen: Int,
+                allowFullResolutionRetry: Boolean
+            ): V9ChapterAnalysis {
+                if (!gateEntered.isCompleted) gateEntered.complete(Unit)
+                runBlocking { releaseGate.await() }
+                return realAnalyzer.analyzeChapter(
+                    prevTail = prevTail,
+                    paragraphs = paragraphs,
+                    nextHead = nextHead,
+                    memStyleIn = memStyleIn,
+                    memPlotIn = memPlotIn,
+                    maxSeqLen = maxSeqLen,
+                    allowFullResolutionRetry = allowFullResolutionRetry
+                )
+            }
+        }
+        val maintenanceEvents = CopyOnWriteArrayList<String>()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { SourceEngineV8MarkCache { markDir } },
+            v9AnalyzerProvider = { block -> block(gatedAnalyzer) },
+            v9BookMemoryStore = InMemoryV9BookMemoryStore(),
+            v9DecoupledPipelineEnabled = { true },
+            v8MaintenanceLifecycleListener = object : SourceEngineMaintenanceLifecycleListener {
+                override fun onMaintenanceActive() {
+                    maintenanceEvents.add("active")
+                }
+
+                override fun onMaintenanceIdle(reason: String) {
+                    maintenanceEvents.add("idle:$reason")
+                }
+            }
+        )
+        provider.updateReadingChapterFocus(routeId, collBook, chapterIndex = 2)
+        val prep = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.FOREGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prep)
+        withTimeout(10_000L) { gateEntered.await() }
+
+        // Clearing reading focus must leave the decoupled run active and FGS held.
+        provider.clearActiveReadingBookFocus(routeId, collBook)
+        assertTrue(provider.hasActiveV8ValidationForBook(routeId, collBook))
+        assertTrue("FGS lifecycle must be active while validation runs: $maintenanceEvents", maintenanceEvents.contains("active"))
+        assertFalse(
+            "Empty non-shelf duplicate route cache dir must not be created",
+            File(cacheDir, routeId).exists()
+        )
+
+        releaseGate.complete(Unit)
+        withTimeout(20_000L) {
+            while (provider.fullCatalogV8ProgressForBook(routeId, collBook)?.completed != true) {
+                delay(20L)
+            }
+        }
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, provider.fullCatalogV8ProgressForBook(routeId, collBook)?.phase)
+
+        // view-model-cancelled must remain silent without flipping to CANCELLED.
+        provider.cancelV8ValidationForBook(routeId, collBook, reason = "view-model-cancelled")
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, provider.fullCatalogV8ProgressForBook(routeId, collBook)?.phase)
+    }
+
+    @Test
+    fun p2CompletionDuringActiveP1DoesNotStartDuplicateInferenceWindows() = runBlocking {
+        val cacheDir = tempFolder.newFolder("p2_dedup_cache")
+        val markDir = tempFolder.newFolder("p2_dedup_marks")
+        val baseUrl = "https://p2-dedup.example"
+        val source = buildBookSource("防重入源", baseUrl)
+        val title = "防双跑长篇"
+        val author = "守门人"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 120)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        // Cache 119/120 so downloadJob runs and finishes quickly while P1 dynamic probe is still blocked in baseline!
+        for (idx in 0..118) {
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, chapters[idx], buildCleanBody(idx))
+        }
+        val baseResponses = buildBookResponses(baseUrl, title, author, chapters)
+        val lastChapterDownloaded = CompletableDeferred<Unit>()
+        val fetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                val resp = mapFetcher(baseResponses).fetch(request)
+                if (request.url == chapters[119].chapterUrl) {
+                    lastChapterDownloaded.complete(Unit)
+                }
+                return resp
+            }
+        }
+        val engine = LegadoSourceEngine(fetcher)
+        val p1Entered = CompletableDeferred<Unit>()
+        val releaseP1 = CompletableDeferred<Unit>()
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val ch0CacheCounts = CopyOnWriteArrayList<Int>()
+        val duplicateFingerprintedMarkers = CopyOnWriteArrayList<String>()
+        val realAnalyzer = buildKeywordV9Analyzer()
+        val gatedAnalyzer = object : V9ChapterAnalyzer {
+            override val thresholds = V9ModelThresholds()
+
+            override fun analyzeChapter(
+                prevTail: String?,
+                paragraphs: List<String>,
+                nextHead: String?,
+                memStyleIn: FloatArray,
+                memPlotIn: FloatArray,
+                maxSeqLen: Int,
+                allowFullResolutionRetry: Boolean
+            ): V9ChapterAnalysis {
+                val marker = paragraphs.firstOrNull().orEmpty().take(32)
+                if (marker.contains("第1章")) {
+                    ch0CacheCounts.add(markCache.summariesForBook(title, author).size)
+                }
+                if (markCache.summariesForBook(title, author).isNotEmpty()) {
+                    val saved = markCache.summariesForBook(title, author)
+                        .mapNotNull { markCache.load(it.identity) }
+                        .firstOrNull()
+                    val matchedChapter = chapters.firstOrNull { marker.contains("第${it.index + 1}章") }
+                    if (matchedChapter != null && saved?.inputFingerprintsByChapterIndex?.containsKey(matchedChapter.index) == true) {
+                        duplicateFingerprintedMarkers.add("${matchedChapter.index}:$marker")
+                    }
+                }
+                if (!p1Entered.isCompleted) p1Entered.complete(Unit)
+                runBlocking { releaseP1.await() }
+                return realAnalyzer.analyzeChapter(
+                    prevTail = prevTail,
+                    paragraphs = paragraphs,
+                    nextHead = nextHead,
+                    memStyleIn = memStyleIn,
+                    memPlotIn = memPlotIn,
+                    maxSeqLen = maxSeqLen,
+                    allowFullResolutionRetry = allowFullResolutionRetry
+                )
+            }
+        }
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            v9AnalyzerProvider = { block -> block(gatedAnalyzer) },
+            v9BookMemoryStore = InMemoryV9BookMemoryStore(),
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val prep = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.FOREGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prep)
+        withTimeout(15_000L) {
+            p1Entered.await()
+            lastChapterDownloaded.await()
+        }
+        // Let downloadJob finish while P1 is paused on first chapter.
+        delay(200L)
+        releaseP1.complete(Unit)
+        withTimeout(30_000L) {
+            while (provider.fullCatalogV8ProgressForBook(routeId, collBook)?.completed != true) {
+                delay(20L)
+            }
+        }
+        assertEquals(
+            "Chapter 0 must never be evaluated twice before markCache is written (no concurrent P2 dynamic probe): $ch0CacheCounts",
+            1,
+            ch0CacheCounts.count { it == 0 }
+        )
+        assertTrue(
+            "Already-fingerprinted chapters must not be re-evaluated by P2 sweep: $duplicateFingerprintedMarkers",
+            duplicateFingerprintedMarkers.isEmpty()
+        )
+        assertFalse(
+            "Empty non-shelf duplicate route cache dir must not be created",
+            File(cacheDir, routeId).exists()
+        )
+    }
+
+    @Test
+    fun incrementalSweepPersistsPerChunkSoCancellationKeepsCompletedChunkMarks() = runBlocking {
+        val cacheDir = tempFolder.newFolder("p2_chunk_persist_cache")
+        val markDir = tempFolder.newFolder("p2_chunk_persist_marks")
+        val baseUrl = "https://p2-chunk.example"
+        val source = buildBookSource("分块落盘源", baseUrl)
+        val title = "分块持久化长篇"
+        val author = "守夜人"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 40)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        chapters.forEach { ch ->
+            val body = if (ch.index == 10) buildSplicedBody(ch.index) else buildCleanBody(ch.index)
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, ch, body)
+        }
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val identity = SourceEngineV8MarkCache.Identity(
+            sourceBookKey = SourceEngineBookRoute.sourceBookKey(book),
+            sourceUrl = source.sourceUrl,
+            bookUrl = book.bookUrl,
+            bookName = title,
+            author = author,
+            catalogSize = chapters.size,
+            firstTitle = chapters.first().name,
+            lastTitle = chapters.last().name,
+            tailTitleDigest = "digest40"
+        )
+        val seedInputs = (0..4).map { idx ->
+            com.ldp.reader.sourceengine.content.v8.V8ChapterInput(idx, chapters[idx].name, buildCleanBody(idx))
+        }
+        val seedMarks = seedInputs.map { inp ->
+            V8ChapterMarkResult(
+                chapterIndex = inp.index,
+                chapterTitle = inp.title,
+                state = V8ChapterMarkState.NORMAL,
+                confidence = 0.99,
+                qualityType = null,
+                suggestionState = null,
+                action = null,
+                reasons = listOf("v9 branch=MAIN")
+            )
+        }
+        markCache.save(
+            identity = identity,
+            sourceLabel = "${source.sourceName}@${source.sourceUrl}",
+            marks = seedMarks,
+            contentDigest = "seed",
+            targetChapterIndexes = seedInputs.map { it.index },
+            inputFingerprintsByChapterIndex = SourceEngineV8ValidationDigest.computeInputFingerprints(seedInputs),
+            probeCompleted = true
+        )
+
+        val memStore = InMemoryV9BookMemoryStore()
+        val realAnalyzer = buildKeywordV9Analyzer()
+        val secondChunkEntered = CompletableDeferred<Unit>()
+        val cancelGate = CompletableDeferred<Unit>()
+        val validator = V9CognitiveChapterValidator(analyzer = realAnalyzer, memoryStore = memStore)
+        val engine = SourceEngineV9LocalInferenceEngine(
+            wrongChapterAnalysisEnabled = { true },
+            readCachedChapterText = { _, ch ->
+                val text = if (ch.index == 10) buildSplicedBody(ch.index) else buildCleanBody(ch.index)
+                text
+            },
+            runV9Validator = { req -> validator.validate(req) },
+            v9MemoryStoreProvider = { memStore },
+            v8MarkCacheProvider = { markCache },
+            inferenceSemaphore = Semaphore(1),
+            runV9CognitiveValidator = { req, snap, allowAuto ->
+                if (req.markableChapterIndexes?.any { it >= 21 } == true) {
+                    secondChunkEntered.complete(Unit)
+                    runBlocking { cancelGate.await() }
+                }
+                validator.validateCognitive(req, snap, allowAuto)
+            }
+        )
+        val job = async {
+            engine.inferFromLocalCache(
+                resolved = buildResolvedBook(source, book, chapters, routeId),
+                storyChapters = chapters,
+                cacheBookIds = listOf(shelfBookId),
+                cacheIdentity = identity,
+                sourceKey = "${source.sourceName}@${source.sourceUrl}",
+                memorySourceKey = SourceEngineBookRoute.sourceKey(book),
+                wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
+                downloadDone = AtomicBoolean(true),
+                allowIncrementalSweep = true
+            )
+        }
+        withTimeout(15_000L) { secondChunkEntered.await() }
+        job.cancel(CancellationException("simulated_timeout"))
+        cancelGate.complete(Unit)
+        runCatching { job.await() }
+
+        val savedAfterTimeout = markCache.load(identity)!!
+        assertEquals("P1 probeCompleted=true must survive timed-out P2 sweep", true, savedAfterTimeout.probeCompleted)
+        val ch10 = savedAfterTimeout.marks.firstOrNull { it.chapterIndex == 10 }
+        assertEquals("Chunk 1's detected WRONG mark (ch10) must already be persisted before timeout", V8ChapterMarkState.WRONG, ch10?.state)
+        assertTrue("Persisted marks must include chunk 1 (>=21 marks)", savedAfterTimeout.marks.size >= 21)
+    }
+
+    @Test
+    fun resumedPartialDynamicProbeMergesWithExistingMarksInsteadOfShrinking() = runBlocking {
+        val markDir = tempFolder.newFolder("dyn_merge_marks")
+        val baseUrl = "https://dyn-merge.example"
+        val source = buildBookSource("续跑合并源", baseUrl)
+        val title = "不缩水长篇"
+        val author = "墨客"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 120)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val identity = SourceEngineV8MarkCache.Identity(
+            sourceBookKey = SourceEngineBookRoute.sourceBookKey(book),
+            sourceUrl = source.sourceUrl,
+            bookUrl = book.bookUrl,
+            bookName = title,
+            author = author,
+            catalogSize = chapters.size,
+            firstTitle = chapters.first().name,
+            lastTitle = chapters.last().name,
+            tailTitleDigest = "digest120"
+        )
+        // Seed 30 existing marks in tail-end range with probeCompleted = false (simulating 元始法则 133 marks!).
+        val seedInputs = (20..49).map { idx ->
+            com.ldp.reader.sourceengine.content.v8.V8ChapterInput(idx, chapters[idx].name, buildCleanBody(idx))
+        }
+        val seedMarks = seedInputs.map { inp ->
+            V8ChapterMarkResult(
+                chapterIndex = inp.index,
+                chapterTitle = inp.title,
+                state = if (inp.index == 35) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                confidence = 0.99,
+                qualityType = null,
+                suggestionState = null,
+                action = null,
+                reasons = listOf("v9 branch=MAIN")
+            )
+        }
+        markCache.save(
+            identity = identity,
+            sourceLabel = "${source.sourceName}@${source.sourceUrl}",
+            marks = seedMarks,
+            contentDigest = "seed30",
+            targetChapterIndexes = seedInputs.map { it.index },
+            inputFingerprintsByChapterIndex = SourceEngineV8ValidationDigest.computeInputFingerprints(seedInputs),
+            probeCompleted = false
+        )
+
+        val memStore = InMemoryV9BookMemoryStore()
+        val validator = V9CognitiveChapterValidator(analyzer = buildKeywordV9Analyzer(), memoryStore = memStore)
+        val enabled = AtomicBoolean(true)
+        var probeWindows = 0
+        val engine = SourceEngineV9LocalInferenceEngine(
+            wrongChapterAnalysisEnabled = { enabled.get() },
+            readCachedChapterText = { _, ch -> buildCleanBody(ch.index) },
+            runV9Validator = { req -> validator.validate(req) },
+            v9MemoryStoreProvider = { memStore },
+            v8MarkCacheProvider = { markCache },
+            inferenceSemaphore = Semaphore(1),
+            runV9CognitiveValidator = { req, snap, allowAuto ->
+                val out = validator.validateCognitive(req, snap, allowAuto)
+                if (!req.markableChapterIndexes.isNullOrEmpty()) {
+                    probeWindows += 1
+                    if (probeWindows >= 2) enabled.set(false)
+                }
+                out
+            }
+        )
+        engine.inferFromLocalCache(
+            resolved = buildResolvedBook(source, book, chapters, routeId),
+            storyChapters = chapters,
+            cacheBookIds = listOf("shelf_merge"),
+            cacheIdentity = identity,
+            sourceKey = "${source.sourceName}@${source.sourceUrl}",
+            memorySourceKey = SourceEngineBookRoute.sourceKey(book),
+            wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
+            downloadDone = AtomicBoolean(true)
+        )
+
+        val merged = markCache.load(identity)!!
+        assertTrue("Expected at least 1 probe window to execute", probeWindows >= 1)
+        assertTrue(
+            "Partial resumed probe must merge with existing 30 marks rather than shrinking: size=${merged.marks.size}",
+            merged.marks.size > 30
+        )
+        assertEquals(V8ChapterMarkState.WRONG, merged.marks.firstOrNull { it.chapterIndex == 35 }?.state)
+    }
+
+    @Test
+    fun catalogGrowthMigratesSameSourceVerifiedMarksAndReEvaluatesShiftedDigest() = runBlocking {
+        val markDir = tempFolder.newFolder("migrate_growth_marks")
+        val baseUrl = "https://migrate-growth.example"
+        val source = buildBookSource("增章迁移源", baseUrl)
+        val title = "连载增章录"
+        val author = "行者"
+        val oldChapters = buildSourceChapters(source, baseUrl, title, author, count = 20)
+        val newChapters = buildSourceChapters(source, baseUrl, title, author, count = 22)
+        val book = oldChapters.first().book
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val oldIdentity = SourceEngineV8MarkCache.Identity(
+            sourceBookKey = SourceEngineBookRoute.sourceBookKey(book),
+            sourceUrl = source.sourceUrl,
+            bookUrl = book.bookUrl,
+            bookName = title,
+            author = author,
+            catalogSize = oldChapters.size,
+            firstTitle = oldChapters.first().name,
+            lastTitle = oldChapters.last().name,
+            tailTitleDigest = "old20"
+        )
+        val newIdentity = oldIdentity.copy(
+            catalogSize = newChapters.size,
+            lastTitle = newChapters.last().name,
+            tailTitleDigest = "new22"
+        )
+        val oldInputs = oldChapters.map { ch ->
+            com.ldp.reader.sourceengine.content.v8.V8ChapterInput(ch.index, ch.name, buildCleanBody(ch.index))
+        }
+        val oldMarks = oldInputs.map { inp ->
+            V8ChapterMarkResult(
+                chapterIndex = inp.index,
+                chapterTitle = inp.title,
+                state = if (inp.index == 15) V8ChapterMarkState.WRONG else V8ChapterMarkState.NORMAL,
+                confidence = 0.99,
+                qualityType = null,
+                suggestionState = null,
+                action = null,
+                reasons = listOf("v9 branch=MAIN")
+            )
+        }
+        markCache.save(
+            identity = oldIdentity,
+            sourceLabel = "${source.sourceName}@${source.sourceUrl}",
+            marks = oldMarks,
+            contentDigest = "oldDigest",
+            targetChapterIndexes = oldInputs.map { it.index },
+            inputFingerprintsByChapterIndex = SourceEngineV8ValidationDigest.computeInputFingerprints(oldInputs),
+            probeCompleted = true
+        )
+
+        val evaluatedIndexes = CopyOnWriteArrayList<Int>()
+        val memStore = InMemoryV9BookMemoryStore()
+        val validator = V9CognitiveChapterValidator(analyzer = buildKeywordV9Analyzer(), memoryStore = memStore)
+        val engine = SourceEngineV9LocalInferenceEngine(
+            wrongChapterAnalysisEnabled = { true },
+            readCachedChapterText = { _, ch ->
+                // Simulate ch15 text replaced (digest mismatch) + ch20..21 newly added (ch21 soup).
+                when (ch.index) {
+                    15 -> buildCleanBody(999)
+                    21 -> buildSplicedBody(21)
+                    else -> buildCleanBody(ch.index)
+                }
+            },
+            runV9Validator = { req -> validator.validate(req) },
+            v9MemoryStoreProvider = { memStore },
+            v8MarkCacheProvider = { markCache },
+            inferenceSemaphore = Semaphore(1),
+            runV9CognitiveValidator = { req, snap, allowAuto ->
+                req.markableChapterIndexes?.let { evaluatedIndexes.addAll(it) }
+                validator.validateCognitive(req, snap, allowAuto)
+            }
+        )
+        val summary = engine.inferFromLocalCache(
+            resolved = buildResolvedBook(source, book, newChapters, SourceEngineBookRoute.bookId(book)),
+            storyChapters = newChapters,
+            cacheBookIds = listOf("shelf_migrate"),
+            cacheIdentity = newIdentity,
+            sourceKey = "${source.sourceName}@${source.sourceUrl}",
+            memorySourceKey = SourceEngineBookRoute.sourceKey(book),
+            wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
+            downloadDone = AtomicBoolean(true)
+        )
+
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, summary.phase)
+        assertEquals(
+            "Only digest-changed ch15 and new ch20..21 should be evaluated: $evaluatedIndexes",
+            listOf(15, 20, 21),
+            evaluatedIndexes.distinct().sorted()
+        )
+        val migrated = markCache.load(newIdentity)!!
+        assertEquals(true, migrated.probeCompleted)
+        assertEquals(22, migrated.marks.size)
+        assertEquals(V8ChapterMarkState.NORMAL, migrated.marks.firstOrNull { it.chapterIndex == 15 }?.state)
+        assertEquals(V8ChapterMarkState.WRONG, migrated.marks.firstOrNull { it.chapterIndex == 21 }?.state)
+    }
 }

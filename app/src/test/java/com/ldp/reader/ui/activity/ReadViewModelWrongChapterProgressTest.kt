@@ -107,4 +107,29 @@ class ReadViewModelWrongChapterProgressTest {
         assertEquals(SourceEngineV8ScanPhase.RUNNING, current.phase)
         assertEquals(32, current.processed)
     }
+
+    @Test
+    fun `cancelled status is not retained when a new check status arrives`() {
+        val cancelled = ReadViewModel.V8AnalysisStatus.fromProgress(
+            trigger = "catalog-complete",
+            ready = null,
+            progress = SourceEngineV8ScanProgress(
+                phase = SourceEngineV8ScanPhase.CANCELLED,
+                processed = 0,
+                target = 127
+            )
+        )
+        val freshStatus = ReadViewModel.V8AnalysisStatus(
+            running = false,
+            trigger = "catalog-applied",
+            ready = true,
+            phase = null
+        )
+
+        val current = ReadViewModel.V8AnalysisStatus.retainFullCatalogOutcome(cancelled, freshStatus)
+
+        assertEquals(null, current.phase)
+        assertEquals("catalog-applied", current.trigger)
+        assertEquals(true, current.ready)
+    }
 }

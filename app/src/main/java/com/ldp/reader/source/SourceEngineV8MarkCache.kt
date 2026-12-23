@@ -33,6 +33,34 @@ internal class SourceEngineV8MarkCache(
         return cached.takeIf { entry -> entry.identity == identity }
     }
 
+    /**
+     * Finds the highest-coverage compatible cache entry for the exact same [Identity.sourceBookKey]
+     * (e.g. when a serialized novel adds chapters and changes catalogSize/lastTitle/tailTitleDigest).
+     * Callers MUST still verify per-chapter input digests before reusing any migrated mark.
+     */
+    fun loadLatestCompatibleSameSource(identity: Identity): CachedMarks? {
+        load(identity)?.let { return it }
+        val dir = rootDirectory()
+        if (!dir.isDirectory) return null
+        val candidates = dir.listFiles { file -> file.isFile && file.extension == "json" }
+            ?.mapNotNull { file -> readReplayHeader(file) }
+            ?.filter { header -> sameSourceCatalogCompatible(identity, header.identity) }
+            ?.sortedByDescending { header -> header.createdAtMs }
+            .orEmpty()
+        var best: CachedMarks? = null
+        for (header in candidates) {
+            val cached = readCacheFile(header.file) ?: continue
+            if (!sameSourceCatalogCompatible(identity, cached.identity)) continue
+            if (best == null ||
+                cached.marks.size > best.marks.size ||
+                (cached.marks.size == best.marks.size && cached.createdAtMs > best.createdAtMs)
+            ) {
+                best = cached
+            }
+        }
+        return best
+    }
+
     fun replayCandidates(identity: Identity): Iterable<CachedMarks> {
         val dir = rootDirectory()
         if (!dir.isDirectory) return emptyList()
@@ -288,6 +316,19 @@ internal class SourceEngineV8MarkCache(
                 marks = stableMarks.size
             )
         }.getOrNull()
+    }
+
+    private fun sameSourceCatalogCompatible(left: Identity, right: Identity): Boolean {
+        return left.sourceBookKey.isNotBlank() &&
+            left.sourceBookKey == right.sourceBookKey &&
+            right.catalogSize > 0 &&
+            normalizedIdentityPart(left.bookName) == normalizedIdentityPart(right.bookName) &&
+            (
+                normalizedIdentityPart(left.author).isBlank() ||
+                    normalizedIdentityPart(right.author).isBlank() ||
+                    normalizedIdentityPart(left.author) == normalizedIdentityPart(right.author)
+                ) &&
+            normalizedIdentityPart(left.firstTitle) == normalizedIdentityPart(right.firstTitle)
     }
 
     private fun catalogReplayCompatible(left: Identity, right: Identity): Boolean {

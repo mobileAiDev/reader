@@ -468,4 +468,79 @@ class SourceEngineV8ValidationTrackerTest {
         val done = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "百分比测试", "作者")
         assertEquals(100, done?.progressPercent)
     }
+
+    @Test
+    fun cancelBookWithoutMarkCancelledRemovesRunningProgressButPreservesCompleted() {
+        val tracker = SourceEngineV8ValidationTracker()
+        val runningKey = "https://silent-cancel.example\n/book/1"
+        val runningTrackerKey = "$runningKey\nshape\nscope=full-catalog"
+        val runningBook = SourceEngineV8ValidationTracker.ActiveBook(runningKey, "静默取消", "作者")
+        assertTrue(
+            tracker.start(
+                runningTrackerKey,
+                Job(),
+                runningBook,
+                SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 8, 100)
+            )
+        )
+
+        tracker.cancelBook(
+            sourceBookKeys = listOf(runningKey),
+            bookName = "静默取消",
+            author = "作者",
+            cause = CancellationException("replaced:catalog-complete"),
+            markCancelled = false
+        )
+        assertEquals(null, tracker.latestFullCatalogProgress(listOf(runningKey), "静默取消", "作者"))
+
+        val doneKey = "https://silent-done.example\n/book/2"
+        val doneTrackerKey = "$doneKey\nshape\nscope=full-catalog"
+        val doneBook = SourceEngineV8ValidationTracker.ActiveBook(doneKey, "已完成保留", "作者")
+        assertTrue(
+            tracker.start(
+                doneTrackerKey,
+                Job(),
+                doneBook,
+                SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, 0, 100)
+            )
+        )
+        tracker.updateFullCatalogProgress(
+            doneTrackerKey,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.COMPLETED, 100, 100, wrong = 2)
+        )
+        tracker.cancelBook(
+            sourceBookKeys = listOf(doneKey),
+            bookName = "已完成保留",
+            author = "作者",
+            cause = CancellationException("view-model-cleared"),
+            markCancelled = false
+        )
+        val preserved = tracker.latestFullCatalogProgress(listOf(doneKey), "已完成保留", "作者")
+        assertEquals(SourceEngineV8ScanPhase.COMPLETED, preserved?.phase)
+        assertEquals(2, preserved?.wrong)
+    }
+
+    @Test
+    fun startWithNullInitialProgressIgnoresCancelledAndStaysNull() {
+        val tracker = SourceEngineV8ValidationTracker()
+        val sourceBookKey = "https://null-init.example\n/book/1"
+        val key = "$sourceBookKey\nshape\nscope=full-catalog"
+        val activeBook = SourceEngineV8ValidationTracker.ActiveBook(sourceBookKey, "空初始化", "作者")
+        assertTrue(tracker.start(key, Job(), activeBook, initialFullCatalogProgress = null))
+
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.CANCELLED, processed = 0, target = 20)
+        )
+        assertEquals(null, tracker.latestFullCatalogProgress(listOf(sourceBookKey), "空初始化", "作者"))
+
+        tracker.updateFullCatalogProgress(
+            key,
+            SourceEngineV8ScanProgress(SourceEngineV8ScanPhase.RUNNING, processed = 1, target = 20)
+        )
+        val running = tracker.latestFullCatalogProgress(listOf(sourceBookKey), "空初始化", "作者")
+        assertEquals(SourceEngineV8ScanPhase.RUNNING, running?.phase)
+        assertEquals(1, running?.processed)
+        assertEquals(20, running?.target)
+    }
 }

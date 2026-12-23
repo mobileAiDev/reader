@@ -51,7 +51,13 @@ internal class SourceEngineV8ValidationTracker {
         expectedJob: Job? = null
     ) {
         if (expectedJob != null && jobsByKey[key] !== expectedJob) return
-        val previous = fullCatalogProgressByKey[key] ?: return
+        val previous = fullCatalogProgressByKey[key]
+        if (previous == null) {
+            val activeBook = activeBooksByKey[key] ?: return
+            if (progress.phase == SourceEngineV8ScanPhase.CANCELLED) return
+            fullCatalogProgressByKey[key] = FullCatalogProgressRecord(activeBook, progress)
+            return
+        }
         val resolvedWrong = when {
             progress.completed -> progress.wrong
             progress.running && progress.processed >= previous.progress.processed -> progress.wrong
@@ -129,11 +135,20 @@ internal class SourceEngineV8ValidationTracker {
     }
 
     @Synchronized
+    fun clearRunningFullCatalogProgress(key: String, expectedJob: Job? = null) {
+        if (expectedJob != null && jobsByKey[key] !== expectedJob) return
+        if (fullCatalogProgressByKey[key]?.progress?.running == true) {
+            fullCatalogProgressByKey.remove(key)
+        }
+    }
+
+    @Synchronized
     fun cancelBook(
         sourceBookKeys: Collection<String>,
         bookName: String?,
         author: String?,
-        cause: CancellationException
+        cause: CancellationException,
+        markCancelled: Boolean = true
     ): Int {
         val matchingKeys = jobsByKey.keys.filter { key ->
             matchesBook(activeBooksByKey[key], sourceBookKeys, bookName, author)
@@ -142,9 +157,13 @@ internal class SourceEngineV8ValidationTracker {
             jobsByKey[key]?.cancel(cause)
             fullCatalogProgressByKey[key]?.let { record ->
                 if (record.progress.running) {
-                    fullCatalogProgressByKey[key] = record.copy(
-                        progress = record.progress.copy(phase = SourceEngineV8ScanPhase.CANCELLED)
-                    )
+                    if (markCancelled) {
+                        fullCatalogProgressByKey[key] = record.copy(
+                            progress = record.progress.copy(phase = SourceEngineV8ScanPhase.CANCELLED)
+                        )
+                    } else {
+                        fullCatalogProgressByKey.remove(key)
+                    }
                 }
             }
             activeKeys.remove(key)

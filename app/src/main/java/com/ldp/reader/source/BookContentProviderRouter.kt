@@ -229,6 +229,21 @@ object BookContentProviderRouter {
         sourceEngineProvider.updateReadingChapterFocus(routeBookId, collBookBean, chapterIndex)
     }
 
+    fun clearActiveReadingBookFocus(
+        bookId: String?,
+        collBookBean: CollBookBean?
+    ) {
+        if (!SourceEngineSwitch.isEnabled()) return
+        if (collBookBean == null && bookId.isNullOrBlank()) return
+        val routeBookId = if (collBookBean == null) {
+            routeBookIdFor(bookId)
+        } else {
+            routeBookIdFor(bookId, collBookBean)
+        }
+        if (!SourceEngineBookRoute.isBookId(routeBookId)) return
+        sourceEngineProvider.clearActiveReadingBookFocus(routeBookId, collBookBean)
+    }
+
     fun notifyLocalChapterCached(
         bookId: String?,
         collBookBean: CollBookBean?,

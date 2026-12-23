@@ -88,9 +88,8 @@ class ReadViewModel : ViewModel() {
             ): V8AnalysisStatus {
                 val previousIsTerminal = when (previous?.phase) {
                     SourceEngineV8ScanPhase.COMPLETED,
-                    SourceEngineV8ScanPhase.CACHE_HIT,
-                    SourceEngineV8ScanPhase.FAILED,
-                    SourceEngineV8ScanPhase.CANCELLED -> true
+                    SourceEngineV8ScanPhase.CACHE_HIT -> true
+                    SourceEngineV8ScanPhase.FAILED -> !candidate.running
                     else -> false
                 }
                 return previous.takeIf { previousIsTerminal && candidate.phase == null } ?: candidate
@@ -659,6 +658,11 @@ class ReadViewModel : ViewModel() {
         cancelPrefetchLoads()
         refreshChapterJob?.cancel()
         BookContentProviderRouter.cancelV8ValidationForBook(bookId, collBookBean, reason = "whole-book-source-switch")
+        _v8AnalysisStatus.value = V8AnalysisStatus(
+            running = false,
+            trigger = "whole-book-source-switch",
+            phase = null
+        )
         viewModelScope.launch {
             try {
                 val effectiveBookId = if (SourceEngineBookRoute.isBookId(bookId) || bookId.isNullOrBlank()) {
@@ -835,14 +839,6 @@ class ReadViewModel : ViewModel() {
                 publishFullCatalogV8Progress(bookId, collBookBean, reason, ready)
                 waitForFullCatalogV8Validation(bookId, collBookBean, reason, ready, startedAt)
             } catch (error: CancellationException) {
-                if (wrongChapterScanGeneration.isCurrent(generation)) {
-                    BookContentProviderRouter.cancelV8ValidationForBook(
-                        bookId,
-                        collBookBean,
-                        reason = "view-model-cancelled"
-                    )
-                    publishFullCatalogV8Progress(bookId, collBookBean, reason, ready)
-                }
                 throw error
             } catch (error: Throwable) {
                 LogUtils.e(error)
@@ -1003,7 +999,7 @@ class ReadViewModel : ViewModel() {
         )
         v8RefreshJob = viewModelScope.launch {
             val startedAt = System.currentTimeMillis()
-            publishV8AnalysisStatus(V8AnalysisStatus(running = true, trigger = reason))
+            publishFullCatalogV8Progress(bookId, collBookBean, reason, null)
             var ready: Boolean? = null
             try {
                 ready = BookContentProviderRouter.prepareBookContentTier(
@@ -1017,25 +1013,13 @@ class ReadViewModel : ViewModel() {
                 )
                 waitForBackgroundV8Validation(bookId, collBookBean, reason, ready, startedAt)
             } catch (error: CancellationException) {
-                if (wrongChapterScanGeneration.isCurrent(generation)) {
-                    BookContentProviderRouter.cancelV8ValidationForBook(
-                        bookId,
-                        collBookBean,
-                        reason = "view-model-cancelled"
-                    )
-                    publishV8AnalysisStatus(
-                        V8AnalysisStatus(running = false, trigger = reason, ready = null)
-                    )
-                }
                 throw error
             } catch (error: Throwable) {
                 LogUtils.e(error)
                 ready = false
             } finally {
                 if (ready != null && wrongChapterScanGeneration.isCurrent(generation)) {
-                    publishV8AnalysisStatus(
-                        V8AnalysisStatus(running = false, trigger = reason, ready = ready)
-                    )
+                    publishFullCatalogV8Progress(bookId, collBookBean, reason, ready)
                 }
             }
             AiBridgeTrace.state(
@@ -1071,9 +1055,7 @@ class ReadViewModel : ViewModel() {
                     )
                 )
             }
-            publishV8AnalysisStatus(
-                V8AnalysisStatus(running = true, trigger = trigger, ready = ready)
-            )
+            publishFullCatalogV8Progress(bookId, collBookBean, trigger, ready)
             delay(V8_ANALYSIS_ACTIVE_POLL_MS)
         }
         if (reportedWait) {
@@ -1102,11 +1084,7 @@ class ReadViewModel : ViewModel() {
         wrongChapterScanGeneration.invalidate()
         v8RefreshJob?.cancel()
         activeV8Book?.let { book ->
-            BookContentProviderRouter.cancelV8ValidationForBook(
-                activeV8BookId,
-                book,
-                reason = "view-model-cleared"
-            )
+            BookContentProviderRouter.clearActiveReadingBookFocus(activeV8BookId, book)
         }
         activeV8Book = null
         activeV8BookId = null
@@ -1116,17 +1094,10 @@ class ReadViewModel : ViewModel() {
     private fun replaceV8AnalysisWork(
         bookId: String?,
         collBookBean: CollBookBean,
-        reason: String
+        @Suppress("UNUSED_PARAMETER") reason: String
     ): Long {
         val generation = wrongChapterScanGeneration.next()
         v8RefreshJob?.cancel()
-        activeV8Book?.let { previousBook ->
-            BookContentProviderRouter.cancelV8ValidationForBook(
-                activeV8BookId,
-                previousBook,
-                reason = "replaced:$reason"
-            )
-        }
         activeV8BookId = bookId
         activeV8Book = collBookBean
         return generation

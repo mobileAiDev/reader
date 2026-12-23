@@ -23,12 +23,149 @@ import com.ldp.reader.sourceengine.content.v9.V9ParagraphDiagnostic
 import com.ldp.reader.sourceengine.content.v9.V9ProbeWindow
 import com.ldp.reader.sourceengine.model.SourceChapter
 import com.ldp.reader.utils.MD5Utils
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+
+/**
+ * Single-permit priority gate shared between foreground reading books and low-priority background
+ * maintenance sweeps so an active reader book always acquires the next ONNX slot ahead of queued
+ * maintenance chapters without relying on internal coroutines APIs or leaking permits on cancel.
+ */
+internal class V9InferencePriorityGate {
+    private class Waiter(
+        val cont: CancellableContinuation<Unit>,
+        var granted: Boolean = false,
+        var cancelled: Boolean = false
+    )
+
+    private val lock = Any()
+    private var permitHeld = false
+    private val highQueue = ArrayDeque<Waiter>()
+    private val lowQueue = ArrayDeque<Waiter>()
+
+    suspend fun <T> withPermit(highPriority: Boolean, block: suspend () -> T): T {
+        acquire(highPriority)
+        try {
+            return block()
+        } finally {
+            release()
+        }
+    }
+
+    private suspend fun acquire(highPriority: Boolean) {
+        coroutineContext.ensureActive()
+        val fastAcquired = synchronized(lock) {
+            if (!permitHeld) {
+                permitHeld = true
+                true
+            } else {
+                false
+            }
+        }
+        if (fastAcquired) return
+
+        var waiterRef: Waiter? = null
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val waiter = Waiter(cont)
+                waiterRef = waiter
+                val acquiredNow = synchronized(lock) {
+                    if (!permitHeld) {
+                        permitHeld = true
+                        waiter.granted = true
+                        true
+                    } else {
+                        if (highPriority) highQueue.addLast(waiter) else lowQueue.addLast(waiter)
+                        false
+                    }
+                }
+                cont.invokeOnCancellation {
+                    val shouldRelease = synchronized(lock) {
+                        waiter.cancelled = true
+                        if (waiter.granted) {
+                            waiter.granted = false
+                            true
+                        } else {
+                            highQueue.remove(waiter)
+                            lowQueue.remove(waiter)
+                            false
+                        }
+                    }
+                    if (shouldRelease) release()
+                }
+                if (acquiredNow) {
+                    cont.resume(Unit)
+                }
+            }
+        } catch (err: Throwable) {
+            val waiter = waiterRef
+            if (waiter != null) {
+                val shouldRelease = synchronized(lock) {
+                    waiter.cancelled = true
+                    if (waiter.granted) {
+                        waiter.granted = false
+                        true
+                    } else {
+                        highQueue.remove(waiter)
+                        lowQueue.remove(waiter)
+                        false
+                    }
+                }
+                if (shouldRelease) release()
+            }
+            throw err
+        }
+    }
+
+    private fun release() {
+        while (true) {
+            val next = synchronized(lock) {
+                val candidate = pollNextLocked()
+                if (candidate == null) {
+                    permitHeld = false
+                    null
+                } else {
+                    candidate.granted = true
+                    candidate
+                }
+            } ?: return
+            val resumed = runCatching {
+                next.cont.resume(Unit)
+                true
+            }.getOrDefault(false)
+            if (resumed) return
+            val retry = synchronized(lock) {
+                if (next.granted) {
+                    next.granted = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!retry) return
+        }
+    }
+
+    private fun pollNextLocked(): Waiter? {
+        while (highQueue.isNotEmpty()) {
+            val waiter = highQueue.removeFirst()
+            if (!waiter.cancelled && waiter.cont.isActive) return waiter
+        }
+        while (lowQueue.isNotEmpty()) {
+            val waiter = lowQueue.removeFirst()
+            if (!waiter.cancelled && waiter.cont.isActive) return waiter
+        }
+        return null
+    }
+}
 
 /**
  * System 2 of the decoupled chapter guard pipeline: 100% network-free local-cache V9 inference
@@ -45,8 +182,17 @@ internal class SourceEngineV9LocalInferenceEngine(
     private val runV9CognitiveValidator: (
         (V8SourceRunRequest, V9BookMemorySnapshot?, Boolean?) -> V9CognitiveRunResult
     )? = null,
-    private val dynamicProbeConfig: V9DynamicProbeConfig = V9DynamicProbeConfig()
+    private val dynamicProbeConfig: V9DynamicProbeConfig = V9DynamicProbeConfig(),
+    private val inferenceGate: V9InferencePriorityGate? = null
 ) {
+    private suspend fun <T> withInferencePermit(highPriority: Boolean, block: suspend () -> T): T {
+        val gate = inferenceGate
+        return if (gate != null) {
+            gate.withPermit(highPriority = highPriority, block = block)
+        } else {
+            inferenceSemaphore.withPermit { block() }
+        }
+    }
     data class InferenceSummary(
         val phase: SourceEngineV8ScanPhase,
         val marks: List<V8ChapterMarkResult>,
@@ -77,7 +223,8 @@ internal class SourceEngineV9LocalInferenceEngine(
         requestPriorityDownload: (Collection<Int>) -> Unit = {},
         failedDownloadPositionsProvider: () -> Set<Int> = { emptySet() },
         onDiagnosticsUpdated: (Map<Int, V9ParagraphDiagnostic>) -> Unit = {},
-        allowIncrementalSweep: Boolean = false
+        allowIncrementalSweep: Boolean = false,
+        isHighPriorityProvider: () -> Boolean = { false }
     ): InferenceSummary {
         if (!wrongChapterAnalysisEnabled()) {
             return InferenceSummary(
@@ -111,11 +258,41 @@ internal class SourceEngineV9LocalInferenceEngine(
         val allTargetSet = orderedTargetIndexes.toSet()
         val targetCount = orderedTargetIndexes.size
 
-        val existingCached = v8MarkCacheProvider().load(cacheIdentity)
+        val exactCached = v8MarkCacheProvider().load(cacheIdentity)
         val marksByIndex = LinkedHashMap<Int, V8ChapterMarkResult>(targetCount)
         val processedIndexes = LinkedHashSet<Int>(targetCount)
         val cumulativeFingerprints = LinkedHashMap<Int, SourceEngineV8MarkCache.InputFingerprint>(targetCount)
         val cumulativeLengths = LinkedHashMap<Int, Int>(targetCount)
+
+        fun cachedTextAt(pos: Int): String? {
+            val chapter = storyChapters.getOrNull(pos) ?: return null
+            return readCachedChapterText(cacheBookIds, chapter)?.takeIf { it.isNotBlank() }
+        }
+
+        val migratedFromSameSource = if (exactCached == null && !allowIncrementalSweep) {
+            migrateSameSourceMarks(
+                rawMigrated = v8MarkCacheProvider().loadLatestCompatibleSameSource(cacheIdentity),
+                cacheIdentity = cacheIdentity,
+                storyChapters = storyChapters,
+                cachedTextAt = ::cachedTextAt
+            )
+        } else {
+            null
+        }
+        val existingCached = exactCached ?: migratedFromSameSource
+        val migratedCompleted = migratedFromSameSource != null && migratedFromSameSource.probeCompleted == true
+        if (migratedFromSameSource != null) {
+            AiBridgeTrace.event(
+                "source_v9_local_marks_migrated_same_source",
+                resolved.detail.name,
+                AiBridgeTrace.fields(
+                    "source" to sourceKey,
+                    "inherited" to migratedFromSameSource.marks.size,
+                    "probeCompleted" to (migratedFromSameSource.probeCompleted == true),
+                    "total" to targetCount
+                )
+            )
+        }
 
         if (existingCached != null) {
             existingCached.marks.forEach { mark ->
@@ -140,13 +317,34 @@ internal class SourceEngineV9LocalInferenceEngine(
             author = resolved.detail.author
         )
 
-        fun cachedTextAt(pos: Int): String? {
-            val chapter = storyChapters.getOrNull(pos) ?: return null
-            return readCachedChapterText(cacheBookIds, chapter)?.takeIf { it.isNotBlank() }
-        }
-
         val cognitiveRunner = runV9CognitiveValidator
-        if (allowIncrementalSweep && existingCached != null) {
+        if (allowIncrementalSweep && exactCached == null) {
+            AiBridgeTrace.event(
+                "source_v9_local_incremental_skipped_no_cache",
+                resolved.detail.name,
+                AiBridgeTrace.fields(
+                    "source" to sourceKey,
+                    "total" to targetCount
+                )
+            )
+            return InferenceSummary(
+                phase = SourceEngineV8ScanPhase.CANCELLED,
+                marks = emptyList(),
+                processedCount = 0,
+                targetCount = targetCount,
+                wrongCount = 0
+            )
+        }
+        val hasDirtyEvaluatedOnDisk = !allowIncrementalSweep && exactCached != null &&
+            storyChapters.indices.any { pos ->
+                val ch = storyChapters[pos]
+                val prevFp = exactCached.inputFingerprintsByChapterIndex[ch.index] ?: return@any false
+                val text = cachedTextAt(pos) ?: return@any false
+                val input = V8ChapterInput(index = ch.index, title = ch.name, content = text)
+                val curDigest = SourceEngineV8ValidationDigest.computeInputFingerprints(listOf(input))[ch.index]?.inputDigest
+                curDigest != prevFp.inputDigest
+            }
+        if ((allowIncrementalSweep || hasDirtyEvaluatedOnDisk || migratedCompleted) && existingCached != null) {
             return inferIncrementalFromLocalCache(
                 resolved = resolved,
                 storyChapters = storyChapters,
@@ -162,7 +360,9 @@ internal class SourceEngineV9LocalInferenceEngine(
                 onDiagnosticsUpdated = onDiagnosticsUpdated,
                 onProgress = onProgress,
                 onQualitySummary = onQualitySummary,
-                diagnosticSink = diagnosticSink
+                diagnosticSink = diagnosticSink,
+                includeNewlyCachedChapters = allowIncrementalSweep || migratedCompleted,
+                isHighPriorityProvider = isHighPriorityProvider
             )
         }
 
@@ -243,7 +443,9 @@ internal class SourceEngineV9LocalInferenceEngine(
                 onDiagnosticsUpdated = onDiagnosticsUpdated,
                 onProgress = onProgress,
                 onQualitySummary = onQualitySummary,
-                diagnosticSink = diagnosticSink
+                diagnosticSink = diagnosticSink,
+                isHighPriorityProvider = isHighPriorityProvider,
+                existingCached = existingCached
             )
         }
 
@@ -439,7 +641,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                 diagnosticSink = diagnosticSink,
                 memorySourceKey = memorySourceKey
             )
-            val (result, windowDiagnostics) = inferenceSemaphore.withPermit {
+            val (result, windowDiagnostics) = withInferencePermit(isHighPriorityProvider()) {
                 coroutineContext.ensureActive()
                 if (cognitiveRunner != null) {
                     val overrideSnapshot = if (isColdChunk && resetWarmSnapshotForShortRescan) {
@@ -626,7 +828,9 @@ internal class SourceEngineV9LocalInferenceEngine(
         onDiagnosticsUpdated: (Map<Int, V9ParagraphDiagnostic>) -> Unit,
         onProgress: (SourceEngineV8ScanProgress) -> Unit,
         onQualitySummary: (marks: List<V8ChapterMarkResult>, firstBadIndex: Int?) -> Unit,
-        diagnosticSink: V8DiagnosticSink
+        diagnosticSink: V8DiagnosticSink,
+        isHighPriorityProvider: () -> Boolean = { false },
+        existingCached: SourceEngineV8MarkCache.CachedMarks? = null
     ): InferenceSummary {
         val targetCount = orderedTargetIndexes.size
         val descriptors = storyChapters.mapIndexed { pos, ch ->
@@ -650,6 +854,26 @@ internal class SourceEngineV9LocalInferenceEngine(
         val cumulativeFingerprints = LinkedHashMap<Int, SourceEngineV8MarkCache.InputFingerprint>()
         val cumulativeLengths = LinkedHashMap<Int, Int>()
         val positionByChapterIndex = storyChapters.mapIndexed { pos, ch -> ch.index to pos }.toMap()
+        // Seed prior marks/fingerprints so a resumed partial dynamic probe never shrinks existing cache coverage.
+        if (existingCached != null) {
+            val allTargetSet = orderedTargetIndexes.toSet()
+            existingCached.marks.forEach { mark ->
+                if (mark.chapterIndex in allTargetSet) {
+                    marksByIndex[mark.chapterIndex] = mark
+                }
+            }
+            existingCached.targetChapterIndexes.forEach { idx ->
+                if (idx in allTargetSet) {
+                    processedIndexes.add(idx)
+                }
+            }
+            existingCached.inputFingerprintsByChapterIndex.forEach { (idx, fp) ->
+                if (idx in allTargetSet) {
+                    cumulativeFingerprints[idx] = fp
+                    cumulativeLengths[idx] = fp.normalizedLength
+                }
+            }
+        }
 
         suspend fun waitForPositions(requiredPositions: List<Int>): Boolean {
             if (requiredPositions.isEmpty()) return true
@@ -731,6 +955,7 @@ internal class SourceEngineV9LocalInferenceEngine(
         var cleanBaselineSnapshot: V9BookMemorySnapshot? = null
         var evolvingSnapshot: V9BookMemorySnapshot? = null
         var windowCount = 0
+        var exitedIncompleteDownload = false
         while (true) {
             coroutineContext.ensureActive()
             if (!wrongChapterAnalysisEnabled()) {
@@ -759,24 +984,28 @@ internal class SourceEngineV9LocalInferenceEngine(
 
             val requiredBatch = nextWindows.flatMapTo(LinkedHashSet()) { it.allRequiredPositions }.toList()
             if (!waitForPositions(requiredBatch)) {
-                onProgress(
-                    SourceEngineV8ScanProgress(
-                        phase = SourceEngineV8ScanPhase.CANCELLED,
-                        processed = processedIndexes.size.coerceAtMost(targetCount),
-                        target = targetCount,
-                        wrong = marksByIndex.values.count { it.state.isBadForTail }
+                if (!wrongChapterAnalysisEnabled()) {
+                    onProgress(
+                        SourceEngineV8ScanProgress(
+                            phase = SourceEngineV8ScanPhase.CANCELLED,
+                            processed = processedIndexes.size.coerceAtMost(targetCount),
+                            target = targetCount,
+                            wrong = marksByIndex.values.count { it.state.isBadForTail }
+                        )
                     )
-                )
-                return InferenceSummary(
-                    phase = SourceEngineV8ScanPhase.CANCELLED,
-                    marks = orderedTargetIndexes.mapNotNull { marksByIndex[it] },
-                    processedCount = processedIndexes.size,
-                    targetCount = targetCount,
-                    wrongCount = marksByIndex.values.count { it.state.isBadForTail },
-                    diagnosticsByChapterIndex = diagnosticsByIndex,
-                    dynamicProbeUsed = true,
-                    evaluatedChapterCount = planner.buildSummary().evaluatedChapterCount
-                )
+                    return InferenceSummary(
+                        phase = SourceEngineV8ScanPhase.CANCELLED,
+                        marks = orderedTargetIndexes.mapNotNull { marksByIndex[it] },
+                        processedCount = processedIndexes.size,
+                        targetCount = targetCount,
+                        wrongCount = marksByIndex.values.count { it.state.isBadForTail },
+                        diagnosticsByChapterIndex = diagnosticsByIndex,
+                        dynamicProbeUsed = true,
+                        evaluatedChapterCount = planner.buildSummary().evaluatedChapterCount
+                    )
+                }
+                exitedIncompleteDownload = true
+                break
             }
 
             for (window in nextWindows) {
@@ -803,7 +1032,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                         diagnosticSink = diagnosticSink,
                         memorySourceKey = memorySourceKey
                     )
-                    val baselineResult = inferenceSemaphore.withPermit {
+                    val baselineResult = withInferencePermit(isHighPriorityProvider()) {
                         coroutineContext.ensureActive()
                         cognitiveRunner(
                             baselineRequest,
@@ -894,7 +1123,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                 } else {
                     cleanBaselineSnapshot ?: currentEvolving
                 }
-                val probeOut = inferenceSemaphore.withPermit {
+                val probeOut = withInferencePermit(isHighPriorityProvider()) {
                     coroutineContext.ensureActive()
                     cognitiveRunner(request, snapshotForProbe, false)
                 }
@@ -990,6 +1219,19 @@ internal class SourceEngineV9LocalInferenceEngine(
         val finalMarks = orderedTargetIndexes.mapNotNull { marksByIndex[it] }
         val hasDecisiveFinal = finalMarks.any { it.state != V8ChapterMarkState.INCONCLUSIVE }
         if (!hasDecisiveFinal) {
+            if (exitedIncompleteDownload) {
+                return InferenceSummary(
+                    phase = SourceEngineV8ScanPhase.CANCELLED,
+                    marks = finalMarks,
+                    processedCount = processedIndexes.size,
+                    targetCount = targetCount,
+                    wrongCount = 0,
+                    earlyStoppedHealthy = false,
+                    diagnosticsByChapterIndex = diagnosticsByIndex,
+                    dynamicProbeUsed = true,
+                    evaluatedChapterCount = probeSummary.evaluatedChapterCount
+                )
+            }
             onProgress(
                 SourceEngineV8ScanProgress(
                     phase = SourceEngineV8ScanPhase.FAILED,
@@ -1024,7 +1266,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                 contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
                 targetChapterIndexes = processedIndexes.sorted(),
                 inputFingerprintsByChapterIndex = cumulativeFingerprints,
-                probeCompleted = true
+                probeCompleted = !exitedIncompleteDownload
             )
         }
         val firstBadIndex = probeSummary.firstBadPosition
@@ -1089,7 +1331,9 @@ internal class SourceEngineV9LocalInferenceEngine(
         onDiagnosticsUpdated: (Map<Int, V9ParagraphDiagnostic>) -> Unit,
         onProgress: (SourceEngineV8ScanProgress) -> Unit,
         onQualitySummary: (marks: List<V8ChapterMarkResult>, firstBadIndex: Int?) -> Unit,
-        diagnosticSink: V8DiagnosticSink
+        diagnosticSink: V8DiagnosticSink,
+        includeNewlyCachedChapters: Boolean = true,
+        isHighPriorityProvider: () -> Boolean = { false }
     ): InferenceSummary {
         val targetCount = orderedTargetIndexes.size
         val allTargetSet = orderedTargetIndexes.toSet()
@@ -1118,7 +1362,9 @@ internal class SourceEngineV9LocalInferenceEngine(
             cachedTextsByPos[pos] = text
             val prevFp = cumulativeFingerprints[ch.index]
             if (prevFp == null) {
-                dirtyPositions.add(pos)
+                if (includeNewlyCachedChapters) {
+                    dirtyPositions.add(pos)
+                }
             } else {
                 val input = V8ChapterInput(index = ch.index, title = ch.name, content = text)
                 val curDigest = SourceEngineV8ValidationDigest.computeInputFingerprints(listOf(input))[ch.index]?.inputDigest
@@ -1130,6 +1376,20 @@ internal class SourceEngineV9LocalInferenceEngine(
         if (dirtyPositions.isEmpty()) {
             val cachedMarks = orderedTargetIndexes.mapNotNull { marksByIndex[it] }
             val wrongCount = cachedMarks.count { it.state.isBadForTail }
+            if (v8MarkCacheProvider().load(cacheIdentity) == null && cachedMarks.any { it.state != V8ChapterMarkState.INCONCLUSIVE }) {
+                val cacheableMigrated = SourceEngineV8MarkCachePolicy.cacheableMarks(cachedMarks, cumulativeLengths)
+                if (cacheableMigrated.isNotEmpty()) {
+                    v8MarkCacheProvider().save(
+                        identity = cacheIdentity,
+                        sourceLabel = sourceKey,
+                        marks = cachedMarks,
+                        contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
+                        targetChapterIndexes = processedIndexes.sorted(),
+                        inputFingerprintsByChapterIndex = cumulativeFingerprints,
+                        probeCompleted = false
+                    )
+                }
+            }
             onMarksUpdated(cachedMarks, processedIndexes.toSet())
             return InferenceSummary(
                 phase = SourceEngineV8ScanPhase.CACHE_HIT,
@@ -1167,7 +1427,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                 diagnosticSink = diagnosticSink,
                 memorySourceKey = memorySourceKey
             )
-            val baseOut = inferenceSemaphore.withPermit {
+            val baseOut = withInferencePermit(isHighPriorityProvider()) {
                 coroutineContext.ensureActive()
                 cognitiveRunner(baseReq, V9BookMemorySnapshot.empty(), false)
             }
@@ -1247,7 +1507,8 @@ internal class SourceEngineV9LocalInferenceEngine(
                 diagnosticSink = diagnosticSink,
                 memorySourceKey = memorySourceKey
             )
-            val (result, windowDiagnostics) = inferenceSemaphore.withPermit {
+            val snapBeforeChunk = currentSnapshot?.confirmedChapterCount ?: 0
+            val (result, windowDiagnostics) = withInferencePermit(isHighPriorityProvider()) {
                 coroutineContext.ensureActive()
                 if (cognitiveRunner != null) {
                     val snapIn = currentSnapshot ?: V9BookMemorySnapshot.empty()
@@ -1276,6 +1537,35 @@ internal class SourceEngineV9LocalInferenceEngine(
                 cumulativeLengths[input.index] = input.content.length
             }
             updatedCount += markableInputs.size
+            // Persist incremental P2 progress after every chunk so an epoch timeout never discards evaluated marks.
+            currentSnapshot?.takeIf { it.confirmedChapterCount > snapBeforeChunk }?.let { snapToSave ->
+                runCatching { v9MemoryStoreProvider()?.save(memoryKey, snapToSave) }
+            }
+            val chunkMarks = orderedTargetIndexes.mapNotNull { marksByIndex[it] }
+            if (chunkMarks.any { it.state != V8ChapterMarkState.INCONCLUSIVE }) {
+                onMarksUpdated(chunkMarks, processedIndexes.toSet())
+                val cacheableChunk = SourceEngineV8MarkCachePolicy.cacheableMarks(chunkMarks, cumulativeLengths)
+                if (cacheableChunk.isNotEmpty()) {
+                    v8MarkCacheProvider().save(
+                        identity = cacheIdentity,
+                        sourceLabel = sourceKey,
+                        marks = chunkMarks,
+                        contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
+                        targetChapterIndexes = processedIndexes.sorted(),
+                        inputFingerprintsByChapterIndex = cumulativeFingerprints,
+                        probeCompleted = existingCached.probeCompleted ?: false
+                    )
+                }
+                onProgress(
+                    SourceEngineV8ScanProgress(
+                        phase = SourceEngineV8ScanPhase.RUNNING,
+                        processed = processedIndexes.size.coerceAtMost(targetCount),
+                        target = targetCount,
+                        wrong = chunkMarks.count { it.state.isBadForTail },
+                        progressPercent = runningPercent(processedIndexes.size, targetCount)
+                    )
+                )
+            }
         }
 
         currentSnapshot?.takeIf { it.confirmedChapterCount > 0 }?.let { finalSnap ->
@@ -1293,7 +1583,7 @@ internal class SourceEngineV9LocalInferenceEngine(
                     contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
                     targetChapterIndexes = processedIndexes.sorted(),
                     inputFingerprintsByChapterIndex = cumulativeFingerprints,
-                    probeCompleted = true
+                    probeCompleted = if (includeNewlyCachedChapters) true else (existingCached.probeCompleted ?: false)
                 )
             }
         }
@@ -1329,6 +1619,43 @@ internal class SourceEngineV9LocalInferenceEngine(
             diagnosticsByChapterIndex = diagnosticsByIndex,
             dynamicProbeUsed = existingCached.probeCompleted == true,
             evaluatedChapterCount = updatedCount
+        )
+    }
+
+    private fun migrateSameSourceMarks(
+        rawMigrated: SourceEngineV8MarkCache.CachedMarks?,
+        cacheIdentity: SourceEngineV8MarkCache.Identity,
+        storyChapters: List<SourceChapter>,
+        cachedTextAt: (Int) -> String?
+    ): SourceEngineV8MarkCache.CachedMarks? {
+        if (rawMigrated == null || rawMigrated.identity == cacheIdentity) return null
+        val posByIndex = HashMap<Int, Int>(storyChapters.size)
+        storyChapters.forEachIndexed { pos, ch -> posByIndex[ch.index] = pos }
+        val keptMarks = ArrayList<V8ChapterMarkResult>()
+        val keptProcessed = LinkedHashSet<Int>()
+        val keptFingerprints = LinkedHashMap<Int, SourceEngineV8MarkCache.InputFingerprint>()
+        for (mark in rawMigrated.marks) {
+            val pos = posByIndex[mark.chapterIndex] ?: continue
+            val ch = storyChapters[pos]
+            val prevFp = rawMigrated.inputFingerprintsByChapterIndex[mark.chapterIndex] ?: continue
+            val text = cachedTextAt(pos) ?: continue
+            val input = V8ChapterInput(index = ch.index, title = ch.name, content = text)
+            val curDigest = SourceEngineV8ValidationDigest.computeInputFingerprints(listOf(input))[ch.index]?.inputDigest
+            if (curDigest != prevFp.inputDigest) continue
+            keptMarks.add(mark)
+            keptProcessed.add(mark.chapterIndex)
+            keptFingerprints[mark.chapterIndex] = prevFp
+        }
+        if (keptMarks.none { it.state != V8ChapterMarkState.INCONCLUSIVE }) return null
+        return SourceEngineV8MarkCache.CachedMarks(
+            identity = cacheIdentity,
+            sourceLabel = rawMigrated.sourceLabel,
+            marks = keptMarks,
+            contentDigest = checkpointDigest(keptProcessed, keptFingerprints),
+            targetChapterIndexes = keptProcessed.sorted(),
+            inputFingerprintsByChapterIndex = keptFingerprints,
+            createdAtMs = rawMigrated.createdAtMs,
+            probeCompleted = rawMigrated.probeCompleted
         )
     }
 
