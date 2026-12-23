@@ -280,3 +280,21 @@ def verifyV9ModelAsset = tasks.register('verifyV9ModelAsset') {
 tasks.matching { it.name == 'mergeDebugAssets' || it.name == 'mergeReleaseAssets' }.configureEach {
     dependsOn(verifyV9ModelAsset)
 }
+
+// 仅在真正重打 release 包时清掉旧 APK 与 packageRelease 的 zipflinger 增量状态，
+// 保留全部 Kotlin/Java/dex/资源编译缓存，强制每次从头写入紧凑的 app-release.apk（0 空洞）。
+tasks.matching { it.name == 'packageRelease' }.configureEach { task ->
+    def releaseApkDir = layout.buildDirectory.dir('outputs/apk/release')
+    def packageIncDir = layout.buildDirectory.dir('intermediates/incremental/packageRelease')
+    task.doFirst {
+        def apkDir = releaseApkDir.get().asFile
+        if (apkDir.isDirectory()) {
+            apkDir.listFiles()?.each { File f ->
+                if (f.isFile() && f.name.endsWith('.apk')) {
+                    f.delete()
+                }
+            }
+        }
+        packageIncDir.get().asFile.deleteDir()
+    }
+}
