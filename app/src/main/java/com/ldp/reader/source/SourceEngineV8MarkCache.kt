@@ -109,7 +109,8 @@ internal class SourceEngineV8MarkCache(
         contentDigest: String,
         targetChapterIndexes: List<Int>,
         inputFingerprintsByChapterIndex: Map<Int, InputFingerprint> = emptyMap(),
-        probeCompleted: Boolean? = null
+        probeCompleted: Boolean? = null,
+        earlyStoppedHealthy: Boolean? = null
     ): Boolean {
         val file = fileFor(identity)
         return runCatching {
@@ -123,7 +124,8 @@ internal class SourceEngineV8MarkCache(
                 targetChapterIndexes = targetChapterIndexes,
                 inputFingerprintsByChapterIndex = inputFingerprintsByChapterIndex,
                 marks = marks,
-                probeCompleted = probeCompleted
+                probeCompleted = probeCompleted,
+                earlyStoppedHealthy = earlyStoppedHealthy
             )
             file.writer(Charsets.UTF_8).buffered().use { writer ->
                 gson.toJson(entry, writer)
@@ -157,7 +159,8 @@ internal class SourceEngineV8MarkCache(
         val targetChapterIndexes: List<Int>,
         val inputFingerprintsByChapterIndex: Map<Int, InputFingerprint>,
         val createdAtMs: Long,
-        val probeCompleted: Boolean? = null
+        val probeCompleted: Boolean? = null,
+        val earlyStoppedHealthy: Boolean? = null
     )
 
     data class InputFingerprint(
@@ -182,7 +185,8 @@ internal class SourceEngineV8MarkCache(
         val targetChapterIndexes: List<Int>,
         val inputFingerprintsByChapterIndex: Map<Int, InputFingerprint>?,
         val marks: List<V8ChapterMarkResult>,
-        val probeCompleted: Boolean? = null
+        val probeCompleted: Boolean? = null,
+        val earlyStoppedHealthy: Boolean? = null
     )
 
     private fun hasV9Marks(marks: List<V8ChapterMarkResult>): Boolean {
@@ -227,7 +231,8 @@ internal class SourceEngineV8MarkCache(
                 targetChapterIndexes = entry.targetChapterIndexes,
                 inputFingerprintsByChapterIndex = entry.inputFingerprintsByChapterIndex.orEmpty(),
                 createdAtMs = entry.createdAtMs,
-                probeCompleted = entry.probeCompleted
+                probeCompleted = entry.probeCompleted,
+                earlyStoppedHealthy = entry.earlyStoppedHealthy
             )
         }.getOrNull()
     }

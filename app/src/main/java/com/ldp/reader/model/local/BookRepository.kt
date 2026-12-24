@@ -12,7 +12,9 @@ import com.ldp.reader.model.objectbox.ChapterCatalogWriteToken
 import com.ldp.reader.model.objectbox.StaleChapterCatalogWriteException
 import com.ldp.reader.source.SourceEngineBookRoute
 import com.ldp.reader.source.SourceEngineCachedCatalogMigration
+import com.ldp.reader.source.SourceEngineCatalogMarkRegistry
 import com.ldp.reader.source.SourceEngineCatalogPersistencePolicy
+import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkResult
 import com.ldp.reader.ui.home.BookshelfLocalProgressStore
 import com.ldp.reader.utils.BookCoverUrl
 import com.ldp.reader.utils.BookIdentity
@@ -252,11 +254,75 @@ class BookRepository internal constructor(
 
     /*****************************get************************************************/
     fun getCollBook(bookId: String?): CollBookBean? {
-        return mBookStore.getCollBook(bookId)
+        val book = mBookStore.getCollBook(bookId) ?: return null
+        reconcileSourceEngineRoute(book, book.getBookChapters())
+        return book
     }
 
     val collBooks: List<CollBookBean>
         get() = mergeDuplicateSourceEngineBooks(mBookStore.getCollBooks())
+
+    /**
+     * Returns shelf books with `bookIdInBiquge` reconciled against each book's persisted
+     * single-source chapter rows, persisting any healed route back to ObjectBox.
+     * Intended for background maintenance callers.
+     */
+    fun collBooksWithReconciledRoutes(): List<CollBookBean> {
+        val books = mergeDuplicateSourceEngineBooks(mBookStore.getCollBooks())
+        for (book in books) {
+            if (book.isLocal() || !isSourceEngineBook(book)) continue
+            val bookId = book.get_id()?.takeIf { it.isNotBlank() } ?: continue
+            val persistedChapters = mBookStore.getBookChapters(bookId)
+            if (persistedChapters.isEmpty()) continue
+            if (reconcileSourceEngineRoute(book, persistedChapters)) {
+                val healedRoute = book.bookIdInBiquge
+                mBookStore.runInTx {
+                    val stored = mBookStore.getCollBook(bookId) ?: return@runInTx
+                    if (stored.bookIdInBiquge != healedRoute) {
+                        stored.bookIdInBiquge = healedRoute
+                        mBookStore.saveCollBook(stored)
+                    }
+                }
+                Log.i(TAG, "Reconciled split-brain route for book=${book.title} id=$bookId")
+            }
+        }
+        return books
+    }
+
+    fun getReconciledRouteBookId(shelfBookId: String?, currentRouteId: String?): String? {
+        if (shelfBookId.isNullOrBlank()) return currentRouteId
+        val chapters = mBookStore.getBookChapters(shelfBookId)
+        if (chapters.isEmpty()) return currentRouteId
+        return SourceEngineBookRoute.reconcileRouteIdWithChapterLinks(
+            currentRouteId = currentRouteId,
+            chapterLinks = chapters.map { it.link }
+        )
+    }
+
+    fun persistSourceIntegrityMarksAsync(
+        sourceBookKey: String,
+        bookName: String?,
+        author: String?,
+        marks: List<V8ChapterMarkResult>,
+        catalogIdentity: SourceEngineCatalogMarkRegistry.CatalogIdentity?
+    ) {
+        if (sourceBookKey.isBlank() || marks.isEmpty()) return
+        val shelfBookId = BookIdentity.sourceEngineShelfId(bookName, author)
+        val marksByIndex = marks.associateBy { mark -> mark.chapterIndex }
+        mBookStore.runInTxAsync(
+            Runnable {
+                val updated = mBookStore.updateSourceIntegrityMarks(
+                    bookId = shelfBookId,
+                    sourceBookKey = sourceBookKey,
+                    marksByIndex = marksByIndex,
+                    catalogIdentity = catalogIdentity
+                )
+                if (updated > 0) {
+                    Log.i(TAG, "Persisted $updated source-integrity marks for book=$bookName id=$shelfBookId")
+                }
+            }
+        )
+    }
 
     fun getExistingCollBookIds(bookIds: Collection<String?>): Set<String> {
         return mBookStore.getExistingCollBookIds(bookIds)
@@ -355,6 +421,11 @@ class BookRepository internal constructor(
             mergeStoredBookIntoIncoming(existing, bean)
         }
         rejectUnbackedSourceCatalogMetadata(bean)
+        val chaptersForRoute = bean.getBookChapters()?.takeIf { it.isNotEmpty() }
+            ?: mBookStore.getBookChapters(bean.get_id())
+        if (chaptersForRoute.isNotEmpty()) {
+            reconcileSourceEngineRoute(bean, chaptersForRoute)
+        }
         return bean
     }
 
@@ -442,11 +513,36 @@ class BookRepository internal constructor(
         incoming: CollBookBean
     ): Boolean {
         if (!isSourceEngineBook(stored) || !isSourceEngineBook(incoming)) return false
-        val incomingChapters = incoming.getBookChapters() ?: return false
+        val storedChapters = stored.getBookChapters().orEmpty()
+        val incomingChapters = incoming.getBookChapters()
+        if (incomingChapters.isNullOrEmpty()) {
+            return storedChapters.isNotEmpty()
+        }
         return !SourceEngineCatalogPersistencePolicy.canReplacePersistedCatalog(
-            stored.getBookChapters().orEmpty(),
+            storedChapters,
             incomingChapters
         )
+    }
+
+    private fun reconcileSourceEngineRoute(
+        book: CollBookBean,
+        chapters: List<BookChapterBean>?
+    ): Boolean {
+        if (!isSourceEngineBook(book) || chapters.isNullOrEmpty()) return false
+        val reconciled = SourceEngineBookRoute.reconcileRouteIdWithChapterLinks(
+            currentRouteId = book.bookIdInBiquge,
+            chapterLinks = chapters.map { it.link },
+            fallbackName = book.title.orEmpty(),
+            fallbackAuthor = book.author.orEmpty(),
+            fallbackCover = book.cover.orEmpty(),
+            fallbackIntro = book.shortIntro.orEmpty(),
+            fallbackLastChapter = book.lastChapter.orEmpty()
+        )
+        if (reconciled != null && reconciled != book.bookIdInBiquge) {
+            book.bookIdInBiquge = reconciled
+            return true
+        }
+        return false
     }
 
     private fun restoreStoredCatalogMetadata(book: CollBookBean) {

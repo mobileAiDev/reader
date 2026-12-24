@@ -36,7 +36,18 @@ object BookContentProviderRouter {
         v9ChapterHotReplacedListener = ::dispatchChapterHotReplaced,
         enableV9ProgressivePrefixDisplay = false,
         v8MaintenanceLifecycleListener = SourceEngineMaintenanceService.lifecycleListener,
-        strictSingleSourceLock = { true }
+        strictSingleSourceLock = { true },
+        catalogMarksPersister = { sourceBookKey, bookName, author, marks, catalogIdentity ->
+            runCatching {
+                BookRepository.getInstance().persistSourceIntegrityMarksAsync(
+                    sourceBookKey = sourceBookKey,
+                    bookName = bookName,
+                    author = author,
+                    marks = marks,
+                    catalogIdentity = catalogIdentity
+                )
+            }
+        }
     )
 
     fun addChapterHotReplaceListener(listener: (SourceChapterHotReplaceEvent) -> Unit) {
@@ -57,7 +68,7 @@ object BookContentProviderRouter {
         if (!SourceEngineSwitch.isEnabled()) return
         if (!ReaderFeatureSwitches.isSmartWrongChapterAnalysisEnabled()) return
         sourceEngineProvider.startLowPriorityV8Maintenance {
-            BookRepository.getInstance().collBooks
+            BookRepository.getInstance().collBooksWithReconciledRoutes()
         }
     }
 
@@ -378,11 +389,39 @@ object BookContentProviderRouter {
     }
 
     private fun routeBookIdFor(bookId: String?, collBookBean: CollBookBean): String? {
-        return when {
-            SourceEngineBookRoute.isBookId(bookId) -> bookId
-            SourceEngineBookRoute.isBookId(collBookBean.bookIdInBiquge) -> collBookBean.bookIdInBiquge
-            else -> bookId ?: collBookBean.get_id()
+        if (SourceEngineBookRoute.isBookId(bookId)) {
+            return bookId
         }
+        val currentRoute = collBookBean.bookIdInBiquge
+        if (SourceEngineBookRoute.isBookId(currentRoute)) {
+            val attachedChapters = collBookBean.getBookChapters()
+            val reconciled = if (!attachedChapters.isNullOrEmpty()) {
+                SourceEngineBookRoute.reconcileRouteIdWithChapterLinks(
+                    currentRouteId = currentRoute,
+                    chapterLinks = attachedChapters.map { it.link },
+                    fallbackName = collBookBean.title.orEmpty(),
+                    fallbackAuthor = collBookBean.author.orEmpty(),
+                    fallbackCover = collBookBean.cover.orEmpty(),
+                    fallbackIntro = collBookBean.shortIntro.orEmpty(),
+                    fallbackLastChapter = collBookBean.lastChapter.orEmpty()
+                )
+            } else {
+                val shelfId = collBookBean.get_id()?.takeIf(SourceEngineBookRoute::isShelfBookId)
+                    ?: bookId?.takeIf(SourceEngineBookRoute::isShelfBookId)
+                if (shelfId != null) {
+                    runCatching {
+                        BookRepository.getInstance().getReconciledRouteBookId(shelfId, currentRoute)
+                    }.getOrNull() ?: currentRoute
+                } else {
+                    currentRoute
+                }
+            }
+            if (!reconciled.isNullOrBlank() && reconciled != currentRoute) {
+                collBookBean.bookIdInBiquge = reconciled
+            }
+            return reconciled
+        }
+        return bookId ?: collBookBean.get_id()
     }
 
     private fun routeBookIdFor(bookId: String?): String? {

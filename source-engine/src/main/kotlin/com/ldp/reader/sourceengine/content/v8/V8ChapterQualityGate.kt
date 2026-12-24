@@ -166,6 +166,7 @@ class V8ChapterQualityGate {
         val weakTitleMeta = weakNonStoryTitlePatterns.any { pattern -> pattern.containsMatchIn(title) }
         val bodyMetaHits = countNonStoryBodyMetaHits(cleanText)
         val placeholderOnly = looksLikeSitePlaceholderOnly(cleanText)
+        val placeholderTeaser = looksLikeSitePlaceholderTeaser(cleanText)
         val hasStoryShape = metrics.cleanedChars >= 180 &&
             metrics.narrativeSentenceCount >= 2 &&
             metrics.chineseCharRatio >= 0.55
@@ -218,6 +219,19 @@ class V8ChapterQualityGate {
             reasons.add("page shell dominates and clean story is insufficient")
             return V8ChapterQualityType.BAD_EXTRACTION
         }
+        val trimmedClean = cleanText.trimEnd()
+        val truncatedTeaserPreview = metrics.cleanedChars in 1..249 &&
+            bodyMetaHits == 0 &&
+            (title.contains("APP免费") || trimmedClean.endsWith("...") || trimmedClean.endsWith("…")) &&
+            (!strongTitleMeta || (numberedTitle && title.contains("APP免费")))
+        if (placeholderTeaser) {
+            reasons.add("site placeholder or teaser placeholder dominates chapter")
+            return V8ChapterQualityType.BAD_EXTRACTION
+        }
+        if (truncatedTeaserPreview) {
+            reasons.add("truncated teaser preview lacks full chapter body")
+            return V8ChapterQualityType.BAD_EXTRACTION
+        }
         if (!hasStoryShape &&
             metrics.cleanedChars in 1..240 &&
             (strongTitleMeta || bodyMetaHits >= 1) &&
@@ -227,6 +241,14 @@ class V8ChapterQualityGate {
         ) {
             reasons.add("short non-story notice lacks narrative shape")
             return V8ChapterQualityType.NON_STORY
+        }
+        if (metrics.cleanedChars in 1..240 && antiPiracyBegPattern.containsMatchIn(cleanText)) {
+            reasons.add("anti-piracy notice replaces chapter body")
+            return V8ChapterQualityType.BAD_EXTRACTION
+        }
+        if (hasDuplicateOpeningCorruption(cleanText)) {
+            reasons.add("duplicate opening block indicates broken extraction")
+            return V8ChapterQualityType.BAD_EXTRACTION
         }
         if (metrics.cleanedChars < 120) {
             reasons.add("clean text too short after shell removal")
@@ -322,6 +344,34 @@ class V8ChapterQualityGate {
             .replace(placeholderHeadingLinePattern, " ")
             .replace(placeholderIgnorableCharsPattern, "")
         return stripped.length < 6
+    }
+
+    private fun looksLikeSitePlaceholderTeaser(cleanText: String): Boolean {
+        if (cleanText.isBlank()) return false
+        if (!sitePlaceholderPhrasePattern.containsMatchIn(cleanText)) return false
+        if (countNonStoryBodyMetaHits(cleanText) >= 1) return false
+        val stripped = cleanText
+            .replace(sitePlaceholderPhrasePattern, " ")
+            .replace(bookTitleWrapPattern, " ")
+            .replace(placeholderHeadingLinePattern, " ")
+            .replace(placeholderIgnorableCharsPattern, "")
+        return stripped.length < 180
+    }
+
+    private fun hasDuplicateOpeningCorruption(cleanText: String): Boolean {
+        val trimmed = cleanText.trim()
+        if (trimmed.length < 600) return false
+        val head = trimmed.take(80)
+        if (head.count { char -> char in '\u4e00'..'\u9fff' } < 40) return false
+        val firstDup = trimmed.indexOf(head, startIndex = 80)
+        if (firstDup == -1) return false
+        // Exclude synthetic repetitive prose (3+ identical copies) and require either an opening-prefix
+        // echo (80..240 chars) or a whole-chapter double paste (~50% split).
+        if (trimmed.indexOf(head, startIndex = firstDup + 80) != -1) return false
+        val isOpeningEcho = firstDup in 80..240
+        val isWholeChapterDouble = firstDup >= 500 &&
+            firstDup * 2 in (trimmed.length - 120)..(trimmed.length + 120)
+        return isOpeningEcho || isWholeChapterDouble
     }
 
     private fun buildMetrics(
@@ -445,6 +495,8 @@ class V8ChapterQualityGate {
             .replace(htmlScriptPattern, "\n")
             .replace(htmlStylePattern, "\n")
             .replace(STRICT_HTML_TAG_REGEX, "\n")
+            .replace(malformedDivAttrPattern, "\n")
+            .replace(trailingTruncatedHtmlTagPattern, "")
             .replace(htmlSpaceEntityPattern, " ")
             .replace(htmlAmpEntityPattern, "&")
             .replace(htmlLtEntityPattern, "<")
@@ -535,6 +587,8 @@ class V8ChapterQualityGate {
 
         private val htmlScriptPattern = Regex("""(?is)<script\b.*?</script>""")
         private val htmlStylePattern = Regex("""(?is)<style\b.*?</style>""")
+        private val malformedDivAttrPattern = Regex("""(?i)<div[a-z]+=&ot;[^\n]*""")
+        private val trailingTruncatedHtmlTagPattern = Regex("""(?im)</?(?:p|div|br|span)\b[^>\n]*$""")
         private val htmlSpaceEntityPattern = Regex("""(?i)&nbsp;|&ensp;|&emsp;|&#160;""")
         private val htmlAmpEntityPattern = Regex("""(?i)&amp;""")
         private val htmlLtEntityPattern = Regex("""(?i)&lt;""")
@@ -592,7 +646,10 @@ class V8ChapterQualityGate {
         private val revisionVerbPattern = Regex("""修改|修文|修订|错别字|删改|精修|调整|重写""")
 
         private val sitePlaceholderPhrasePattern = Regex(
-            """(?i)(?:章节内容)?正在手打中[，,。.！!…]*|请稍等片刻[，,。.！!…]*|内容更新后[，,。.！!…]*|请(?:重新)?刷新页面[，,。.！!…]*|即可获取最新更新[，,。.！!…]*|正在加载(?:章节内容|中)?[，,。.！!…]*|请稍后刷新(?:重试)?[，,。.！!…]*|请(?:启用|开启)\s*javascript[^。\n]*|转码(?:失败|中)[，,。.！!…]*|内容未加载[，,。.！!…]*|404\s*not\s*found"""
+            """(?i)(?:章节内容)?正在手打中[，,。.！!…]*|请稍等片刻[，,。.！!…]*|内容更新后[，,。.！!…]*|(?:请|需要)(?:重新)?刷新页面[，,。.！!…]*|(?:即|才)可获取最新更新[，,。.！!…]*|正在加载(?:章节内容|中)?[，,。.！!…]*|请稍后刷新(?:重试)?[，,。.！!…]*|请(?:启用|开启)\s*javascript[^。\n]*|转码(?:失败|中)[，,。.！!…]*|内容未加载[，,。.！!…]*|404\s*not\s*found"""
+        )
+        private val antiPiracyBegPattern = Regex(
+            """作者君用心创作|起点正版订阅支持|请支持正版订阅"""
         )
         private val bookTitleWrapPattern = Regex("""《[^》]{1,40}》""")
         private val placeholderHeadingLinePattern = Regex(

@@ -3,8 +3,13 @@ package com.ldp.reader.model.objectbox
 import android.util.Log
 import com.ldp.reader.model.bean.BookChapterBean
 import com.ldp.reader.model.bean.CollBookBean
+import com.ldp.reader.source.SourceEngineBookRoute
+import com.ldp.reader.source.SourceEngineCatalogMarkRegistry
+import com.ldp.reader.source.sourceIntegrityPersistedReason
+import com.ldp.reader.sourceengine.content.v8.V8ChapterMarkResult
 import io.objectbox.Box
 import io.objectbox.BoxStore
+import java.util.Locale
 
 internal data class ChapterCatalogWriteToken(
     val bookId: String,
@@ -229,6 +234,79 @@ class ObjectBoxBookStore(private val boxStore: BoxStore) {
         chapterBox.put(entities)
     }
 
+    /**
+     * Atomically updates only the source-integrity fields on matching persisted chapter rows
+     * belonging to the exact [sourceBookKey], without replacing the catalog or touching write
+     * generation metadata.
+     */
+    fun updateSourceIntegrityMarks(
+        bookId: String,
+        sourceBookKey: String,
+        marksByIndex: Map<Int, V8ChapterMarkResult>,
+        catalogIdentity: SourceEngineCatalogMarkRegistry.CatalogIdentity?
+    ): Int {
+        if (bookId.isBlank() || sourceBookKey.isBlank() || marksByIndex.isEmpty()) {
+            return 0
+        }
+        var updatedCount = 0
+        boxStore.runInTx {
+            val query = chapterBox
+                .query(ObjectBoxBookChapterEntity_.bookId.equal(bookId))
+                .order(ObjectBoxBookChapterEntity_.start)
+                .build()
+            val entities = try {
+                query.find()
+            } finally {
+                query.close()
+            }
+            if (entities.isEmpty() || !areChapterRowsActive(entities)) {
+                return@runInTx
+            }
+            val catalogSizeMatches = catalogIdentity == null || catalogIdentity.catalogSize == entities.size
+            val changed = ArrayList<ObjectBoxBookChapterEntity>()
+            for (entity in entities) {
+                val link = entity.link ?: continue
+                if (!SourceEngineBookRoute.isChapterId(link)) continue
+                val payload = runCatching { SourceEngineBookRoute.decodeChapterId(link) }.getOrNull() ?: continue
+                if (SourceEngineBookRoute.sourceBookKey(payload.sourceUrl, payload.bookUrl) != sourceBookKey) {
+                    continue
+                }
+                val mark = marksByIndex[payload.index] ?: continue
+                if (!catalogSizeMatches) {
+                    val markTitle = normalizeMarkTitle(mark.chapterTitle)
+                    val rowTitle = normalizeMarkTitle(payload.chapterName.ifBlank { entity.title.orEmpty() })
+                    if (markTitle.isBlank() || markTitle != rowTitle) {
+                        continue
+                    }
+                }
+                val nextState = mark.state.name
+                val nextConfidence = mark.confidence
+                val nextReason = sourceIntegrityPersistedReason(mark.reasons)
+                if (entity.sourceIntegrityState == nextState &&
+                    entity.sourceIntegrityConfidence == nextConfidence &&
+                    entity.sourceIntegrityReason == nextReason
+                ) {
+                    continue
+                }
+                entity.sourceIntegrityState = nextState
+                entity.sourceIntegrityConfidence = nextConfidence
+                entity.sourceIntegrityReason = nextReason
+                changed.add(entity)
+            }
+            if (changed.isNotEmpty()) {
+                chapterBox.put(changed)
+                updatedCount = changed.size
+            }
+        }
+        return updatedCount
+    }
+
+    private fun normalizeMarkTitle(value: String?): String {
+        val trimmed = value?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        return trimmed.lowercase(Locale.ROOT).replace(WHITESPACE_REGEX, "")
+    }
+
     private fun replaceBookChapters(
         token: ChapterCatalogWriteToken,
         chapters: List<BookChapterBean>
@@ -383,6 +461,7 @@ class ObjectBoxBookStore(private val boxStore: BoxStore) {
 
     companion object {
         private const val TAG = "ObjectBoxBookStore"
+        private val WHITESPACE_REGEX = Regex("""\s+""")
     }
 }
 

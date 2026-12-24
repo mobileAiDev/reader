@@ -36,8 +36,9 @@ class SourceEngineMaintenanceServiceTest {
         assertTrue(router.contains("v8MaintenanceLifecycleListener = SourceEngineMaintenanceService.lifecycleListener"))
         assertTrue(provider.contains("v8MaintenanceLifecycleListener?.onMaintenanceActive()"))
         assertTrue(provider.contains("acquireMaintenanceForegroundHold()"))
-        assertTrue(provider.contains("releaseMaintenanceForegroundHold(\"cycle-finished\")"))
+        assertTrue(provider.contains("releaseMaintenanceForegroundHold(\"cycle-phase1-finished\")"))
+        assertTrue(provider.contains("releaseMaintenanceForegroundHold(\"cycle-phase2-finished\")"))
         assertTrue(provider.contains("v8MaintenanceLifecycleListener?.onMaintenanceIdle(reason)"))
-        assertTrue(schema.contains("SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION = 47"))
+        assertTrue(schema.contains("SOURCE_ENGINE_INTEGRITY_MARK_SCHEMA_VERSION = 48"))
     }
 }

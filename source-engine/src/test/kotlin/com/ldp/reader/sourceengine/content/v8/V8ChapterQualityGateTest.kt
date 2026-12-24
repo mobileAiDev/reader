@@ -323,4 +323,119 @@ class V8ChapterQualityGateTest {
         assertEquals(V8ChapterQualityType.NON_STORY, cleanNotice.type)
         assertFalse(cleanNotice.usableForStory)
     }
+
+    @Test
+    fun flagsPlaceholderTeasersTruncatedPreviewsAntiPiracyAndDuplicateOpeningAsBadExtraction() {
+        val teaserPlaceholder = gate.inspect(
+            V8ChapterInput(
+                index = 630,
+                title = "第622章 一些话。",
+                content = "林渊沿着青石长廊缓缓前行，抬头望着殿顶星光微敛，耳边传来远处低沉钟鸣，四周弟子神色各异，" +
+                    "正观察四周，看向李清虹的目光有几分敬畏与迟疑，似乎都在猜测此番宗门大比究竟会如何收场。\n" +
+                    "《玄鉴仙族》第622章 一些话。 正在手打中，请稍等片刻，\n内容更新后，请重新刷新页面，即可获取最新更新！"
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, teaserPlaceholder.type)
+        assertFalse(teaserPlaceholder.usableForStory)
+
+        val fullChapterWithTrailingPlaceholder = gate.inspect(
+            V8ChapterInput(
+                index = 1161,
+                title = "第一百零一节 管杀不管埋",
+                content = "周吉握紧长剑立于雨夜檐下，与身侧黑衣修士静静对峙良久，院墙外传来急促脚步声与低呼。\n".repeat(12) +
+                    "正在手打中，请稍等片刻，内容更新后，需要重新刷新页面，才能获取最新更新！"
+            )
+        )
+        assertTrue(fullChapterWithTrailingPlaceholder.usableForStory)
+
+        val yunqiPreview = gate.inspect(
+            V8ChapterInput(
+                index = 92,
+                title = "第93章 射日之威APP免费",
+                content = "阵前哮天犬獠牙森白，喉中滚雷般的低吼震颤敌军肝胆；中军令旗翻卷如浪，十面连环方阵随鼓声裂地推..."
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, yunqiPreview.type)
+
+        val ellipsisPreview = gate.inspect(
+            V8ChapterInput(
+                index = 1100,
+                title = "第1099章 挥之不去的青天阴影",
+                content = "他站在山巅俯瞰云海翻涌，心中思绪万千，昔日宗门故旧如今早已各奔东西，唯有身侧老牛依旧沉默相伴。" +
+                    "想到此处他不由轻笑一声，挥袖散去周身剑意，决定先去坊市打听消息再作打算，毕竟前路未明..."
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, ellipsisPreview.type)
+
+        val antiPiracyBeg = gate.inspect(
+            V8ChapterInput(
+                index = 235,
+                title = "第234章 天外魔君",
+                content = "作者君用心创作，无奈订阅低迷，深夜码字，须养家糊口，起点正版订阅支持！"
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, antiPiracyBeg.type)
+
+        val repeatedHead = "方束打量着钉头草人，目中露出寻思之色，看来这龙渊中的潮气果然乃是怨气，颇是和压胜诅咒一道相契合，一时间他也是暗暗有点可惜，若是能够再多弄些潮气炼化进去便好了。\n"
+        val dupOpening = gate.inspect(
+            V8ChapterInput(
+                index = 547,
+                title = "第五百四十六章 安排首尾",
+                content = repeatedHead + repeatedHead +
+                    "于是他转身离开洞府沿着青石阶走下山去，远方云雾缭绕，山风拂面而来。\n".repeat(18)
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, dupOpening.type)
+    }
+
+    @Test
+    fun stripsResidualTrailingHtmlAndMalformedDivFragments() {
+        val raw = "林渊走入石殿环顾四周，只见残碑林立，灵雾缭绕，古灯忽明忽暗。\n".repeat(10) +
+            "<divcss=&ot;ntentadv&ot;>\n" +
+            "她轻声道：「我来为陆姐姐宽衣。」</p"
+        val result = gate.inspect(V8ChapterInput(64, "第64章 石殿", raw))
+        assertTrue(result.usableForStory)
+        assertFalse(result.cleanText.contains("ntentadv"))
+        assertFalse(result.cleanText.contains("</p"))
+        assertTrue(result.cleanText.contains("宽衣"))
+    }
+
+    @Test
+    fun classifiesYunqiTruncatedPreviewsWithVoteAppealAsBadExtractionNotNonStory() {
+        val furen = gate.inspect(
+            V8ChapterInput(
+                index = 233,
+                title = "第188章 宝物有德者居之，辣手摧花（求月票）APP免费",
+                content = "裴少卿回京带的人虽然不多。可马车却足足有六辆。除了一辆坐人外，另外五辆主要是装着礼物与吃食..."
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, furen.type)
+
+        val yangshi = gate.inspect(
+            V8ChapterInput(
+                index = 366,
+                title = "第301章 配合演戏 天阴深处【求月票！】APP免费",
+                content = "夜色如墨，寒风卷过石阶，他袖中指尖微动，一道暗符悄无声息没入身前阵纹之中，神色平静如水..."
+            )
+        )
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, yangshi.type)
+
+        val realLeaveNote = gate.inspect(
+            V8ChapterInput(
+                index = 50,
+                title = "第50章 请假条",
+                content = "今天临时有事外出，码不完更新了，请假一天，顺便求月票。"
+            )
+        )
+        assertEquals(V8ChapterQualityType.NON_STORY, realLeaveNote.type)
+
+        val realBonusWithAppFree = gate.inspect(
+            V8ChapterInput(
+                index = 10,
+                title = "第10章 上架感言APP免费",
+                content = "明天中午正式上架，感谢各位书友一路支持，求首订求月票！"
+            )
+        )
+        assertEquals(V8ChapterQualityType.NON_STORY, realBonusWithAppFree.type)
+    }
 }

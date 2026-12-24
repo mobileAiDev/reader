@@ -398,7 +398,8 @@ internal class SourceEngineV9LocalInferenceEngine(
                 marks = cachedMarks,
                 processedCount = targetCount,
                 targetCount = targetCount,
-                wrongCount = wrongCount
+                wrongCount = wrongCount,
+                earlyStoppedHealthy = existingCached?.earlyStoppedHealthy == true
             )
         }
 
@@ -1266,7 +1267,8 @@ internal class SourceEngineV9LocalInferenceEngine(
                 contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
                 targetChapterIndexes = processedIndexes.sorted(),
                 inputFingerprintsByChapterIndex = cumulativeFingerprints,
-                probeCompleted = !exitedIncompleteDownload
+                probeCompleted = !exitedIncompleteDownload,
+                earlyStoppedHealthy = if (!exitedIncompleteDownload) probeSummary.earlyStoppedHealthy else null
             )
         }
         val firstBadIndex = probeSummary.firstBadPosition
@@ -1553,7 +1555,12 @@ internal class SourceEngineV9LocalInferenceEngine(
                         contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
                         targetChapterIndexes = processedIndexes.sorted(),
                         inputFingerprintsByChapterIndex = cumulativeFingerprints,
-                        probeCompleted = existingCached.probeCompleted ?: false
+                        probeCompleted = existingCached.probeCompleted ?: false,
+                        earlyStoppedHealthy = if (chunkMarks.any { it.state.isBadForTail }) {
+                            false
+                        } else {
+                            existingCached.earlyStoppedHealthy
+                        }
                     )
                 }
                 onProgress(
@@ -1583,7 +1590,12 @@ internal class SourceEngineV9LocalInferenceEngine(
                     contentDigest = checkpointDigest(processedIndexes, cumulativeFingerprints),
                     targetChapterIndexes = processedIndexes.sorted(),
                     inputFingerprintsByChapterIndex = cumulativeFingerprints,
-                    probeCompleted = if (includeNewlyCachedChapters) true else (existingCached.probeCompleted ?: false)
+                    probeCompleted = if (includeNewlyCachedChapters) true else (existingCached.probeCompleted ?: false),
+                    earlyStoppedHealthy = if (finalMarks.any { it.state.isBadForTail }) {
+                        false
+                    } else {
+                        existingCached.earlyStoppedHealthy
+                    }
                 )
             }
         }

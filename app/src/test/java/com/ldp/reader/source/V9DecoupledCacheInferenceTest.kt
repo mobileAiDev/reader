@@ -1156,7 +1156,9 @@ class V9DecoupledCacheInferenceTest {
             (persistedSnap?.confirmedChapterCount ?: 0) > 8
         )
         assertTrue("Expected dynamic probe early-stop <= 75 analyze calls, got ${analyzeCount.get()}", analyzeCount.get() <= 75)
-        // Release P2 silent cache and wait for all 160 chapters on disk + post-P2 offline sweep.
+        val analyzedBeforeP2Complete = analyzeCount.get()
+        // Release P2 silent cache and wait for all 160 chapters on disk; healthy early-stopped book
+        // must still cache chapters for offline reading, while skipping automatic post-P2 ONNX sweep.
         p2ReleaseLatch.countDown()
         withTimeout(25_000L) {
             while (chapters.any { ch -> !netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile }) {
@@ -1166,12 +1168,28 @@ class V9DecoupledCacheInferenceTest {
         assertEquals(160, chapters.count { ch -> netPageLoaderCacheFile(cacheDir, shelfBookId, ch).isFile })
         val nonP1Order = fetchedChapterIndexes.filter { it !in p1 }
         assertTrue("Non-P1 P2 chapters must trend back-to-front: first=${nonP1Order.first()} last=${nonP1Order.last()}", nonP1Order.first() > nonP1Order.last())
-        withTimeout(25_000L) {
-            while ((provider.fullCatalogV8ProgressForBook(routeId, collBook)?.processed ?: 0) < 160) {
-                delay(25L)
-            }
-        }
-        assertEquals(160, provider.fullCatalogV8ProgressForBook(routeId, collBook)?.processed)
+        delay(300L)
+        val savedAfterP2 = SourceEngineV8MarkCache { markDir }
+            .summariesForBook(title, author)
+            .mapNotNull { SourceEngineV8MarkCache { markDir }.load(it.identity) }
+            .first()
+        assertEquals(true, savedAfterP2.earlyStoppedHealthy)
+        assertTrue(
+            "Healthy early-stopped book must skip automatic post-P2 ONNX sweep (<160 processed), got ${savedAfterP2.targetChapterIndexes.size}",
+            savedAfterP2.targetChapterIndexes.size < 160
+        )
+        assertEquals(
+            "Healthy early-stopped book must not trigger extra ONNX calls after P2 download completes",
+            analyzedBeforeP2Complete,
+            analyzeCount.get()
+        )
+        // Explicit manual remark still sweeps all 160 cached chapters.
+        assertTrue(provider.remarkCachedChaptersOffline(routeId, collBook, reason = "manual-remark-test"))
+        val savedAfterManual = SourceEngineV8MarkCache { markDir }
+            .summariesForBook(title, author)
+            .mapNotNull { SourceEngineV8MarkCache { markDir }.load(it.identity) }
+            .first()
+        assertEquals(160, savedAfterManual.targetChapterIndexes.size)
     }
 
     @Test
@@ -2499,5 +2517,490 @@ class V9DecoupledCacheInferenceTest {
         assertEquals(22, migrated.marks.size)
         assertEquals(V8ChapterMarkState.NORMAL, migrated.marks.firstOrNull { it.chapterIndex == 15 }?.state)
         assertEquals(V8ChapterMarkState.WRONG, migrated.marks.firstOrNull { it.chapterIndex == 21 }?.state)
+    }
+
+    @Test
+    fun preCachedBookWithProbeCompletedStillRunsPostP2SweepOnCacheHitAndPersistsMarks() = runBlocking {
+        val cacheDir = tempFolder.newFolder("precached_sweep_cache")
+        val markDir = tempFolder.newFolder("precached_sweep_marks")
+        val baseUrl = "https://precached-sweep.example"
+        val source = buildBookSource("预缓存扫盘源", baseUrl)
+        val title = "玄鉴仙族"
+        val author = "季越人"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 160)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        val soupIndex = 120
+        chapters.forEach { ch ->
+            val body = if (ch.index == soupIndex) buildSplicedBody(ch.index) else buildCleanBody(ch.index)
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, ch, body)
+        }
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val tailDigest = com.ldp.reader.utils.MD5Utils.strToMd5By32(
+            chapters.takeLast(com.ldp.reader.sourceengine.content.v8.V8ValidationPlanner.TAIL_RISK_WINDOW_CHAPTERS)
+                .joinToString("\n") { it.name }
+        ).orEmpty()
+        val identity = SourceEngineV8MarkCache.Identity(
+            sourceBookKey = SourceEngineBookRoute.sourceBookKey(book),
+            sourceUrl = source.sourceUrl,
+            bookUrl = book.bookUrl,
+            bookName = title,
+            author = author,
+            catalogSize = chapters.size,
+            firstTitle = chapters.first().name,
+            lastTitle = chapters.last().name,
+            tailTitleDigest = tailDigest
+        )
+        // Seed a probeCompleted=true P1-only cache covering only chapters 0..39 (missing soupIndex=120).
+        val p1Chapters = chapters.take(40)
+        val p1Inputs = p1Chapters.map { ch ->
+            com.ldp.reader.sourceengine.content.v8.V8ChapterInput(ch.index, ch.name, buildCleanBody(ch.index))
+        }
+        val p1Marks = p1Inputs.map { inp ->
+            V8ChapterMarkResult(
+                chapterIndex = inp.index,
+                chapterTitle = inp.title,
+                state = V8ChapterMarkState.NORMAL,
+                confidence = 0.99,
+                qualityType = null,
+                suggestionState = null,
+                action = null,
+                reasons = listOf("v9 branch=MAIN")
+            )
+        }
+        markCache.save(
+            identity = identity,
+            sourceLabel = "${source.sourceName}@${source.sourceUrl}",
+            marks = p1Marks,
+            contentDigest = "p1Digest",
+            targetChapterIndexes = p1Inputs.map { it.index },
+            inputFingerprintsByChapterIndex = SourceEngineV8ValidationDigest.computeInputFingerprints(p1Inputs),
+            probeCompleted = true
+        )
+
+        val persistedCalls = CopyOnWriteArrayList<Pair<String, List<V8ChapterMarkResult>>>()
+        val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val chapterUrlSet = chapters.map { it.chapterUrl }.toSet()
+        val fetcher = object : HttpFetcher {
+            override fun fetch(request: HttpRequest): HttpResponse {
+                if (request.url in chapterUrlSet) {
+                    error("Pre-cached book must not fetch chapter HTTP: ${request.url}")
+                }
+                val body = responses[request.url] ?: error("Unexpected HTTP fetch: ${request.url}")
+                return HttpResponse(request.url, body)
+            }
+        }
+        val engine = LegadoSourceEngine(fetcher)
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzer = buildKeywordV9Analyzer()
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            canonicalCatalogLoader = { EngineResult.Success(resolved.catalog) },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true },
+            catalogMarksPersister = { sourceBookKey, _, _, marks, _ ->
+                persistedCalls.add(sourceBookKey to marks)
+            }
+        )
+
+        val prepResult = provider.prepareBookContentTierResult(
+            routeId,
+            collBook,
+            persist = true,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.BACKGROUND,
+            mode = SourceContentTierMode.CATALOG_FULL_SCAN
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prepResult)
+
+        try {
+            withTimeout(15_000L) {
+                while (true) {
+                    val loaded = markCache.load(identity)
+                    if (loaded != null && loaded.marks.any { it.chapterIndex == soupIndex && it.state == V8ChapterMarkState.WRONG }) {
+                        break
+                    }
+                    delay(25L)
+                }
+            }
+        } catch (t: Throwable) {
+            val loaded = markCache.load(identity)
+            val summaries = markCache.summaries().map { "${it.identity.sourceBookKey}|size=${it.identity.catalogSize}|marks=${it.marks}|tail=${it.identity.tailTitleDigest}" }
+            val prog = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+            val mark120 = loaded?.marks?.firstOrNull { it.chapterIndex == soupIndex }
+            throw AssertionError(
+                "Timed out waiting for ch$soupIndex WRONG. loadedMarks=${loaded?.marks?.size}, targets=${loaded?.targetChapterIndexes?.size}, " +
+                    "mark120=$mark120, persistedCalls=${persistedCalls.size}, prog=$prog, summaries=$summaries",
+                t
+            )
+        }
+        val finalCached = markCache.load(identity)!!
+        assertEquals(
+            V8ChapterMarkState.WRONG,
+            finalCached.marks.firstOrNull { it.chapterIndex == soupIndex }?.state
+        )
+        assertTrue(
+            "catalogMarksPersister must be called with the newly discovered WRONG mark without ReadActivity",
+            persistedCalls.any { (key, marks) ->
+                key == identity.sourceBookKey &&
+                    marks.any { it.chapterIndex == soupIndex && it.state == V8ChapterMarkState.WRONG }
+            }
+        )
+    }
+
+    @Test
+    fun recordCachedV8MarksAndMaintenanceCacheStateRejectCrossSourceMatch() {
+        val markDir = tempFolder.newFolder("cache_state_marks")
+        val cacheDir = tempFolder.newFolder("cache_state_cache")
+        val oldSource = buildBookSource("旧源", "https://old-route.example")
+        val activeSource = buildBookSource("现源", "https://active-route.example")
+        val title = "我在修仙界万古长青"
+        val author = "快餐店"
+        val oldChapters = buildSourceChapters(oldSource, oldSource.sourceUrl, title, author, count = 5)
+        val activeChapters = buildSourceChapters(activeSource, activeSource.sourceUrl, title, author, count = 5)
+        val oldBook = oldChapters.first().book
+        val activeBook = activeChapters.first().book
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val oldIdentity = SourceEngineV8MarkCache.Identity(
+            sourceBookKey = SourceEngineBookRoute.sourceBookKey(oldBook),
+            sourceUrl = oldSource.sourceUrl,
+            bookUrl = oldBook.bookUrl,
+            bookName = title,
+            author = author,
+            catalogSize = oldChapters.size,
+            firstTitle = oldChapters.first().name,
+            lastTitle = oldChapters.last().name,
+            tailTitleDigest = "tail"
+        )
+        val oldMarks = listOf(
+            V8ChapterMarkResult(
+                chapterIndex = 2,
+                chapterTitle = oldChapters[2].name,
+                state = V8ChapterMarkState.WRONG,
+                confidence = 0.99,
+                qualityType = null,
+                suggestionState = null,
+                action = null,
+                reasons = listOf("v9 soup=0.99")
+            )
+        )
+        markCache.save(
+            identity = oldIdentity,
+            sourceLabel = "${oldSource.sourceName}@${oldSource.sourceUrl}",
+            marks = oldMarks,
+            contentDigest = "d",
+            targetChapterIndexes = listOf(2),
+            probeCompleted = true
+        )
+        val persistedCalls = CopyOnWriteArrayList<String>()
+        val engine = LegadoSourceEngine(mapFetcher(emptyMap()))
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(activeSource, oldSource) },
+            sourceFinder = { activeSource },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            catalogMarksPersister = { key, _, _, _, _ -> persistedCalls.add(key) }
+        )
+
+        val loaded = markCache.load(oldIdentity)!!
+        val recordMethod = SourceEngineReaderContentProvider::class.java.getDeclaredMethod(
+            "recordCachedV8Marks",
+            SourceEngineV8MarkCache.CachedMarks::class.java,
+            String::class.java,
+            String::class.java
+        ).apply { isAccessible = true }
+        assertTrue(recordMethod.invoke(provider, loaded, "test", "maintenance") as Boolean)
+        assertEquals(listOf(oldIdentity.sourceBookKey), persistedCalls)
+
+        val collBook = CollBookBean().apply {
+            set_id(SourceEngineBookRoute.shelfBookId(activeBook))
+            bookIdInBiquge = SourceEngineBookRoute.bookId(activeBook)
+            this.title = title
+            this.author = author
+            chaptersCount = activeChapters.size
+            lastChapter = activeChapters.last().name
+        }
+        val stateMethod = SourceEngineReaderContentProvider::class.java.getDeclaredMethod(
+            "v8MaintenanceCacheState",
+            CollBookBean::class.java,
+            List::class.java
+        ).apply { isAccessible = true }
+        val snapshot = stateMethod.invoke(provider, collBook, markCache.summaries())!!
+        val stateField = snapshot.javaClass.getDeclaredMethod("getState").invoke(snapshot)!!.toString()
+        assertEquals("STALE", stateField)
+    }
+
+    @Test
+    fun prepareBookContentTierWithCachedResolvedBookPromotesAndSchedulesV9() = runBlocking {
+        val cacheDir = tempFolder.newFolder("cached_resolved_sched_cache")
+        val markDir = tempFolder.newFolder("cached_resolved_sched_marks")
+        val baseUrl = "https://cached-resolved.example"
+        val source = buildBookSource("已缓存目录源", baseUrl)
+        val title = "我在修仙界万古长青"
+        val author = "快餐店"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 12)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        val soupIndex = 8
+        chapters.forEach { ch ->
+            writeNetPageLoaderDiskCache(
+                cacheDir,
+                shelfBookId,
+                ch,
+                if (ch.index == soupIndex) buildSplicedBody(ch.index) else buildCleanBody(ch.index)
+            )
+        }
+        val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val engine = LegadoSourceEngine(mapFetcher(responses))
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzer = buildKeywordV9Analyzer()
+        val resolved = buildResolvedBook(source, book, chapters, routeId)
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true },
+            strictSingleSourceLock = { true }
+        )
+
+        // Simulate bookshelf startup refresh populating waterfall.resolvedBooks without waterfall.verifiedBooks.
+        val rememberMethod = SourceEngineReaderContentProvider::class.java.getDeclaredMethod(
+            "rememberBookContentWaterfall",
+            SourceBook::class.java
+        ).apply { isAccessible = true }
+        val waterfall = rememberMethod.invoke(provider, book)!!
+        val cacheMethod = SourceEngineReaderContentProvider::class.java.declaredMethods.first {
+            it.name == "cacheResolvedBookInWaterfall"
+        }.apply { isAccessible = true }
+        cacheMethod.invoke(provider, waterfall, resolved)
+
+        val prepResult = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.BACKGROUND,
+            maintenanceOnly = true,
+            mode = SourceContentTierMode.FULL
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prepResult)
+        val progress = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        assertTrue("Expected cachedResolvedBook path to schedule and complete V9 scan, got $progress", progress?.completed == true)
+        assertEquals(1, progress?.wrong)
+    }
+
+    @Test
+    fun p1ProbeOnlySkipsPostP2SweepOnPreCachedLongBook() = runBlocking {
+        val cacheDir = tempFolder.newFolder("p1_only_cache")
+        val markDir = tempFolder.newFolder("p1_only_marks")
+        val baseUrl = "https://p1-only.example"
+        val source = buildBookSource("P1优先源", baseUrl)
+        val title = "天命皆烬"
+        val author = "阴天神隐"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 160)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+        }
+        chapters.forEach { ch ->
+            val body = if (ch.index >= 150) buildSplicedBody(ch.index) else buildCleanBody(ch.index)
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, ch, body)
+        }
+        val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val engine = LegadoSourceEngine(mapFetcher(responses))
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzeCount = AtomicInteger(0)
+        val analyzer = buildKeywordV9Analyzer(onAnalyze = { analyzeCount.incrementAndGet() })
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        val prepResult = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.BACKGROUND,
+            maintenanceOnly = true,
+            mode = SourceContentTierMode.FULL,
+            p1ProbeOnly = true
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, prepResult)
+        val progress = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        assertTrue("P1-only maintenance must complete probe: $progress", progress?.completed == true)
+        assertTrue("P1-only probe must detect tail rot: $progress", (progress?.wrong ?: 0) > 0)
+        val saved = markCache.summariesForBook(title, author)
+            .mapNotNull { markCache.load(it.identity) }
+            .first()
+        assertEquals(true, saved.probeCompleted)
+        assertTrue(
+            "P1-only mode must skip full P2 sweep (<160 targets evaluated), got ${saved.targetChapterIndexes.size}",
+            saved.targetChapterIndexes.size < 160
+        )
+    }
+
+    @Test
+    fun healthyEarlyStoppedLongBookPersistsFlagAndSkipsPhase2Sweep() = runBlocking {
+        val cacheDir = tempFolder.newFolder("healthy_skip_cache")
+        val markDir = tempFolder.newFolder("healthy_skip_marks")
+        val baseUrl = "https://healthy-skip.example"
+        val source = buildBookSource("健康早停源", baseUrl)
+        val title = "我在修仙界万古长青"
+        val author = "快餐店"
+        val chapters = buildSourceChapters(source, baseUrl, title, author, count = 160)
+        val book = chapters.first().book
+        val routeId = SourceEngineBookRoute.bookId(book)
+        val shelfBookId = SourceEngineBookRoute.shelfBookId(book)
+        val collBook = CollBookBean().apply {
+            set_id(shelfBookId)
+            bookIdInBiquge = routeId
+            this.title = title
+            this.author = author
+            chaptersCount = chapters.size
+            lastChapter = chapters.last().name
+        }
+        chapters.forEach { ch ->
+            writeNetPageLoaderDiskCache(cacheDir, shelfBookId, ch, buildCleanBody(ch.index))
+        }
+        val responses = buildBookResponses(baseUrl, title, author, chapters)
+        val engine = LegadoSourceEngine(mapFetcher(responses))
+        val markCache = SourceEngineV8MarkCache { markDir }
+        val memStore = InMemoryV9BookMemoryStore()
+        val analyzeCount = AtomicInteger(0)
+        val analyzer = buildKeywordV9Analyzer(onAnalyze = { analyzeCount.incrementAndGet() })
+        val provider = SourceEngineReaderContentProvider(
+            engine = engine,
+            searchEngine = engine,
+            detailProbeEngine = engine,
+            sourceProvider = { listOf(source) },
+            sourceFinder = { source },
+            bookCacheFolderPath = { cacheDir.absolutePath },
+            wrongChapterAnalysisEnabled = { true },
+            v8MarkCacheFactory = { markCache },
+            v9AnalyzerProvider = { block -> block(analyzer) },
+            v9BookMemoryStore = memStore,
+            v9DecoupledPipelineEnabled = { true }
+        )
+
+        // Phase 1 probe runs on a clean 160-chapter book and persists earlyStoppedHealthy=true.
+        val phase1Prep = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.BACKGROUND,
+            maintenanceOnly = true,
+            mode = SourceContentTierMode.FULL,
+            p1ProbeOnly = true
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, phase1Prep)
+        val progressAfterP1 = provider.fullCatalogV8ProgressForBook(routeId, collBook)
+        assertTrue("Expected Phase 1 probe to complete: $progressAfterP1", progressAfterP1?.completed == true)
+        assertEquals(0, progressAfterP1?.wrong)
+        val savedAfterP1 = markCache.summariesForBook(title, author)
+            .mapNotNull { markCache.load(it.identity) }
+            .first()
+        assertEquals(true, savedAfterP1.probeCompleted)
+        assertEquals(true, savedAfterP1.earlyStoppedHealthy)
+        assertTrue(
+            "Healthy P1 probe should early-stop (<160 chapters), got ${savedAfterP1.targetChapterIndexes.size}",
+            savedAfterP1.targetChapterIndexes.size < 160
+        )
+        val analyzedAfterP1 = analyzeCount.get()
+
+        // Phase 2 (p1ProbeOnly=false) must skip automatic P2 sweep for earlyStoppedHealthy=true.
+        val phase2Prep = provider.prepareBookContentTierResult(
+            bookId = routeId,
+            collBookBean = collBook,
+            persist = false,
+            triggerV8 = true,
+            requestPriority = SourceRequestPriority.BACKGROUND,
+            maintenanceOnly = true,
+            mode = SourceContentTierMode.FULL,
+            p1ProbeOnly = false
+        )
+        assertEquals(SourceContentTierPrepareResult.READY, phase2Prep)
+        val savedAfterP2 = markCache.summariesForBook(title, author)
+            .mapNotNull { markCache.load(it.identity) }
+            .first()
+        assertEquals(true, savedAfterP2.earlyStoppedHealthy)
+        assertEquals(savedAfterP1.targetChapterIndexes.size, savedAfterP2.targetChapterIndexes.size)
+        assertEquals(
+            "Phase 2 must not run additional ONNX calls on an earlyStoppedHealthy=true book",
+            analyzedAfterP1,
+            analyzeCount.get()
+        )
+        // Helper must strictly require probeCompleted=true, earlyStoppedHealthy=true, and zero bad marks.
+        val skipHelper = SourceEngineReaderContentProvider::class.java
+            .getDeclaredMethod("shouldSkipPostP2SweepForHealthyProbe", SourceEngineV8MarkCache.CachedMarks::class.java)
+            .apply { isAccessible = true }
+        assertTrue(skipHelper.invoke(provider, savedAfterP2) as Boolean)
+        assertFalse(skipHelper.invoke(provider, savedAfterP2.copy(earlyStoppedHealthy = null)) as Boolean)
+        assertFalse(skipHelper.invoke(provider, savedAfterP2.copy(earlyStoppedHealthy = false)) as Boolean)
+        assertFalse(skipHelper.invoke(provider, savedAfterP2.copy(probeCompleted = false)) as Boolean)
+        val withBadMark = savedAfterP2.copy(
+            marks = savedAfterP2.marks + V8ChapterMarkResult(
+                chapterIndex = 99,
+                chapterTitle = chapters[99].name,
+                state = V8ChapterMarkState.BAD_EXTRACTION,
+                confidence = 0.99,
+                qualityType = null,
+                suggestionState = null,
+                action = null,
+                reasons = listOf("bad_extraction")
+            )
+        )
+        assertFalse(skipHelper.invoke(provider, withBadMark) as Boolean)
     }
 }

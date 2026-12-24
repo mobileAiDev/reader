@@ -284,7 +284,16 @@ class BookDetailActivity : BaseActivity<ActivityBookDetailBinding>() {
      */
 
     private fun updateExistingBookFromDetail(existing: CollBookBean, fresh: CollBookBean) {
-        if (SourceEngineBookRoute.isBookId(fresh.bookIdInBiquge)) {
+        val freshChapters = fresh.getBookChapters()
+        val existingChapters = existing.getBookChapters()
+        if (!freshChapters.isNullOrEmpty()) {
+            existing.bookChapters = freshChapters
+            existing.chaptersCount = freshChapters.size
+            existing.lastChapter = freshChapters.lastOrNull()?.title ?: existing.lastChapter
+            if (SourceEngineBookRoute.isBookId(fresh.bookIdInBiquge)) {
+                existing.bookIdInBiquge = fresh.bookIdInBiquge
+            }
+        } else if (existingChapters.isNullOrEmpty() && SourceEngineBookRoute.isBookId(fresh.bookIdInBiquge)) {
             existing.bookIdInBiquge = fresh.bookIdInBiquge
         }
         if (BookCoverUrl.isLikelyImage(fresh.cover) && fresh.cover != existing.cover) {
@@ -297,17 +306,13 @@ class BookDetailActivity : BaseActivity<ActivityBookDetailBinding>() {
         if (existing.shortIntro.isNullOrBlank() && !fresh.shortIntro.isNullOrBlank()) {
             existing.shortIntro = fresh.shortIntro
         }
-        if (!fresh.lastChapter.isNullOrBlank()) {
-            existing.lastChapter = fresh.lastChapter
-        }
-        if (fresh.chaptersCount > 0) {
-            existing.chaptersCount = fresh.chaptersCount
-        }
-        val freshChapters = fresh.getBookChapters()
-        if (!freshChapters.isNullOrEmpty()) {
-            existing.bookChapters = freshChapters
-            existing.chaptersCount = freshChapters.size
-            existing.lastChapter = freshChapters.lastOrNull()?.title ?: existing.lastChapter
+        if (existingChapters.isNullOrEmpty() || !freshChapters.isNullOrEmpty()) {
+            if (!fresh.lastChapter.isNullOrBlank()) {
+                existing.lastChapter = fresh.lastChapter
+            }
+            if (fresh.chaptersCount > 0) {
+                existing.chaptersCount = fresh.chaptersCount
+            }
         }
         BookRepository.getInstance().saveCollBook(existing)
     }

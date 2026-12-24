@@ -12,9 +12,9 @@ Reader 是一款主打 **纯端侧离线认知引擎（`NovelGuardNet` 12 层双
 flowchart TD
     A["1. 下载缓存与推理解耦 (P0 前台优先 / P1 探针包 / P2 全本倒序静默缓存)"] --> B["2. V9DynamicProbePlanner 自适应动态探针 (短书全扫 / 长书早停与 A-B-C 扩张)"]
     B --> C["3. 逆练 NovelGuardNet 12L Transformer (单次全章前向 + 216 维注意力断层探针)"]
-    C --> D["4. 单书在线认知层 (Titans 快权重 + HippoRAG 图扩散 + 三态状态机)"]
-    D -- "MAIN (确认主线)" --> E["更新 40-54 KB 本地 .nv9m 记忆快照"]
-    D -- "SUSPENDED_BRANCH (支线暂挂)" --> F["隔离待定栈，等待后文实体汇合回溯转正"]
+    C --> D["4. 轻量记忆与三态判定 (V9CoreCastExtractor Top-32 锚点 + 三态分支)"]
+    D -- "MAIN (确认主线)" --> E["更新约 12-18 KB 本地 .nv9m 记忆快照"]
+    D -- "SUSPENDED_BRANCH (边界挂起)" --> F["保守保护（不标错章、不触发异常熔断）"]
     D -- "CIRCUIT_BROKEN (确认异常)" --> G["5. V9SurgicalChapterStitcher 跨源段落级缝合与前台诊断复用"]
     E --> H["目录角标与 0 ms 重启缓存 (SourceEngineV8MarkCache / SourceEngineCatalogMarkRegistry)"]
     F --> H
@@ -38,7 +38,7 @@ flowchart TD
 | **3. 全书双轨记忆回看断层** | `r_style`（`pos 1..8 M_style`）+ `r_plot`（`pos 9..24 M_plot` + `prev_tail`） | 将全书文风底色与剧情记忆钉在 25 个不旋转前缀槽；异书入侵会触发文风+剧情双重断层，而正常切视角时 `r_style` 与 `r_local_prev` 依然稳健 | **整章外书入侵 vs 合法切配角视角/新地图** |
 | **4. 双向后向汇合反照** | `r_local_next`（当前章 `p_{>t}` 及可选 `next`） | 利用双向 Transformer 的后向注意力通道：即便章节前半段全是陌生角色，只要后文接回主线，后向注意力会反向照亮前文段落 | **防止把合理伏笔铺垫与群像支线误杀成错章** |
 
-### 2. 端侧学生模型 `NovelGuardNet` 规格
+### 2. 端侧模型 `NovelGuardNet` 规格
 
 模型基于无偏置 **12 层双向 RoFormerV2** 改造（[ml/model/novel_guard_net.py](ml/model/novel_guard_net.py)、[ml/train/train_student.py](ml/train/train_student.py)），以 **选择性混合精度 INT8** 导出为自包含 ONNX：
 
@@ -47,7 +47,7 @@ flowchart TD
 | 骨干架构 | 12 层无偏置双向 `RoFormerV2` | `hidden_size = 768`、`12` 注意力头（`head_dim = 64`）、`intermediate_size = 3072`、无参 FP32 安全 `RMSNorm` |
 | 位置编码与长窗口 | 纯实数 **NTK-RoPE**（`base = 100000.0`, `max_pos = 4096`） | 分块 Q-chunked Attention（`chunk_size = 512`），适配 ONNX 与移动端有界显存 |
 | 词表与输入打包 | 字符级中文词表（`vocab_size = 12,000`） | 自适应窗口：`fast_seq_len = 1280` / 边界二次重算 `full_seq_len = 2048`（最多 `96` 段） |
-| 混合精度量化 | **`layers.0..9` INT8 + `layers.10..11` FP32** | 体积 `174.74 MiB`（`183,224,187 B`）；保住顶层 2 层探针层 FP32 实现 **量化二分类 F1 掉点 `0.00`** |
+| 混合精度量化 | **`layers.0..9` INT8 + `layers.10..11` FP32** | 体积 `174.74 MiB`（`183,224,221 B`）；保住顶层 2 层探针层 FP32，`real_int8` 二分类 F1 掉点仅 **`0.0014`**（`L=2048` 决策一致率 **`99.75%`**） |
 | 推理运行时 | `onnxruntime-android:1.26.0`（`arm64-v8a`） | `OptLevel.ALL_OPT`，最多 `4` 线程；空闲 **60 秒**（`IDLE_RELEASE_MS = 60_000L`）自动释放 Native 内存 |
 
 ### 3. 25 个不旋转前缀记忆槽（Prefix Memory Tokens）
@@ -80,16 +80,16 @@ flowchart TD
 1. **文风一致性头（`style_vec`, `style_match`）**：输出 128 维 L2 归一化文风向量与匹配 logit（训练期挂载梯度反转层 GRL 对抗分支剥离显式噪声，推理期零开销剔除）。
 2. **段落级与整章多任务检测头（`para_contam_logits`, `para_gain_pred`, `para_probe_summary`, `chapter_logits`, `soup_logit`）**：将每段隐藏态 `768` 维 + 注意力探针 `216` 维 + 记忆余弦统计 `6` 维拼接后送入 **双层 1D-CNN（`kernel = 3, 5`）**，同步预测逐段污染概率、信息连续性预测曲线、3 维探针摘要、整章 5 分类（正常连续 / 整章外书 / 半章拼接 / 乱序碎片错章 / 非正文占位）以及碎片化异常指数。
 3. **切点指针头（`cut_logits`，含索引 `P` 的 `NO_CUT` 槽）**：将 `h_t`、隐状态一阶差分 **`h_t - h_{t-1}`** 与 **216 维注意力探针一阶差分 `probe_t - probe_{t-1}`** 拼接输入 MLP，精准捕捉半章缝合那一刻的注意力跃变切口。
-4. **门控记忆更新与快权重嵌入头（`mem_style_next`, `mem_plot_next`, `ttt_embed`）**：使用双路 GRU 门控残差网络在固定 `384` 维空间内生成下一章 `M_style` / `M_plot` 候选记忆，并输出供端侧 Titans 在线测试时更新使用的 `128` 维 `ttt_embed`。
+4. **门控记忆更新头（`mem_style_next`, `mem_plot_next`, `ttt_embed`）**：使用双路 GRU 门控残差网络在固定 `384` 维空间内生成下一章 `M_style` / `M_plot` 候选记忆；ONNX 接口仍保留 `128` 维 `ttt_embed` 输出张量以兼容契约（当前端侧已精简掉在线 MLP 更新，直接使用门控记忆槽与文风质心）。
 
 ---
 
 ## 单书在线认知记忆、动态探针与跨源缝合
 
-1. **三层认知记忆与防误杀状态机**（`source-engine/.../content/v9/`）：
-   - **Titans 快权重记忆**（`V9TitansFastWeightMemory`）：每本书维护一个 `128 → 64 → 128` 残差 MLP，通过惊奇度梯度与权重衰减在线验证句法/世界观兼容性，触发异常免疫排斥。
-   - **HippoRAG 实体关联图**（`V9HippoRagGraph`）：新视角人物先进入待定子图，后续章节一旦与主线实体同框，通过 **Personalized PageRank（个性化图扩散）** 能量回流实现回溯转正。
-   - **三态分支状态机**（`V9ThreeStateBranchMachine`）：在 `MAIN`（放行更新）、`SUSPENDED_BRANCH`（支线挂起保护）、`CIRCUIT_BROKEN`（确认异常熔断）之间流转，并持久化为紧凑的二进制 `.nv9m` 快照（约 **`40–54 KB`/书**，`V9BookMemoryFileStore`）。
+1. **轻量单书神经记忆与三态判定**（`source-engine/.../content/v9/`）：
+   - **紧凑 `.nv9m` 神经记忆快照**（`V9BookMemorySnapshot`，`"NV10"` v2）：已移除旧版 `33 KB` Titans 在线 MLP 与 HippoRAG 图扩散块，仅保留模型实际消费的 `memStyle`（`8 × 384` float16）、`memPlot`（`16 × 384` float16）、`styleCentroid`（`128` float32）与 `coreCast`；固定未压缩载荷 **`18.9 KB`**（旧版 `"NV9M"` v1 为 `52.5 KB`），真机压缩落盘实测约 **`12–18 KB`/书**（`V9BookMemoryFileStore`，兼容读取旧 v1 文件）。
+   - **核心角色锚点提取**（`V9CoreCastExtractor`）：单遍提取高频确认核心角色名（`O(1)` 哈希查找，上限 **`32`** 个/书），用于保护合法切视角并辅助识别同作者异书。
+   - **三态分支判定**（`V9CognitiveChapterValidator` 内 `V9BranchState`）：直接依据模型校准输出与 `coreCast` 锚点命中，在 `MAIN`（放行更新记忆）、`SUSPENDED_BRANCH`（边界挂起保护，避免误报）、`CIRCUIT_BROKEN`（确认异常）之间判定。
 2. **下载缓存与纯本地推理解耦**（`SourceEngineLocalChapterDownloader` + `SourceEngineV9LocalInferenceEngine`）：
    - `System 1` 仅负责按优先级下载 `.txt` 缓存并避让前台翻页（`waitForForegroundNetworkIdle`），完全不碰 ONNX；
    - `System 2` 纯消费本地磁盘缓存（`usedNetwork = false`），开关关闭时零下载、零推理、零前台 ONNX 调用。
@@ -112,7 +112,7 @@ flowchart TD
 | **书尾异常检出（`Complete-v2`）** | `72` 尾章异常 | **Precision `100%` / Recall `79.17%` / F1 `0.8837`** |
 | **真实线上错章实采集** | 线上实采样本 | **F1 = `98.74%`，误报仅 `0.88%`** |
 | **半章拼接切点定位** | 千本 `1,007` 次 + 全书 `24` 次 | **`±1` 段命中率 `95.06% ~ 100.0%`**，平均误差 **`0.18–0.34` 段（`3–9` 字）** |
-| **验证集分项检出（INT8, `L=1280`）** | 未见作者 `3,600` 章 | 非正文 **`100%`**、半章拼接 **`87.4%`**、乱序碎片错章 **`86.1%`**（孤立单章外书 `14.9%–28.6%` 保守防误杀） |
+| **当前模型验证集校准（INT8, `L=1280`）** | `4,800` 章（`config.json`） | 正常 FPR **`1.92%`**（连续 **`1.18%`** / 切视角 **`2.99%`**）；碎片化异常 **`99.17%`**（AUC `0.9995`）、非正文/占位 **`99.31%`**、半章拼接 **`89.19%`**（`L=2048` 切点 MAE `0.54` 段）；整章异书（同作者/同题材/跨题材） **`38.37% / 57.01% / 61.11%`** 保守防误杀 |
 | **千本跳窗压力盲测总盘（Wave C）** | `1,007 + 24` 本 / `15,604` 章 | 总准确率 **`90.82%`**（P `84.05%` / R `66.28%` / F1 `0.7411` / FPR `3.11%`；注：仅 5 章记忆跨 500 章跳考） |
 | **真机延迟与内存（`PKR110` / `SM8750`）** | ARM64 `threads=4` | `L=1024 p50 = 766 ms`、`L=1280 p50 = 1,108 ms`、`L=2048` 峰值 PSS **`742.0 MB`** |
 | **2,477 章动态探针实机 E2E（《凡人修仙传》）** | `2,451` 正文章 | 总耗时 **`76.88 s`**，仅评估 `48+8` 章（省约 **`97.3%`** 算力），`TOTAL PSS = 605.3 MiB`，**`0` 崩溃** |
@@ -123,7 +123,7 @@ flowchart TD
 
 为保持 Git 仓库轻量，**`model_quantized.onnx`（`174.74 MiB`）不提交至 Git 历史**，而是托管于 GitHub Release，并通过清单与脚本做 SHA-256 校验：
 
-- **Release 标签**：[`v9-model-v3-stage2c-early-l1011`](https://github.com/mobileAiDev/reader/releases/tag/v9-model-v3-stage2c-early-l1011)
+- **Release 标签**：[`v10-model-dual-teacher-stage2c-l1011`](https://github.com/mobileAiDev/reader/releases/tag/v10-model-dual-teacher-stage2c-l1011)
 - **模型清单**：[app/src/main/assets/novel-guard-v9-onnx/model_manifest.json](app/src/main/assets/novel-guard-v9-onnx/model_manifest.json)（随仓保留 `config.json` 与 `vocab.txt`）
 - **拉取模型到本地**：
   ```bash
@@ -143,8 +143,7 @@ flowchart TD
   - `ml/train/`：两阶段训练与 Gate 5 阈值校准（`train_student.py`, `calibrate.py`）
 - **Kotlin 核心引擎（`source-engine`）**：[source-engine/src/main/kotlin/com/ldp/reader/sourceengine/content/v9/](source-engine/src/main/kotlin/com/ldp/reader/sourceengine/content/v9/)
   - `V9NovelGuardModel.kt` / `V9Tokenizer.kt`：纯 Kotlin 分词与 ONNX 推理封装
-  - `V9CognitiveChapterValidator.kt` / `V9BookMemorySnapshot.kt`：认知编排、`.nv9m` 二进制快照与只读隔离
-  - `V9TitansFastWeightMemory.kt` / `V9HippoRagGraph.kt` / `V9ThreeStateBranchMachine.kt`：快权重记忆、图扩散与三态状态机
+  - `V9CognitiveChapterValidator.kt` / `V9BookMemorySnapshot.kt`：模型直出校验、`Top-32` `coreCast` 锚点提取、三态判定与 `.nv9m`（`"NV10"` v2）二进制快照
   - `V9DynamicProbePlanner.kt`：自适应长书动态探针与 A/B/C 扩张规划器
   - `V9SurgicalChapterStitcher.kt` / `V9CrossSourceVerifier.kt`：跨源错位对齐与段落级基因缝合
 - **App 端侧解耦调度**：[app/src/main/java/com/ldp/reader/source/](app/src/main/java/com/ldp/reader/source/)

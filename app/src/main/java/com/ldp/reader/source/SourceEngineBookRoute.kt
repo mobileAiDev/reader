@@ -48,6 +48,10 @@ object SourceEngineBookRoute {
         return stableSourceBookKey(payload.sourceUrl, payload.bookUrl)
     }
 
+    fun sourceBookKey(sourceUrl: String, bookUrl: String): String {
+        return stableSourceBookKey(sourceUrl, bookUrl)
+    }
+
     fun sourceKey(book: SourceBook): String {
         return book.source.sourceUrl.trim().ifBlank { sourceBookKey(book) }
     }
@@ -139,6 +143,60 @@ object SourceEngineBookRoute {
 
     private fun stableSourceBookKey(sourceUrl: String, bookUrl: String): String {
         return sourceUrl.trim() + "\n" + bookUrl.trim()
+    }
+
+    /**
+     * Returns a route id aligned to the single source-engine book backing [chapterLinks].
+     * When [currentRouteId] already matches that source-book key, it is returned unchanged.
+     * When [chapterLinks] spans multiple sources or has no decodable source-engine chapters,
+     * [currentRouteId] is returned unchanged so callers never guess across sources.
+     */
+    fun reconcileRouteIdWithChapterLinks(
+        currentRouteId: String?,
+        chapterLinks: Iterable<String?>,
+        fallbackName: String = "",
+        fallbackAuthor: String = "",
+        fallbackCover: String = "",
+        fallbackIntro: String = "",
+        fallbackLastChapter: String = ""
+    ): String? {
+        var matchedPayload: ChapterPayload? = null
+        var matchedKey: String? = null
+        for (link in chapterLinks) {
+            if (link.isNullOrBlank() || !isChapterId(link)) continue
+            val payload = runCatching { decodeChapterId(link) }.getOrNull() ?: continue
+            if (payload.sourceUrl.isBlank() || payload.bookUrl.isBlank()) continue
+            val key = stableSourceBookKey(payload.sourceUrl, payload.bookUrl)
+            if (matchedKey == null) {
+                matchedKey = key
+                matchedPayload = payload
+            } else if (matchedKey != key) {
+                return currentRouteId
+            }
+        }
+        val chapterPayload = matchedPayload ?: return currentRouteId
+        val chapterKey = matchedKey ?: return currentRouteId
+        val existingPayload = currentRouteId
+            ?.takeIf(::isBookId)
+            ?.let { id -> runCatching { decodeBookId(id) }.getOrNull() }
+        if (existingPayload != null && sourceBookKey(existingPayload) == chapterKey) {
+            return currentRouteId
+        }
+        val alignedPayload = BookPayload(
+            sourceUrl = chapterPayload.sourceUrl,
+            bookUrl = chapterPayload.bookUrl,
+            name = chapterPayload.bookName.ifBlank { existingPayload?.name ?: fallbackName },
+            author = chapterPayload.author.ifBlank { existingPayload?.author ?: fallbackAuthor },
+            coverUrl = existingPayload?.coverUrl?.ifBlank { fallbackCover } ?: fallbackCover,
+            intro = existingPayload?.intro?.ifBlank { fallbackIntro } ?: fallbackIntro,
+            kind = existingPayload?.kind.orEmpty(),
+            lastChapter = fallbackLastChapter.ifBlank { existingPayload?.lastChapter.orEmpty() },
+            coverCandidates = coverCandidates(
+                existingPayload?.coverUrl?.ifBlank { fallbackCover } ?: fallbackCover,
+                existingPayload?.coverCandidates.orEmpty()
+            )
+        )
+        return BOOK_PREFIX + encode(alignedPayload)
     }
 
     data class BookPayload(

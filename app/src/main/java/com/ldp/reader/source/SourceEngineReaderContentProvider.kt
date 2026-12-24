@@ -209,7 +209,14 @@ class SourceEngineReaderContentProvider internal constructor(
     private val v9DecoupledPipelineEnabled: () -> Boolean = { SourceEngineV8BgeModelProvider.isV9ModelBundled() },
     private val v9Validator: ((V8SourceRunRequest) -> V8SourceRunResult)? = null,
     private val v8MaintenanceLifecycleListener: SourceEngineMaintenanceLifecycleListener? = null,
-    private val strictSingleSourceLock: () -> Boolean = { true }
+    private val strictSingleSourceLock: () -> Boolean = { true },
+    private val catalogMarksPersister: (
+        sourceBookKey: String,
+        bookName: String?,
+        author: String?,
+        marks: List<V8ChapterMarkResult>,
+        catalogIdentity: SourceEngineCatalogMarkRegistry.CatalogIdentity?
+    ) -> Unit = { _, _, _, _, _ -> }
 ) : ReaderContentProvider {
     override val providerName: String = "source-engine"
     private val searchRanker = BookSearchRanker()
@@ -7581,7 +7588,8 @@ class SourceEngineReaderContentProvider internal constructor(
         requestPriority: SourceRequestPriority = SourceRequestPriority.FOREGROUND,
         maintenanceOnly: Boolean = false,
         mode: SourceContentTierMode = SourceContentTierMode.FULL,
-        currentChapterIndex: Int = -1
+        currentChapterIndex: Int = -1,
+        p1ProbeOnly: Boolean = false
     ): Boolean {
         return prepareBookContentTierResult(
             bookId = bookId,
@@ -7591,7 +7599,8 @@ class SourceEngineReaderContentProvider internal constructor(
             requestPriority = requestPriority,
             maintenanceOnly = maintenanceOnly,
             mode = mode,
-            currentChapterIndex = currentChapterIndex
+            currentChapterIndex = currentChapterIndex,
+            p1ProbeOnly = p1ProbeOnly
         ).isReady
     }
 
@@ -7603,7 +7612,8 @@ class SourceEngineReaderContentProvider internal constructor(
         requestPriority: SourceRequestPriority = SourceRequestPriority.FOREGROUND,
         maintenanceOnly: Boolean = false,
         mode: SourceContentTierMode = SourceContentTierMode.FULL,
-        currentChapterIndex: Int = -1
+        currentChapterIndex: Int = -1,
+        p1ProbeOnly: Boolean = false
     ): SourceContentTierPrepareResult =
         withSourceRequestScope("contentTier", bookId, requestPriority) {
             withContext(activeSourceRequestDispatcher()) {
@@ -7649,12 +7659,21 @@ class SourceEngineReaderContentProvider internal constructor(
                         priority = V8ValidationPriority.BACKGROUND,
                         scope = v8ValidationScopeForContentTier(mode),
                         bookId = bookId,
-                        collBookBean = collBookBean
+                        collBookBean = collBookBean,
+                        p1ProbeOnly = p1ProbeOnly
                     )
                 }
                 scheduleV8Once("reading-tier-persisted")
                 if (strictSingleSourceLock() || (v9DecoupledPipelineEnabled() && !maintenanceOnly)) {
-                    val primaryResolved = cachedResolvedBook(waterfall, sourceBook)
+                    val primaryResolved = cachedResolvedBook(waterfall, sourceBook)?.also { resolved ->
+                        if (strictSingleSourceLock()) {
+                            synchronized(waterfall.verifiedBooks) {
+                                if (waterfall.verifiedBooks.none { sourceBookKey(it.book) == sourceBookKey(resolved.book) }) {
+                                    waterfall.verifiedBooks.add(0, resolved)
+                                }
+                            }
+                        }
+                    }
                         ?: v8ValidationResolvedBookForContentTier(waterfall, collBookBean, mode)
                             ?.takeIf { !strictSingleSourceLock() || sourceBookKey(it.book) == sourceBookKey(sourceBook) }
                         ?: loadReadableBookWithTimeout(sourceBook, detailProbeEngine, DETAIL_PROBE_TIMEOUT_MS)?.also { resolved ->
@@ -7934,24 +7953,127 @@ class SourceEngineReaderContentProvider internal constructor(
         )
         var retryBooks = 0
         val currentCacheCandidates = candidates.filter { candidate -> candidate.cacheState == V8MaintenanceCacheState.CURRENT }
-        val coldCandidates = candidates.filterNot { candidate -> candidate.cacheState == V8MaintenanceCacheState.CURRENT }
+        val coldCandidates = candidates
+            .filterNot { candidate -> candidate.cacheState == V8MaintenanceCacheState.CURRENT }
+            .sortedWith(
+                compareByDescending<V8MaintenanceBook> { candidate ->
+                    val routeId = sourceEngineRouteBookId(candidate.book)
+                    bookHasAnyChapterCacheFiles(candidate.book.get_id(), routeId)
+                }
+                    .thenBy { candidate -> candidate.cacheState.sortOrder }
+                    .thenByDescending { candidate -> candidate.book.lastRead.orEmpty() }
+                    .thenByDescending { candidate -> candidate.book.updated.orEmpty() }
+                    .thenBy { candidate -> candidate.book.title.orEmpty() }
+            )
+        // Immediately restore & persist marks for all CURRENT books before long Phase 1/2 work begins.
+        val phase2CurrentCandidates = ArrayList<V8MaintenanceBook>()
+        for (candidate in currentCacheCandidates) {
+            val routeId = sourceEngineRouteBookId(candidate.book) ?: continue
+            val cached = candidate.cache.cacheIdentity?.let { identity -> v8MarkCache.load(identity) }
+            val restored = cached
+                ?.let { current -> recordCachedV8Marks(current, "maintenance-current-cache", "maintenance") }
+                ?: false
+            val cachedCoveredCount = cached?.targetChapterIndexes?.distinct()?.size ?: 0
+            val hasUncoveredCachedFiles = cached != null &&
+                cachedCoveredCount < cached.identity.catalogSize &&
+                bookCacheFolderHasMoreChapterFiles(candidate.book.get_id(), routeId, cachedCoveredCount)
+            val skipHealthyPhase2 = shouldSkipPostP2SweepForHealthyProbe(cached)
+            val ready = cached != null &&
+                restored &&
+                cachedV8MarksCanSkip(cached, V8ValidationScope.FULL) &&
+                (!hasUncoveredCachedFiles || skipHealthyPhase2)
+            if (ready && hasUncoveredCachedFiles && skipHealthyPhase2) {
+                AiBridgeTrace.event(
+                    "source_catalog_v8_maintenance_phase2_skipped_healthy",
+                    candidate.book.title.orEmpty(),
+                    AiBridgeTrace.fields(
+                        "source" to cached!!.sourceLabel,
+                        "stage" to "current-cache",
+                        "covered" to cachedCoveredCount,
+                        "catalog" to cached.identity.catalogSize
+                    )
+                )
+            }
+            if (!ready) {
+                phase2CurrentCandidates.add(candidate)
+            }
+        }
+        // Phase 1: fast P1 dynamic probes across all stale/missing books (cached books first) so tail rot
+        // across the whole shelf is discovered quickly without waiting behind hours of P2 sweeps.
+        val phase2ColdCandidates = ArrayList<V8MaintenanceBook>()
         if (coldCandidates.isNotEmpty()) {
             acquireMaintenanceForegroundHold()
             try {
+                val p1SucceededCandidates = ArrayList<V8MaintenanceBook>()
                 for (candidate in coldCandidates) {
-                    retryBooks += runLowPriorityV8MaintenanceBook(candidate)
+                    val retries = runLowPriorityV8MaintenanceBook(
+                        candidate = candidate,
+                        p1ProbeOnly = true,
+                        timeoutMs = V8_MAINTENANCE_P1_BOOK_TIMEOUT_MS
+                    )
+                    retryBooks += retries
+                    if (retries == 0) {
+                        p1SucceededCandidates.add(candidate)
+                    }
+                }
+                if (p1SucceededCandidates.isNotEmpty()) {
+                    val postPhase1Summaries = v8MarkCache.summaries()
+                    for (candidate in p1SucceededCandidates) {
+                        val postState = v8MaintenanceCacheState(candidate.book, postPhase1Summaries)
+                        val postCached = postState.cacheIdentity?.let { identity -> v8MarkCache.load(identity) }
+                        if (shouldSkipPostP2SweepForHealthyProbe(postCached)) {
+                            AiBridgeTrace.event(
+                                "source_catalog_v8_maintenance_phase2_skipped_healthy",
+                                candidate.book.title.orEmpty(),
+                                AiBridgeTrace.fields(
+                                    "source" to postCached!!.sourceLabel,
+                                    "stage" to "post-phase1",
+                                    "covered" to postCached.targetChapterIndexes.distinct().size,
+                                    "catalog" to postCached.identity.catalogSize
+                                )
+                            )
+                        } else {
+                            phase2ColdCandidates.add(candidate)
+                        }
+                    }
                 }
             } finally {
-                releaseMaintenanceForegroundHold("cycle-finished")
+                releaseMaintenanceForegroundHold("cycle-phase1-finished")
             }
         }
-        currentCacheCandidates.chunked(V8_MAINTENANCE_CACHED_BOOK_CONCURRENCY).forEach { chunk ->
+        // Phase 2: finish offline P2 sweeps for partial CURRENT books first (smallest first), then Phase 1 books.
+        val sortedPhase2Current = phase2CurrentCandidates.sortedWith(
+            compareByDescending<V8MaintenanceBook> { candidate -> candidate.book.lastRead.orEmpty() }
+                .thenBy { candidate -> candidate.book.chaptersCount }
+                .thenBy { candidate -> candidate.book.title.orEmpty() }
+        )
+        sortedPhase2Current.chunked(V8_MAINTENANCE_CACHED_BOOK_CONCURRENCY).forEach { chunk ->
             val retries = supervisorScope {
                 chunk.map { candidate ->
-                    async { runLowPriorityV8MaintenanceBook(candidate) }
+                    async {
+                        runLowPriorityV8MaintenanceBook(
+                            candidate = candidate,
+                            p1ProbeOnly = false,
+                            timeoutMs = V8_MAINTENANCE_BOOK_TIMEOUT_MS
+                        )
+                    }
                 }.awaitAll()
             }
             retryBooks += retries.sum()
+        }
+        if (phase2ColdCandidates.isNotEmpty()) {
+            acquireMaintenanceForegroundHold()
+            try {
+                for (candidate in phase2ColdCandidates) {
+                    retryBooks += runLowPriorityV8MaintenanceBook(
+                        candidate = candidate,
+                        p1ProbeOnly = false,
+                        timeoutMs = V8_MAINTENANCE_BOOK_TIMEOUT_MS
+                    )
+                }
+            } finally {
+                releaseMaintenanceForegroundHold("cycle-phase2-finished")
+            }
         }
         AiBridgeTrace.event(
             "source_catalog_v8_maintenance_cycle_finished",
@@ -7964,7 +8086,11 @@ class SourceEngineReaderContentProvider internal constructor(
         return retryBooks
     }
 
-    private suspend fun runLowPriorityV8MaintenanceBook(candidate: V8MaintenanceBook): Int {
+    private suspend fun runLowPriorityV8MaintenanceBook(
+        candidate: V8MaintenanceBook,
+        p1ProbeOnly: Boolean = false,
+        timeoutMs: Long = V8_MAINTENANCE_BOOK_TIMEOUT_MS
+    ): Int {
         val book = candidate.book
         val routeId = sourceEngineRouteBookId(book) ?: return 0
         AiBridgeTrace.event(
@@ -7985,8 +8111,14 @@ class SourceEngineReaderContentProvider internal constructor(
             val restored = cached
                 ?.let { current -> recordCachedV8Marks(current, "maintenance-current-cache", "maintenance") }
                 ?: false
+            val cachedCoveredCount = cached?.targetChapterIndexes?.distinct()?.size ?: 0
+            val hasUncoveredCachedFiles = cached != null &&
+                cachedCoveredCount < cached.identity.catalogSize &&
+                bookCacheFolderHasMoreChapterFiles(book.get_id(), routeId, cachedCoveredCount)
             val currentCacheReady = cached?.let { current ->
-                restored && cachedV8MarksCanSkip(current, V8ValidationScope.FULL)
+                restored &&
+                    cachedV8MarksCanSkip(current, V8ValidationScope.FULL) &&
+                    (!hasUncoveredCachedFiles || shouldSkipPostP2SweepForHealthyProbe(current))
             } ?: false
             if (currentCacheReady) {
                 AiBridgeTrace.event(
@@ -8018,7 +8150,9 @@ class SourceEngineReaderContentProvider internal constructor(
         val ready = runLowPriorityContentTierMaintenance(
             book = book,
             routeId = routeId,
-            triggerV8 = true
+            triggerV8 = true,
+            p1ProbeOnly = p1ProbeOnly,
+            timeoutMs = timeoutMs
         )
         AiBridgeTrace.event(
             "source_catalog_v8_maintenance_book_finished",
@@ -8026,6 +8160,7 @@ class SourceEngineReaderContentProvider internal constructor(
             AiBridgeTrace.fields(
                 "ready" to (ready == true),
                 "timeout" to (ready == null),
+                "p1ProbeOnly" to p1ProbeOnly,
                 "route" to routeId,
                 "cacheState" to candidate.cacheState.name.lowercase()
             )
@@ -8037,10 +8172,12 @@ class SourceEngineReaderContentProvider internal constructor(
     private suspend fun runLowPriorityContentTierMaintenance(
         book: CollBookBean,
         routeId: String,
-        triggerV8: Boolean
+        triggerV8: Boolean,
+        p1ProbeOnly: Boolean = false,
+        timeoutMs: Long = V8_MAINTENANCE_BOOK_TIMEOUT_MS
     ): Boolean? {
         waitForForegroundNetworkIdle("v8-maintenance", book.title)
-        return withTimeoutOrNull(V8_MAINTENANCE_BOOK_TIMEOUT_MS) {
+        return withTimeoutOrNull(timeoutMs) {
             prepareBookContentTier(
                 bookId = routeId,
                 collBookBean = book,
@@ -8048,7 +8185,8 @@ class SourceEngineReaderContentProvider internal constructor(
                 triggerV8 = triggerV8,
                 requestPriority = SourceRequestPriority.BACKGROUND,
                 maintenanceOnly = true,
-                mode = SourceContentTierMode.FULL
+                mode = SourceContentTierMode.FULL,
+                p1ProbeOnly = p1ProbeOnly
             )
         }
     }
@@ -8117,7 +8255,8 @@ class SourceEngineReaderContentProvider internal constructor(
         }
         if (summaries.isEmpty()) return V8MaintenanceCacheSnapshot(V8MaintenanceCacheState.MISSING)
         val current = summaries.firstOrNull { summary ->
-            summary.identity.catalogSize == book.chaptersCount &&
+            (routeSourceBookKey == null || summary.identity.sourceBookKey == routeSourceBookKey) &&
+                summary.identity.catalogSize == book.chaptersCount &&
                 maintenanceLastTitleCompatible(summary.identity.lastTitle, book.lastChapter)
         }
         if (current != null) {
@@ -8173,11 +8312,47 @@ class SourceEngineReaderContentProvider internal constructor(
     }
 
     private fun sourceEngineRouteBookId(book: CollBookBean): String? {
-        return when {
+        val currentRoute = when {
             SourceEngineBookRoute.isBookId(book.bookIdInBiquge) -> book.bookIdInBiquge
             SourceEngineBookRoute.isBookId(book.get_id()) -> book.get_id()
             else -> null
         }
+        val chapters = book.getBookChapters()
+        if (!chapters.isNullOrEmpty()) {
+            return SourceEngineBookRoute.reconcileRouteIdWithChapterLinks(
+                currentRouteId = currentRoute,
+                chapterLinks = chapters.map { it.link },
+                fallbackName = book.title.orEmpty(),
+                fallbackAuthor = book.author.orEmpty(),
+                fallbackCover = book.cover.orEmpty(),
+                fallbackIntro = book.shortIntro.orEmpty(),
+                fallbackLastChapter = book.lastChapter.orEmpty()
+            )
+        }
+        return currentRoute
+    }
+
+    private fun bookCacheFolderHasMoreChapterFiles(
+        shelfBookId: String?,
+        routeBookId: String?,
+        coveredCount: Int
+    ): Boolean {
+        val ids = listOfNotNull(
+            shelfBookId?.takeIf { it.isNotBlank() },
+            routeBookId?.takeIf { it.isNotBlank() }
+        ).distinct()
+        return ids.any { id ->
+            val dir = runCatching { File(bookCacheFolderPath(id)) }.getOrNull() ?: return@any false
+            if (!dir.isDirectory) return@any false
+            val count = dir.listFiles { file ->
+                file.isFile && file.name.endsWith(FileUtils.SUFFIX_CHAPTER_CACHE) && file.length() > 0L
+            }?.size ?: 0
+            count > coveredCount
+        }
+    }
+
+    private fun bookHasAnyChapterCacheFiles(shelfBookId: String?, routeBookId: String?): Boolean {
+        return bookCacheFolderHasMoreChapterFiles(shelfBookId, routeBookId, coveredCount = 0)
     }
 
     private fun scheduleV8ValidationForTrustedSources(
@@ -8220,7 +8395,8 @@ class SourceEngineReaderContentProvider internal constructor(
         priority: V8ValidationPriority = V8ValidationPriority.BACKGROUND,
         scope: V8ValidationScope = V8ValidationScope.FULL,
         bookId: String? = null,
-        collBookBean: CollBookBean? = null
+        collBookBean: CollBookBean? = null,
+        p1ProbeOnly: Boolean = false
     ): List<Job> {
         if (!wrongChapterAnalysisEnabled()) {
             AiBridgeTrace.event(
@@ -8352,7 +8528,8 @@ class SourceEngineReaderContentProvider internal constructor(
                                         trackerKey = trackerKey,
                                         validationJob = validationJob,
                                         cacheIdentity = cacheIdentity,
-                                        v8RequestScope = v8RequestScope
+                                        v8RequestScope = v8RequestScope,
+                                        p1ProbeOnly = p1ProbeOnly
                                     )
                                 } else {
                                     withContext(sourceRequestContext(v8RequestScope)) {
@@ -8594,7 +8771,8 @@ class SourceEngineReaderContentProvider internal constructor(
         trackerKey: String,
         validationJob: Job?,
         cacheIdentity: SourceEngineV8MarkCache.Identity,
-        v8RequestScope: SourceRequestScope
+        v8RequestScope: SourceRequestScope,
+        p1ProbeOnly: Boolean = false
     ) {
         val rawStoryChapters = extractStoryChapters(resolved)
         val storyChapters = if (rawStoryChapters.size >= 2 &&
@@ -8688,6 +8866,7 @@ class SourceEngineReaderContentProvider internal constructor(
                 val p1ProbeActive = AtomicBoolean(true)
                 val p2SweepLock = Any()
                 var p1Done = false
+                var p1EarlyStoppedHealthy = false
                 var needsPostP2IncrementalSweep = false
                 cacheBookIds.firstOrNull()?.let { cacheId ->
                     SourceEngineContentCachePolicy.markFreshForFolder(File(bookCacheFolderPath(cacheId)))
@@ -8744,41 +8923,70 @@ class SourceEngineReaderContentProvider internal constructor(
                         val finished = dlSummary
                         if (finished != null && !finished.disabled) {
                             enforcePerBookCacheQuotaForStoryChapters(cacheBookIds.firstOrNull(), storyChapters)
-                            val runSweepNow = if (finished.downloaded > 0 && wrongChapterAnalysisEnabled()) {
+                            val hasUnevaluatedCached = hasUnevaluatedLocalCacheChapters(
+                                storyChapters = storyChapters,
+                                cached = v8MarkCache.load(cacheIdentity),
+                                cacheBookIds = cacheBookIds
+                            )
+                            val shouldCheckSweep = !p1ProbeOnly &&
+                                (finished.downloaded > 0 || hasUnevaluatedCached) &&
+                                wrongChapterAnalysisEnabled()
+                            val sweepDecision = if (shouldCheckSweep) {
                                 synchronized(p2SweepLock) {
                                     if (!p1Done) {
                                         needsPostP2IncrementalSweep = true
-                                        false
+                                        "deferred"
+                                    } else if (p1EarlyStoppedHealthy) {
+                                        "skip_healthy"
                                     } else {
-                                        true
+                                        "run"
                                     }
                                 }
                             } else {
-                                false
+                                "none"
                             }
-                            if (runSweepNow &&
-                                v8ValidationTracker.activeJob(trackerKey) == null &&
-                                v8MarkCache.load(cacheIdentity) != null
-                            ) {
-                                runCatching {
-                                    runLocalCacheOnlyV9InferenceInternal(
-                                        waterfall = waterfall,
-                                        resolved = resolved,
-                                        storyChapters = storyChapters,
-                                        cacheBookIds = cacheBookIds,
-                                        cacheIdentity = cacheIdentity,
-                                        validationKey = validationKey,
-                                        trackerKey = trackerKey,
-                                        validationJob = null,
-                                        sourceKey = sourceKey,
-                                        memorySourceKey = memorySourceKey,
-                                        wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
-                                        downloadDone = AtomicBoolean(true),
-                                        reason = "p2-full-cache-complete",
-                                        diagnosticSink = diagnosticSink,
-                                        focusChapterIndex = resolveReadingFocusChapterIndex(focusKeys),
-                                        allowIncrementalSweep = true
+                            val cachedSkipHealthy = sweepDecision == "run" &&
+                                shouldSkipPostP2SweepForHealthyProbe(v8MarkCache.load(cacheIdentity))
+                            if (sweepDecision == "skip_healthy" || cachedSkipHealthy) {
+                                AiBridgeTrace.event(
+                                    "source_v9_post_p2_sweep_skipped_healthy",
+                                    resolved.detail.name,
+                                    AiBridgeTrace.fields(
+                                        "source" to sourceKey,
+                                        "reason" to "p2-full-cache-complete"
                                     )
+                                )
+                            }
+                            val runSweepNow = sweepDecision == "run" && !cachedSkipHealthy
+                            if (runSweepNow) {
+                                // P1 may have just set p1Done=true before validationJob's finally clears activeJob.
+                                if (validationJob != null && validationJob.isActive) {
+                                    validationJob.join()
+                                }
+                                if (validationJob?.isCancelled != true &&
+                                    v8ValidationTracker.activeJob(trackerKey) == null &&
+                                    v8MarkCache.load(cacheIdentity) != null
+                                ) {
+                                    runCatching {
+                                        runLocalCacheOnlyV9InferenceInternal(
+                                            waterfall = waterfall,
+                                            resolved = resolved,
+                                            storyChapters = storyChapters,
+                                            cacheBookIds = cacheBookIds,
+                                            cacheIdentity = cacheIdentity,
+                                            validationKey = validationKey,
+                                            trackerKey = trackerKey,
+                                            validationJob = null,
+                                            sourceKey = sourceKey,
+                                            memorySourceKey = memorySourceKey,
+                                            wakeChannel = Channel<Unit>(Channel.CONFLATED).apply { close() },
+                                            downloadDone = AtomicBoolean(true),
+                                            reason = "p2-full-cache-complete",
+                                            diagnosticSink = diagnosticSink,
+                                            focusChapterIndex = resolveReadingFocusChapterIndex(focusKeys),
+                                            allowIncrementalSweep = true
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -8830,13 +9038,36 @@ class SourceEngineReaderContentProvider internal constructor(
                 } finally {
                     p1ProbeActive.set(false)
                 }
+                val healthyEarlyStop = summary.earlyStoppedHealthy ||
+                    shouldSkipPostP2SweepForHealthyProbe(v8MarkCache.load(cacheIdentity))
+                var skippedDeferredHealthy = false
                 val runDeferredSweep = synchronized(p2SweepLock) {
                     p1Done = true
-                    val shouldRun = needsPostP2IncrementalSweep &&
-                        summary.phase == SourceEngineV8ScanPhase.COMPLETED &&
+                    p1EarlyStoppedHealthy = healthyEarlyStop
+                    val hadDeferred = !p1ProbeOnly &&
+                        needsPostP2IncrementalSweep &&
+                        (summary.phase == SourceEngineV8ScanPhase.COMPLETED ||
+                            summary.phase == SourceEngineV8ScanPhase.CACHE_HIT) &&
                         downloadDone.get()
                     needsPostP2IncrementalSweep = false
-                    shouldRun
+                    if (hadDeferred && healthyEarlyStop) {
+                        skippedDeferredHealthy = true
+                        false
+                    } else {
+                        hadDeferred
+                    }
+                }
+                if (skippedDeferredHealthy) {
+                    AiBridgeTrace.event(
+                        "source_v9_post_p2_sweep_skipped_healthy",
+                        resolved.detail.name,
+                        AiBridgeTrace.fields(
+                            "source" to sourceKey,
+                            "reason" to reason,
+                            "processed" to summary.processedCount,
+                            "total" to summary.targetCount
+                        )
+                    )
                 }
                 if (runDeferredSweep &&
                     wrongChapterAnalysisEnabled() &&
@@ -8869,7 +9100,8 @@ class SourceEngineReaderContentProvider internal constructor(
                         expectedJob = validationJob
                     )
                 }
-                if (summary.phase == SourceEngineV8ScanPhase.CANCELLED ||
+                if (p1ProbeOnly ||
+                    summary.phase == SourceEngineV8ScanPhase.CANCELLED ||
                     summary.phase == SourceEngineV8ScanPhase.FAILED
                 ) {
                     if (downloadJob.isActive) {
@@ -9047,16 +9279,25 @@ class SourceEngineReaderContentProvider internal constructor(
                 onMarksUpdated = { marks, coveredIndexes ->
                     val hasDecisive = marks.any { it.state != V8ChapterMarkState.INCONCLUSIVE }
                     if (hasDecisive) {
+                        val catalogIdentity = v8CatalogMarkIdentity(resolved, waterfall)
+                        val bookKeyForMarks = sourceBookKey(resolved.book)
                         v8ChapterMarks[validationKey] = marks.associateBy { it.chapterIndex }
                         SourceEngineCatalogMarkRegistry.record(
-                            sourceBookKey(resolved.book),
+                            bookKeyForMarks,
                             sourceKey,
                             resolved.book.source.sourceUrl,
                             resolved.detail.name,
                             resolved.detail.author,
                             marks,
-                            catalogIdentity = v8CatalogMarkIdentity(resolved, waterfall),
+                            catalogIdentity = catalogIdentity,
                             coveredChapterIndexes = coveredIndexes
+                        )
+                        catalogMarksPersister(
+                            bookKeyForMarks,
+                            resolved.detail.name,
+                            resolved.detail.author,
+                            marks,
+                            catalogIdentity
                         )
                     }
                 },
@@ -9663,6 +9904,31 @@ class SourceEngineReaderContentProvider internal constructor(
             diagnosticsByChapterIndex = emptyMap(),
             memorySnapshot = V9BookMemorySnapshot.empty()
         )
+    }
+
+    private fun shouldSkipPostP2SweepForHealthyProbe(
+        cached: SourceEngineV8MarkCache.CachedMarks?
+    ): Boolean {
+        return cached != null &&
+            cached.probeCompleted == true &&
+            cached.earlyStoppedHealthy == true &&
+            cached.marks.none { it.state.isBadForTail }
+    }
+
+    private fun hasUnevaluatedLocalCacheChapters(
+        storyChapters: List<SourceChapter>,
+        cached: SourceEngineV8MarkCache.CachedMarks?,
+        cacheBookIds: List<String>
+    ): Boolean {
+        if (cacheBookIds.isEmpty() || storyChapters.isEmpty()) {
+            return false
+        }
+        val coveredIndexes = cached?.targetChapterIndexes?.toSet().orEmpty()
+        val fingerprintedIndexes = cached?.inputFingerprintsByChapterIndex?.keys.orEmpty()
+        return storyChapters.any { ch ->
+            (ch.index !in coveredIndexes || ch.index !in fingerprintedIndexes) &&
+                isDiskChapterCached(cacheBookIds, ch)
+        }
     }
 
     private fun hasDirtyEvaluatedLocalCacheChapters(
@@ -12596,6 +12862,13 @@ class SourceEngineReaderContentProvider internal constructor(
             cached.marks,
             catalogIdentity = registryCatalogIdentity,
             coveredChapterIndexes = cached.targetChapterIndexes
+        )
+        catalogMarksPersister(
+            cached.identity.sourceBookKey,
+            cached.identity.bookName,
+            cached.identity.author,
+            cached.marks,
+            registryCatalogIdentity
         )
         AiBridgeTrace.event(
             "source_catalog_v8_cache_marks_restored",
@@ -17604,6 +17877,7 @@ class SourceEngineReaderContentProvider internal constructor(
         private val V8_CROSS_SOURCE_OFFSET_REGEX = Regex("""\boffset=(\d+)\b""")
         private const val V8_MAINTENANCE_INITIAL_DELAY_MS = 30_000L
         private const val V8_MAINTENANCE_INTERVAL_MS = 15 * 60_000L
+        private const val V8_MAINTENANCE_P1_BOOK_TIMEOUT_MS = 10 * 60_000L
         private const val V8_MAINTENANCE_BOOK_TIMEOUT_MS = 30 * 60_000L
         private const val V8_MAINTENANCE_BETWEEN_BOOK_DELAY_MS = 2_000L
         private const val V8_MAINTENANCE_CACHED_BOOK_CONCURRENCY = 4
