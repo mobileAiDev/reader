@@ -1,6 +1,6 @@
 # Reader
 
-搭载 **纯端侧离线 `NovelGuardNet`（12 层双向 RoPE Transformer + ONNX Runtime `1.26.0`）** 的 Android 书籍错章识别与阅读器。
+搭载 **纯端侧离线 `NovelGuardNet`（12 层双向 RoPE Transformer）** 的 Android 书籍错章识别与阅读器。
 
 ## 核心亮点：逆练 Transformer——反向利用注意力断层机制
 
