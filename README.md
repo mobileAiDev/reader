@@ -6,23 +6,6 @@ Reader 是一款主打 **纯端侧离线认知引擎（`NovelGuardNet` 12 层双
 
 ---
 
-## 端到端系统架构总览
-
-```mermaid
-flowchart TD
-    A["1. 下载缓存与推理解耦 (P0 前台优先 / P1 探针包 / P2 全本倒序静默缓存)"] --> B["2. V9DynamicProbePlanner 自适应动态探针 (短书全扫 / 长书早停与 A-B-C 扩张)"]
-    B --> C["3. 逆练 NovelGuardNet 12L Transformer (单次全章前向 + 216 维注意力断层探针)"]
-    C --> D["4. 轻量记忆与三态判定 (V9CoreCastExtractor Top-32 锚点 + 三态分支)"]
-    D -- "MAIN (确认主线)" --> E["更新约 12-18 KB 本地 .nv9m 记忆快照"]
-    D -- "SUSPENDED_BRANCH (边界挂起)" --> F["保守保护（不标错章、不触发异常熔断）"]
-    D -- "CIRCUIT_BROKEN (确认异常)" --> G["5. V9SurgicalChapterStitcher 跨源段落级缝合与前台诊断复用"]
-    E --> H["目录角标与 0 ms 重启缓存 (SourceEngineV8MarkCache / SourceEngineCatalogMarkRegistry)"]
-    F --> H
-    G --> H
-```
-
----
-
 ## 核心亮点：逆练 Transformer——反向利用注意力断层机制
 
 ### 1. 为什么叫“逆练”？
@@ -57,6 +40,23 @@ flowchart TD
 - **`pos 0`（1 槽）**：`[SINK]` 全局注意力汇聚槽（由预训练 `[CLS]` 向量初始化，专门承接失焦/碎片坍缩质量）；
 - **`pos 1..8`（8 槽）**：`M_style` 文风记忆槽（`8 × 384`，独立 `mem_dim = 384`；Kotlin 端采用 **双开书锚点永久钉固 + 6 槽环形轮转**）；
 - **`pos 9..24`（16 槽）**：`M_plot` 剧情记忆槽（`16 × 384`，持久化跨章世界观、人物与设定表征）。
+
+---
+
+## 端到端系统架构总览
+
+```mermaid
+flowchart TD
+    A["1. 下载缓存与推理解耦 (P0 前台优先 / P1 探针包 / P2 全本倒序静默缓存)"] --> B["2. V9DynamicProbePlanner 自适应动态探针 (短书全扫 / 长书早停与 A-B-C 扩张)"]
+    B --> C["3. 逆练 NovelGuardNet 12L Transformer (单次全章前向 + 216 维注意力断层探针)"]
+    C --> D["4. 轻量记忆与三态判定 (V9CoreCastExtractor Top-32 锚点 + 三态分支)"]
+    D -- "MAIN (确认主线)" --> E["更新约 12-18 KB 本地 .nv9m 记忆快照"]
+    D -- "SUSPENDED_BRANCH (边界挂起)" --> F["保守保护（不标错章、不触发异常熔断）"]
+    D -- "CIRCUIT_BROKEN (确认异常)" --> G["5. V9SurgicalChapterStitcher 跨源段落级缝合与前台诊断复用"]
+    E --> H["目录角标与 0 ms 重启缓存 (SourceEngineV8MarkCache / SourceEngineCatalogMarkRegistry)"]
+    F --> H
+    G --> H
+```
 
 ---
 
