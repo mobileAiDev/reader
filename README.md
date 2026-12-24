@@ -114,32 +114,6 @@ flowchart TD
 
 ---
 
-## 模型获取与构建（外部 Release 托管）
-
-为保持 Git 仓库轻量，**`model_quantized.onnx`（`174.74 MiB`）不提交至 Git 历史**，而是托管于 GitHub Release，并通过清单与脚本做 SHA-256 校验：
-
-- **Release 标签**：`v10-model-dual-teacher-stage2c-l1011`
-- **模型清单**：`app/src/main/assets/novel-guard-v9-onnx/model_manifest.json`（随仓保留 `config.json` 与 `vocab.txt`）
-- **拉取模型到本地**：
-  ```bash
-  ./scripts/fetch_v9_model.sh
-  ```
-- **构建与校验**：在线执行 `./gradlew :app:assembleRelease` 时，`:app:verifyV9ModelAsset` 会自动校验（或在缺失时调用 `fetch_v9_model.sh` 下载）`model_quantized.onnx`。
-
----
-
-## 测试与构建
-
-```bash
-# 1. 下载并校验 V9 ONNX 模型（本地已有匹配文件时自动秒过）
-./scripts/fetch_v9_model.sh
-
-# 2. 运行核心引擎与 App 全部单元测试 + 构建 Debug / Release APK
-./gradlew :source-engine:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
-```
-
----
-
 ## License
 
 This project is licensed under the MIT License.
