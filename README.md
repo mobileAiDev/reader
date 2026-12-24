@@ -19,7 +19,7 @@
 
 ### 2. 端侧模型 `NovelGuardNet` 规格
 
-模型基于无偏置 **12 层双向 RoFormerV2** 改造（[ml/model/novel_guard_net.py](ml/model/novel_guard_net.py)、[ml/train/train_student.py](ml/train/train_student.py)），以 **选择性混合精度 INT8** 导出为自包含 ONNX：
+模型以 **选择性混合精度 INT8** 导出为自包含 ONNX（[ml/model/novel_guard_net.py](ml/model/novel_guard_net.py)、[ml/train/train_student.py](ml/train/train_student.py)）：
 
 | 规格项 | 参数值 | 设计说明 |
 | :--- | :--- | :--- |
