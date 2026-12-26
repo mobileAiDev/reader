@@ -85,6 +85,37 @@ data class V9ModelThresholds(
             coldStartForeignLogOddsThreshold = 100.0f
         )
 
+        /** Canonical calibrated thresholds matching bundled PK-winner V11 `config.json`. */
+        val V11_CALIBRATED = V9ModelThresholds(
+            soupProbThreshold = 0.45f,
+            paraContamThreshold = 0.998f,
+            cutProbThreshold = 0.98f,
+            styleCosineThreshold = 0.10f,
+            styleMatchProbThreshold = 0.08f,
+            foreignChapterProbThreshold = 0.96f,
+            midSpliceProbThreshold = 0.85f,
+            nonStoryProbThreshold = 0.90f,
+            localCoherenceProbeMin = 0.0f,
+            borderlineLow = 0.35f,
+            borderlineHigh = 0.85f,
+            fastSeqLen = 1280,
+            fullSeqLen = 2048,
+            maxParas = 96,
+            storyAnomalyProbThreshold = 0.97f,
+            cutLocalizationMinProb = 0.45f,
+            soupStyleCorroborationMaxMatch = 0.70f,
+            soupUnconditionalThreshold = 0.92f,
+            jointForeignProbThreshold = 0.94f,
+            jointForeignMaxStyleMatch = 0.35f,
+            jointForeignMaxStyleCos = 0.30f,
+            jointForeignMaxCleanProb = 0.03f,
+            coldStartForeignProbThreshold = 0.65f,
+            coldStartMaxCleanProb = 0.25f,
+            coldStartLocalProbeMin = 0.0f,
+            foreignLogOddsThreshold = 3.8f,
+            coldStartForeignLogOddsThreshold = 100.0f
+        )
+
         /** Serializes thresholds to JSON using snake_case keys matching `config.json`. */
         fun toJson(thresholds: V9ModelThresholds): String {
             val obj = JsonObject()

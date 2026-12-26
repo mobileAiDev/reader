@@ -138,6 +138,26 @@ class ChapterListFusionTest {
     }
 
     @Test
+    fun rescuesUniqueTailChaptersFromRecentUpdatePrefixWhenUpstreamDeduplicatedUrls() {
+        val source = fixtureSource("A")
+        val book = fixtureBook(source)
+        val recentPrefix = (687 downTo 679).map { ordinal ->
+            chapter(source, book, ordinal, "第${ordinal}章 正文$ordinal")
+        }
+        val mainCatalogMissingDedupedTail = (1..678).map { ordinal ->
+            chapter(source, book, ordinal, "第${ordinal}章 正文$ordinal")
+        }
+
+        val result = ChapterListFusion().fuse(listOf(recentPrefix + mainCatalogMissingDedupedTail))
+
+        assertEquals(687, result.chapters.size)
+        assertEquals("第1章 正文1", result.chapters.first().displayTitle)
+        assertEquals("第679章 正文679", result.chapters[678].displayTitle)
+        assertEquals("第687章 正文687", result.chapters.last().displayTitle)
+        assertTrue(result.missingOrdinalRanges.isEmpty())
+    }
+
+    @Test
     fun keepsNonOrdinalFinalExtrasAtTailWhenLatestPanelDuplicatesThemAtHead() {
         val source = fixtureSource("A")
         val book = fixtureBook(source)

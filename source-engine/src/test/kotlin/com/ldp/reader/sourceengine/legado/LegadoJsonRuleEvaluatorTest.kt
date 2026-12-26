@@ -145,4 +145,90 @@ class LegadoJsonRuleEvaluatorTest {
             evaluator.string("img@html", node)
         )
     }
+
+    @Test
+    fun textSelectorMatchesInnermostElementWithoutHtmlAncestorPollution() {
+        val context = evaluator.parseBody(
+            """
+            <html><body>
+              <div class="wrapper">
+                <div class="pager">
+                  <a href="/book/1/index.html">查看完整目录</a>
+                  <a href="/book/1/p2.html">下一页</a>
+                </div>
+              </div>
+            </body></html>
+            """.trimIndent(),
+            "https://novel.example/book/1/p1.html"
+        )
+        val root = LegadoRuleEvaluator.RuleNode(
+            json = null,
+            element = context.document,
+            baseUrl = context.baseUrl
+        )
+
+        assertEquals("/book/1/p2.html", evaluator.string("text.下一页.0@href", root))
+        assertEquals("/book/1/index.html", evaluator.string("text.查看完整目录.0@href", root))
+    }
+
+    @Test
+    fun listSupportsLeadingMinusReversePrefix() {
+        val context = evaluator.parseBody(
+            """
+            <div class="list">
+              <dl>
+                <dd><a href="/3.html">第3章</a></dd>
+                <dd><a href="/2.html">第2章</a></dd>
+                <dd><a href="/1.html">第1章</a></dd>
+              </dl>
+            </div>
+            """.trimIndent(),
+            "https://novel.example/book/1/"
+        )
+
+        val cssReversed = evaluator.list("-.list dd a", context)
+        assertEquals(listOf("第1章", "第2章", "第3章"), cssReversed.map { evaluator.string("text", it) })
+
+        val tagReversed = evaluator.list("-tag.dd", context)
+        assertEquals(listOf("/1.html", "/2.html", "/3.html"), tagReversed.map { evaluator.string("tag.a@href", it) })
+    }
+
+    @Test
+    fun evaluatesCommonXPathRulesAndSafelyReturnsEmptyOnUnsupportedXPath() {
+        val context = evaluator.parseBody(
+            """
+            <html>
+              <head>
+                <meta property="og:novel:book_name" content="凡人修仙传"/>
+              </head>
+              <body>
+                <div id="list">
+                  <dl>
+                    <dd><a href="/ch/1.html">第一章 山边小村</a></dd>
+                    <dd><a href="/ch/2.html">第二章 青牛镇</a></dd>
+                  </dl>
+                </div>
+                <div class="nav"><a href="/ch/1_2.html">下一页</a></div>
+              </body>
+            </html>
+            """.trimIndent(),
+            "https://novel.example/book/1/"
+        )
+        val root = LegadoRuleEvaluator.RuleNode(
+            json = null,
+            element = context.document,
+            baseUrl = context.baseUrl
+        )
+
+        assertEquals("凡人修仙传", evaluator.string("""//meta[@property="og:novel:book_name"]/@content""", root))
+        assertEquals("/ch/1_2.html", evaluator.string("""//a[contains(text(),"下一页")]/@href""", root))
+
+        val chapters = evaluator.list("""//div[@id="list"]//dd/a""", context)
+        assertEquals(2, chapters.size)
+        assertEquals("第一章 山边小村", evaluator.string("text", chapters[0]))
+        assertEquals("/ch/2.html", evaluator.string("./@href", chapters[1]))
+
+        assertEquals(0, evaluator.list("//broken[[[axis::unknown(((", context).size)
+        assertEquals("", evaluator.string("//broken[[[axis::unknown(((", root))
+    }
 }

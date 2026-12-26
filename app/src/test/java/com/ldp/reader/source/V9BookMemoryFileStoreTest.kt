@@ -17,7 +17,7 @@ class V9BookMemoryFileStoreTest {
 
     @Test
     fun atomicSaveAndLoadRoundTripsSnapshotWithoutLeavingTempFiles() {
-        assertEquals("source_engine_book_memory_v10", V9BookMemoryFileStore.DIRECTORY_NAME)
+        assertEquals("source_engine_book_memory_v11", V9BookMemoryFileStore.DIRECTORY_NAME)
         val dir = tempFolder.newFolder("v9_mem")
         val store = V9BookMemoryFileStore(rootDir = dir)
         val snapshot = sampleSnapshot(confirmedCount = 12, lastIndex = 11)

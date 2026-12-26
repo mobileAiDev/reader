@@ -64,7 +64,7 @@ from ml.teacher.v10_distill_dual_teachers import (  # noqa: E402
     select_hard_samples_for_27b_arbiter,
 )
 
-PRIMARY_HF_MODEL_ID = "Qwen/Qwen3.5-35B-A3B"
+PRIMARY_HF_MODEL_ID = "Qwen/Qwen4-35B-A3B-FP8"
 ARBITER_HF_MODEL_ID = "Qwen/Qwen3.8-27B"
 
 
@@ -118,11 +118,11 @@ def _drop_vision_tower(model: Any) -> float:
 
 
 def _is_full_attention_layer(layer: Any) -> bool:
+    if hasattr(layer, "self_attn") and getattr(layer, "self_attn") is not None:
+        return True
     if hasattr(layer, "layer_type"):
-        return str(layer.layer_type) == "full_attention"
-    if hasattr(layer, "linear_attn") and not hasattr(layer, "self_attn"):
-        return False
-    return hasattr(layer, "self_attn") and getattr(layer, "self_attn") is not None
+        return str(layer.layer_type) in ("full_attention", "indexed_attention")
+    return False
 
 
 def _get_attn_head_counts(sa: Any, cfg: Any) -> Tuple[int, int, int]:
@@ -343,8 +343,11 @@ def load_hf_bf16_teacher(
         "trust_remote_code": True,
         "attn_implementation": attn_impl,
     }
-    if dtype_mode == "bf16":
-        kwargs["torch_dtype"] = torch.bfloat16
+    if dtype_mode == "auto":
+        kwargs["dtype"] = "auto"
+        kwargs["device_map"] = "cuda"
+    elif dtype_mode == "bf16":
+        kwargs["dtype"] = torch.bfloat16
         kwargs["device_map"] = "cuda"
     elif dtype_mode == "4bit":
         from transformers import BitsAndBytesConfig
@@ -871,7 +874,7 @@ def run_parity_check(
                 probe_ctx=probe_ctx,
                 tokenizer=tokenizer,
                 head_spec=head_spec,
-                teacher_tag=f"{args.primary_model}-{args.dtype}",
+                teacher_tag=f"{Path(args.primary_model).name}-{args.dtype}",
                 sample=by_id[sid],
                 max_test_tokens=args.max_test_tokens,
                 max_ctx_tokens=args.max_ctx_tokens,
@@ -1014,13 +1017,13 @@ def main() -> None:
     parser.add_argument("--heads-27b", default=str(DEFAULT_V10_DIR / "specialist_heads_27b_bf16.json"))
     parser.add_argument("--primary-model", default=PRIMARY_HF_MODEL_ID)
     parser.add_argument("--arbiter-model", default=ARBITER_HF_MODEL_ID)
-    parser.add_argument("--dtype", choices=("bf16", "4bit"), default="bf16")
+    parser.add_argument("--dtype", choices=("auto", "bf16", "4bit"), default="auto")
     parser.add_argument("--attn-impl", default="sdpa")
     parser.add_argument("--phase", choices=("all", "primary-35b", "arbiter-27b", "fuse-only", "parity"), default="all")
     parser.add_argument("--arbiter-budget", type=int, default=7200)
     parser.add_argument("--arbiter-weight", type=float, default=0.60)
     parser.add_argument("--max-ctx-tokens", type=int, default=4096)
-    parser.add_argument("--max-test-tokens", type=int, default=1280)
+    parser.add_argument("--max-test-tokens", type=int, default=2048)
     parser.add_argument("--per-anchor-chars", type=int, default=950)
     parser.add_argument("--prior-batch-size", type=int, default=16)
     parser.add_argument("--chunk-q", type=int, default=512)
@@ -1053,7 +1056,7 @@ def main() -> None:
     if args.phase in ("all", "primary-35b"):
         run_distillation_loop_cuda(
             model_id=args.primary_model,
-            teacher_tag=f"Qwen3.5-35B-A3B-{args.dtype}",
+            teacher_tag=f"{Path(args.primary_model).name}-{args.dtype}",
             samples=core_records,
             all_core_for_calib=core_records,
             out_path=Path(args.out_35b),
@@ -1086,7 +1089,7 @@ def main() -> None:
             print(f"[ARBITER-27B] Mined {len(hard_samples)} hard samples.", flush=True)
         run_distillation_loop_cuda(
             model_id=args.arbiter_model,
-            teacher_tag=f"Qwen3.8-27B-{args.dtype}",
+            teacher_tag=f"{Path(args.arbiter_model).name}-{args.dtype}",
             samples=hard_samples,
             all_core_for_calib=core_records,
             out_path=Path(args.out_27b),

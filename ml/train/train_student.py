@@ -41,13 +41,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from ml.model.novel_guard_net import (  # noqa: E402
-    DEFAULT_PRETRAINED_BASE_BIN,
-    DEFAULT_PRETRAINED_BIN,
     NovelGuardConfig,
     NovelGuardNet,
     rms_norm,
 )
 from ml.model.tokenizer import V9Tokenizer, get_default_tokenizer  # noqa: E402
+from ml.prep.zstd_stream import open_zst_text  # noqa: E402
 
 DEFAULT_TRAIN_PATH = REPO_ROOT / "ml/data_cache_clean/train.jsonl"
 DEFAULT_VAL_PATH = REPO_ROOT / "ml/data_cache_clean/val.jsonl"
@@ -250,7 +249,7 @@ def load_jsonl_records(
         raise FileNotFoundError(f"Missing {split_name} file: {path}")
 
     records: List[Dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
+    with open_zst_text(path) as f:
         for line_no, raw in enumerate(f, start=1):
             line = raw.strip()
             if not line:
@@ -301,7 +300,7 @@ def verify_audit_manifest(
         raise FileNotFoundError(f"Missing audit manifest file: {manifest_path}")
 
     verdicts_by_book: Dict[int, set[str]] = {}
-    with manifest_path.open("r", encoding="utf-8") as f:
+    with open_zst_text(manifest_path) as f:
         for line_no, raw in enumerate(f, start=1):
             line = raw.strip()
             if not line:
@@ -456,7 +455,7 @@ def load_teacher_soft_labels(
 
     train_by_id = {r["sample_id"]: r for r in train_records}
     teacher_map: Dict[str, Dict[str, Any]] = {}
-    with teacher_path.open("r", encoding="utf-8") as f:
+    with open_zst_text(teacher_path) as f:
         for line_no, raw in enumerate(f, start=1):
             line = raw.strip()
             if not line:
@@ -2564,6 +2563,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--grl-end", type=float, default=None, help="Override GRL end lambda.")
     parser.add_argument("--num-adv-books", type=int, default=400)
     parser.add_argument("--num-adv-genres", type=int, default=16)
+    parser.add_argument("--split-index", type=Path, default=None, help="Optional P1 book_split_index.json for zero-holdout primary+donor guard.")
     parser.add_argument("--queue-size", type=int, default=256)
     parser.add_argument("--context-drop-prob", type=float, default=0.45)
     parser.add_argument(
@@ -2777,15 +2777,24 @@ def run_stage0_biencoder(
         else (60 if (model.config.num_hidden_layers >= 10 and not args.dry_run) else 0)
     )
 
-    opt_params = [
-        {"params": bb_params, "lr": bb_lr},
-        {"params": proj_params, "lr": proj_lr},
-    ]
+    def _split_decay_groups(param_list: Sequence[torch.nn.Parameter], lr_val: float, wd_val: float) -> List[Dict[str, Any]]:
+        d_p = [p for p in param_list if p.ndim > 1]
+        nd_p = [p for p in param_list if p.ndim <= 1]
+        out_g: List[Dict[str, Any]] = []
+        if d_p:
+            out_g.append({"params": d_p, "lr": lr_val, "weight_decay": wd_val})
+        if nd_p:
+            out_g.append({"params": nd_p, "lr": lr_val, "weight_decay": 0.0})
+        return out_g
+
+    opt_params = _split_decay_groups(bb_params, bb_lr, wd) + _split_decay_groups(proj_params, proj_lr, wd)
     if codec_params:
-        opt_params.append({"params": codec_params, "lr": codec_lr})
-    optimizer = torch.optim.AdamW(opt_params, lr=proj_lr, weight_decay=wd)
+        opt_params.extend(_split_decay_groups(codec_params, codec_lr, wd))
+    optimizer = torch.optim.AdamW(opt_params, lr=proj_lr)
     scheduler = _build_lr_scheduler(optimizer, total_steps=max_steps, warmup_steps=min(30, max_steps))
     stage0_clip_params = bb_params + proj_params + codec_params
+    s0_scaler = torch.amp.GradScaler("cuda", enabled=bool(use_amp and device.type == "cuda" and amp_dtype == torch.float16))
+    s0_accum = max(1, int(getattr(args, "grad_accum_steps", 1)))
 
     noctx_val = _select_noctx_records(val_records, max_per_class=250)
     rng = random.Random(args.seed)
@@ -2858,7 +2867,8 @@ def run_stage0_biencoder(
         chunk = next_chunk()
         batch = tr_collator(chunk)
 
-        optimizer.zero_grad(set_to_none=True)
+        if (step - 1) % s0_accum == 0:
+            optimizer.zero_grad(set_to_none=True)
         with torch.enable_grad():
             ep_s, ep_t, ep_ms_dec, ep_mp_dec = _encode_stage0_embeddings(
                 model,
@@ -2932,12 +2942,18 @@ def run_stage0_biencoder(
 
         if not torch.isfinite(loss):
             raise FloatingPointError(f"Non-finite Stage-0 loss at step={step}")
-        loss.backward()
-        gn = torch.nn.utils.clip_grad_norm_(stage0_clip_params, max_norm=max_gn)
-        if not torch.isfinite(gn):
-            raise FloatingPointError(f"Non-finite Stage-0 grad_norm={gn} at step={step}")
-        optimizer.step()
-        scheduler.step()
+        s0_scaler.scale(loss / s0_accum).backward()
+        if step % s0_accum == 0 or step == max_steps:
+            s0_scaler.unscale_(optimizer)
+            gn = torch.nn.utils.clip_grad_norm_(stage0_clip_params, max_norm=max_gn)
+            if not torch.isfinite(gn):
+                raise FloatingPointError(f"Non-finite Stage-0 grad_norm={gn} at step={step}")
+            s0_scaler.step(optimizer)
+            s0_scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            scheduler.step()
+        else:
+            gn = torch.tensor(0.0)
         running_loss += float(loss.item())
 
         if step == 1 or step % args.log_every == 0 or step == max_steps:
@@ -3006,17 +3022,66 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         else torch.float32
     )
 
-    config = build_student_config(num_adv_books=args.num_adv_books, num_adv_genres=args.num_adv_genres, arch=args.arch)
+    # Auto-size `num_adv_books` if dataset contains higher `book_id` than default 400.
+    eff_num_adv_books = args.num_adv_books
+    if args.train_path.is_file():
+        max_bid_seen = -1
+        with open_zst_text(args.train_path) as _fh:
+            for _i, _ln in enumerate(_fh):
+                if not _ln.strip():
+                    continue
+                _rec = json.loads(_ln)
+                if "book_id" in _rec:
+                    max_bid_seen = max(max_bid_seen, int(_rec["book_id"]))
+                if args.dry_run and _i >= 64:
+                    break
+        if max_bid_seen >= eff_num_adv_books:
+            eff_num_adv_books = max_bid_seen + 1
+            print(f"[AUTO-SIZE] Bumped num_adv_books: {args.num_adv_books} -> {eff_num_adv_books}", flush=True)
+
+    config = build_student_config(num_adv_books=eff_num_adv_books, num_adv_genres=args.num_adv_genres, arch=args.arch)
     tokenizer = get_default_tokenizer()
 
-    pretrained_bin = (
-        args.pretrained_bin
-        if args.pretrained_bin is not None
-        else (DEFAULT_PRETRAINED_BASE_BIN if args.arch == "base" else DEFAULT_PRETRAINED_BIN)
-    )
+    if args.pretrained_bin is not None:
+        pretrained_bin = args.pretrained_bin
+    else:
+        from ml.model.novel_proofread_net import resolve_roformer_pretrained_bin
+        pretrained_bin = resolve_roformer_pretrained_bin(
+            arch="base" if args.arch == "base" else "small",
+            ckpt_path=None,
+        )
     max_train_load = 64 if (args.dry_run and args.max_steps > 0) else 0
     train_records = load_jsonl_records(args.train_path, config, max_samples=max_train_load, split_name="train")
     val_records = load_jsonl_records(args.val_path, config, max_samples=args.val_max_samples, split_name="val")
+
+    # P1 Holdout Guard (checks primary + donor titles against `zero_edit_holdout`, plus train∩val!)
+    if args.split_index is not None:
+        if not args.split_index.is_file():
+            raise FileNotFoundError(f"Missing --split-index: {args.split_index}")
+        sp_meta = json.loads(args.split_index.read_text(encoding="utf-8"))
+        hold_titles = {
+            str(b["title"]).strip().lower()
+            for b in sp_meta["books"]
+            if b["split"] in ("zero_edit_holdout", "quarantined")
+        }
+        leaked_primary = 0
+        leaked_donor = 0
+        for _r in train_records:
+            pt = str(_r.get("book_title") or _r.get("title") or "").strip().lower()
+            if pt and pt in hold_titles:
+                leaked_primary += 1
+            for dt in (_r.get("donor_book_titles") or _r.get("donor_titles") or ()):
+                if str(dt).strip().lower() in hold_titles:
+                    leaked_donor += 1
+        tr_titles = {str(_r.get("book_title") or _r.get("title") or "").strip().lower() for _r in train_records} - {""}
+        va_titles = {str(_r.get("book_title") or _r.get("title") or "").strip().lower() for _r in val_records} - {""}
+        tr_va_ov = len(tr_titles & va_titles)
+        if leaked_primary or leaked_donor or tr_va_ov:
+            raise AssertionError(
+                f"P1 holdout/split leakage detected! primary_holdout={leaked_primary}, "
+                f"donor_holdout={leaked_donor}, train∩val_titles={tr_va_ov}"
+            )
+        print("[SPLIT-GUARD] Verified 0 holdout (primary+donor) & 0 train∩val title overlap.", flush=True)
     if args.audit_manifest is not None:
         if args.dry_run:
             print(f"[DRY-RUN] Skipping --audit-manifest strict admission lock ({args.audit_manifest}).", flush=True)
@@ -3033,36 +3098,40 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     if args.init_checkpoint is not None:
         ckpt = torch.load(str(args.init_checkpoint), map_location="cpu", weights_only=True)
-        sd = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
-        ckpt_stage = int(ckpt.get("stage", -1)) if isinstance(ckpt, dict) else -1
-        if ckpt_stage == 0:
-            missing, unexpected = model.load_state_dict(sd, strict=False)
-            allowed_prefixes = ("mem_chapter_head.", "mem_para_head.")
-            bad_missing = [k for k in missing if not k.startswith(allowed_prefixes)]
-            if unexpected or bad_missing:
-                raise RuntimeError(
-                    f"Stage-0 init checkpoint key mismatch: missing={bad_missing}, unexpected={unexpected}"
-                )
-            with torch.no_grad():
-                if model.config.mem_dim == model.config.hidden_size:
-                    model.style_mem_norm.load_state_dict(model.style_norm.state_dict())
-                    model.style_mem_proj.load_state_dict(model.style_proj.state_dict())
-                    model.slot_plot_norm.load_state_dict(model.ttt_norm.state_dict())
-                    model.slot_plot_proj.load_state_dict(model.ttt_proj.state_dict())
-                model.para_plot_proj.load_state_dict(model.ttt_proj.state_dict())
-                model.para_style_proj.load_state_dict(model.style_proj.state_dict())
-                model.style_gru.cand_h.weight.mul_(0.05)
-                model.style_gru.cand_h.bias.zero_()
-                model.plot_gru.cand_h.weight.mul_(0.05)
-                model.plot_gru.cand_h.bias.zero_()
-            print(
-                f"[INIT] Loaded Stage-0 bi-encoder checkpoint from {args.init_checkpoint} "
-                f"(mem_dim={model.config.mem_dim}) + warm-initialized memory readers & near-zero GRU residual (new heads: {missing})",
-                flush=True,
-            )
+        if isinstance(ckpt, dict) and ckpt.get("is_novel_base_cpt"):
+            rep = model.load_pretrained_backbone(args.init_checkpoint)
+            print(f"[INIT] Loaded NovelBase CPT (v9 verified) from {args.init_checkpoint}: {rep}", flush=True)
         else:
-            model.load_state_dict(sd, strict=True)
-            print(f"[INIT] Loaded weights from {args.init_checkpoint} (stage={ckpt_stage})", flush=True)
+            sd = ckpt["model_state_dict"] if (isinstance(ckpt, dict) and "model_state_dict" in ckpt) else ckpt
+            ckpt_stage = int(ckpt.get("stage", -1)) if isinstance(ckpt, dict) else -1
+            if ckpt_stage == 0:
+                missing, unexpected = model.load_state_dict(sd, strict=False)
+                allowed_prefixes = ("mem_chapter_head.", "mem_para_head.")
+                bad_missing = [k for k in missing if not k.startswith(allowed_prefixes)]
+                if unexpected or bad_missing:
+                    raise RuntimeError(
+                        f"Stage-0 init checkpoint key mismatch: missing={bad_missing}, unexpected={unexpected}"
+                    )
+                with torch.no_grad():
+                    if model.config.mem_dim == model.config.hidden_size:
+                        model.style_mem_norm.load_state_dict(model.style_norm.state_dict())
+                        model.style_mem_proj.load_state_dict(model.style_proj.state_dict())
+                        model.slot_plot_norm.load_state_dict(model.ttt_norm.state_dict())
+                        model.slot_plot_proj.load_state_dict(model.ttt_proj.state_dict())
+                    model.para_plot_proj.load_state_dict(model.ttt_proj.state_dict())
+                    model.para_style_proj.load_state_dict(model.style_proj.state_dict())
+                    model.style_gru.cand_h.weight.mul_(0.05)
+                    model.style_gru.cand_h.bias.zero_()
+                    model.plot_gru.cand_h.weight.mul_(0.05)
+                    model.plot_gru.cand_h.bias.zero_()
+                print(
+                    f"[INIT] Loaded Stage-0 bi-encoder checkpoint from {args.init_checkpoint} "
+                    f"(mem_dim={model.config.mem_dim}) + warm-initialized memory readers & near-zero GRU residual (new heads: {missing})",
+                    flush=True,
+                )
+            else:
+                model.load_state_dict(sd, strict=True)
+                print(f"[INIT] Loaded weights from {args.init_checkpoint} (stage={ckpt_stage})", flush=True)
 
     if args.grad_checkpointing:
         enable_layer_grad_checkpointing(model)
@@ -3194,11 +3263,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     use_diff_lr = args.backbone_lr > 0.0
     bb_lr = args.backbone_lr if use_diff_lr else args.lr
     hd_lr = args.lr if use_diff_lr else args.lr * 2.0
-    param_groups = [
-        {"params": protected_params, "lr": bb_lr},
-        {"params": head_params, "lr": hd_lr},
-    ]
-    optimizer = torch.optim.AdamW(param_groups, lr=hd_lr, weight_decay=args.weight_decay)
+    prot_d = [p for p in protected_params if p.ndim > 1]
+    prot_nd = [p for p in protected_params if p.ndim <= 1]
+    hd_d = [p for p in head_params if p.ndim > 1]
+    hd_nd = [p for p in head_params if p.ndim <= 1]
+    param_groups = []
+    if prot_d:
+        param_groups.append({"params": prot_d, "lr": bb_lr, "weight_decay": args.weight_decay})
+    if prot_nd:
+        param_groups.append({"params": prot_nd, "lr": bb_lr, "weight_decay": 0.0})
+    if hd_d:
+        param_groups.append({"params": hd_d, "lr": hd_lr, "weight_decay": args.weight_decay})
+    if hd_nd:
+        param_groups.append({"params": hd_nd, "lr": hd_lr, "weight_decay": 0.0})
+    optimizer = torch.optim.AdamW(param_groups, lr=hd_lr)
+    scaler = torch.amp.GradScaler("cuda", enabled=bool(use_amp and device.type == "cuda" and amp_dtype == torch.float16))
     scheduler = _build_lr_scheduler(
         optimizer,
         total_steps=total_opt_steps,
@@ -3449,18 +3528,23 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite loss at stage={args.stage} step={global_step}: {step_stats}")
 
-            (loss / max(1, args.grad_accum_steps)).backward()
+            accum = max(1, args.grad_accum_steps)
+            is_tail_window = (b_idx // accum) * accum + accum > num_batches
+            actual_accum = (num_batches - (b_idx // accum) * accum) if is_tail_window else accum
+            scaler.scale(loss / max(1, actual_accum)).backward()
             for k, v in step_stats.items():
                 running_stats[k] = running_stats.get(k, 0.0) + v
             del out, desens_out, neg_out, loss, prim, mem_s, mem_p, mem_s_prim, mem_p_prim
 
-            is_accum_boundary = ((b_idx + 1) % args.grad_accum_steps == 0) or ((b_idx + 1) == num_batches)
+            is_accum_boundary = ((b_idx + 1) % accum == 0) or ((b_idx + 1) == num_batches)
             if is_accum_boundary:
+                scaler.unscale_(optimizer)
                 active_clip_params = [p for p in model.parameters() if p.requires_grad and p.grad is not None]
                 grad_norm = torch.nn.utils.clip_grad_norm_(active_clip_params, max_norm=args.max_grad_norm)
                 if not torch.isfinite(grad_norm):
                     raise FloatingPointError(f"Non-finite grad_norm={grad_norm} at step={global_step}")
-                optimizer.step()
+                scaler.step(optimizer)
+                scaler.update()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1

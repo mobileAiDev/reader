@@ -604,9 +604,9 @@ class V9CognitiveChapterValidatorTest {
         val modelFile = resolveRepoFile("app/src/main/assets/novel-guard-v9-onnx/model_quantized.onnx")
         val vocabFile = resolveRepoFile("app/src/main/assets/novel-guard-v9-onnx/vocab.txt")
         V9NovelGuardModel(modelFile = modelFile, vocabFile = vocabFile, intraOpNumThreads = 2).use { model ->
-            assertEquals(0.02f, model.thresholds.localCoherenceProbeMin, 1e-6f)
-            assertEquals(0.96f, model.thresholds.paraContamThreshold, 1e-6f)
-            assertEquals(0.92f, model.thresholds.cutProbThreshold, 1e-6f)
+            assertEquals(V9ModelThresholds.V11_CALIBRATED.localCoherenceProbeMin, model.thresholds.localCoherenceProbeMin, 1e-6f)
+            assertEquals(V9ModelThresholds.V11_CALIBRATED.paraContamThreshold, model.thresholds.paraContamThreshold, 1e-6f)
+            assertEquals(V9ModelThresholds.V11_CALIBRATED.cutProbThreshold, model.thresholds.cutProbThreshold, 1e-6f)
             assertEquals(2048, model.thresholds.fullSeqLen)
 
             val validator = V9CognitiveChapterValidator(analyzer = model)

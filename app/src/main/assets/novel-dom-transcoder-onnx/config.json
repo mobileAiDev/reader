@@ -1,0 +1,27 @@
+{
+  "model_name": "NovelDomTranscoder-v3",
+  "version": "novel-dom-transcoder-v3-8l-384d-7in-topk-int8",
+  "num_layers": 8,
+  "d_model": 384,
+  "nhead": 8,
+  "ffn_dim": 1536,
+  "num_dense_features": 48,
+  "attr_hash_buckets": 16384,
+  "text_hash_buckets": 16384,
+  "num_text_hash_slots": 8,
+  "max_dom_nodes": 1024,
+  "num_node_roles": 15,
+  "num_page_types": 6,
+  "onnx_inputs": [
+    "tag_ids",
+    "parent_tag_ids",
+    "depth_ids",
+    "attr_hash_ids",
+    "text_hash_ids",
+    "dense_feats",
+    "node_mask"
+  ],
+  "temperature": 0.7,
+  "sha256": "a8294dff0b9f4ae8529e08d084624fe6527b7446b7562f3540cd003ae877504a",
+  "size_bytes": 17188723
+}

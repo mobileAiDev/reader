@@ -30,6 +30,7 @@ import com.ldp.reader.sourceengine.model.CanonicalChapter
 import com.ldp.reader.sourceengine.model.ChapterOrdinalRange
 import com.ldp.reader.sourceengine.model.CleanContent
 import com.ldp.reader.sourceengine.model.SourceImportReport
+import com.ldp.reader.source.SourceEngineV8BgeModelProvider
 import com.ldp.reader.utils.BookManager
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -39,7 +40,7 @@ import java.util.Locale
 class SourceEngineActivity : AppCompatActivity() {
     private lateinit var binding: ActivitySourceEngineBinding
     private val importer = LegadoSourceImporter()
-    private val engine = LegadoSourceEngine(fetcher = JdkHttpFetcher(3000, 5000))
+    private val engine = SourceEngineV8BgeModelProvider.createNeuralLegadoEngine(JdkHttpFetcher(3000, 5000))
     private val qualityLabRunner = SourceQualityLabRunner()
 
     override fun onCreate(savedInstanceState: Bundle?) {

@@ -937,9 +937,12 @@ class V9CognitiveChapterValidator(
                 cleanContiguousProb < 0.55f
             val crossAuthorForeignHigh = hasStyleBaseline &&
                 confirmedChapterCount >= 2 &&
-                coreCast.size >= 2 &&
                 coreCastHits == 0 &&
-                wholeForeignProb >= maxOf(WARM_START_FOREIGN_SKIP_PROB, thresholds.foreignChapterProbThreshold) &&
+                ((coreCast.size >= 2 &&
+                    wholeForeignProb >= maxOf(WARM_START_FOREIGN_SKIP_PROB, thresholds.foreignChapterProbThreshold)) ||
+                    (coreCast.size >= 1 &&
+                        wholeForeignProb + vipSoupClassProb >= 0.88f &&
+                        analysis.soupProb >= 0.25f)) &&
                 cleanContiguousProb < maxOf(0.03f, thresholds.jointForeignMaxCleanProb) &&
                 styleMatchProb < HIGH_CONVICTION_FOREIGN_MAX_STYLE_MATCH &&
                 styleCos < HIGH_CONVICTION_FOREIGN_MAX_STYLE_COS

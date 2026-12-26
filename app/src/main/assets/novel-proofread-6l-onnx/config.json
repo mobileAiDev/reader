@@ -1,0 +1,14 @@
+{
+  "model_type": "novel_proofread_6l",
+  "schema_version": 1,
+  "bundle_stamp": "novel-proofread-6l-v11-qwen4-35b-int8",
+  "thresholds": {
+    "char_edit_margin": 1.35,
+    "plain_char_extra_margin": 0.55,
+    "window_gate_prob_thresh": 0.25,
+    "bio_edit_prob_thresh": 0.52,
+    "boundary_edit_prob_thresh": 0.52,
+    "max_seq_len": 512,
+    "max_candidates": 64
+  }
+}

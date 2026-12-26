@@ -33,11 +33,11 @@ internal class V9BookMemoryFileStore internal constructor(
         maxTotalBytes = maxTotalBytes,
         logger = logger
     ) {
-        // Drop legacy V9-v3 latent snapshots so incompatible embedding spaces are never mixed with V10.
+        // Drop legacy V9-v3 and V10 latent snapshots so incompatible embedding spaces are never mixed with V11.
         runCatching {
-            File((context.applicationContext ?: context).filesDir, LEGACY_V9_DIRECTORY_NAME)
-                .takeIf { it.exists() }
-                ?.deleteRecursively()
+            val baseFilesDir = (context.applicationContext ?: context).filesDir
+            File(baseFilesDir, LEGACY_V9_DIRECTORY_NAME).takeIf { it.exists() }?.deleteRecursively()
+            File(baseFilesDir, LEGACY_V10_DIRECTORY_NAME).takeIf { it.exists() }?.deleteRecursively()
         }
     }
 
@@ -167,7 +167,8 @@ internal class V9BookMemoryFileStore internal constructor(
     }
 
     companion object {
-        const val DIRECTORY_NAME = "source_engine_book_memory_v10"
+        const val DIRECTORY_NAME = "source_engine_book_memory_v11"
+        const val LEGACY_V10_DIRECTORY_NAME = "source_engine_book_memory_v10"
         const val LEGACY_V9_DIRECTORY_NAME = "source_engine_book_memory_v9"
         const val SNAPSHOT_EXTENSION = "nv9m"
         private const val TMP_EXTENSION = "tmp"

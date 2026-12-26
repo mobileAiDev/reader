@@ -100,12 +100,55 @@ class ChapterListFusion internal constructor(
         }
         if (chapters.size < MIN_RESTART_CATALOG_SIZE) return chapters
         recentUpdatePrefixEnd(ordinals)?.let { prefixEnd ->
-            return chapters.drop(prefixEnd)
+            return dropRecentPrefixPreservingUniqueTailUpdates(chapters, ordinals, prefixEnd)
         }
         if (looksLikeLatestFirstCatalog(ordinals)) {
             return chapters.asReversed()
         }
         return chapters
+    }
+
+    private fun dropRecentPrefixPreservingUniqueTailUpdates(
+        chapters: List<SourceChapter>,
+        ordinals: List<Int?>,
+        prefixEnd: Int
+    ): List<SourceChapter> {
+        val rest = chapters.drop(prefixEnd)
+        var restMaxOrdinal: Int? = null
+        for (index in prefixEnd until ordinals.size) {
+            val ordinal = ordinals[index] ?: continue
+            if (restMaxOrdinal == null || ordinal > restMaxOrdinal) {
+                restMaxOrdinal = ordinal
+            }
+        }
+        val maxInRest = restMaxOrdinal ?: return rest
+        val higherPrefixChapters = ArrayList<IndexedOrdinalChapter>()
+        var minHigherOrdinal = Int.MAX_VALUE
+        for (index in 0 until prefixEnd) {
+            val ordinal = ordinals[index] ?: continue
+            if (ordinal > maxInRest) {
+                higherPrefixChapters.add(IndexedOrdinalChapter(chapters[index], ordinal, index))
+                if (ordinal < minHigherOrdinal) {
+                    minHigherOrdinal = ordinal
+                }
+            }
+        }
+        if (higherPrefixChapters.isEmpty()) return rest
+        if (minHigherOrdinal - maxInRest > MAX_RECENT_PREFIX_CONTINUATION_GAP) {
+            return rest
+        }
+        higherPrefixChapters.sortWith(
+            compareBy<IndexedOrdinalChapter> { it.ordinal }.thenBy { it.originalIndex }
+        )
+        val merged = ArrayList<SourceChapter>(rest.size + higherPrefixChapters.size)
+        merged.addAll(rest)
+        val appendedOrdinals = HashSet<Int>(higherPrefixChapters.size)
+        for (entry in higherPrefixChapters) {
+            if (appendedOrdinals.add(entry.ordinal)) {
+                merged.add(entry.chapter)
+            }
+        }
+        return merged
     }
 
     private fun recentUpdatePrefixEnd(ordinals: List<Int?>): Int? {
@@ -598,6 +641,12 @@ class ChapterListFusion internal constructor(
 
     private data class DuplicatedLatestPrefix(val prefixEnd: Int)
 
+    private data class IndexedOrdinalChapter(
+        val chapter: SourceChapter,
+        val ordinal: Int,
+        val originalIndex: Int
+    )
+
     private enum class CatalogNumeralKind {
         DIGIT,
         CHINESE
@@ -617,6 +666,7 @@ class ChapterListFusion internal constructor(
         private const val MIN_LATEST_FIRST_DESCENDING_PERCENT = 80
         private const val MAX_LATEST_FIRST_ASCENDING_PERCENT = 10
         private const val MAX_RECENT_PREFIX_CHAPTERS = 80
+        private const val MAX_RECENT_PREFIX_CONTINUATION_GAP = 200
         private const val MIN_LONG_MAIN_CATALOG_SIZE = 500
         private const val MIN_LONG_MAIN_CATALOG_ORDINAL = 500
         private const val MIN_LONG_MAIN_RESTART_GAP = 300
@@ -624,12 +674,13 @@ class ChapterListFusion internal constructor(
         private const val MAX_TRAILING_DUPLICATE_RESTART_ORDINAL = 120
         private const val MAX_TRAILING_DUPLICATE_ORDINAL = 180
         private val ORDINAL_PREFIX_PATTERNS = listOf(
-            Regex("""^\s*第\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*[章节回话卷]\s*"""),
-            Regex("""^\s*([0-9０-９]+)\s*[.、]\s*"""),
+            Regex("""^\s*第\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*[章节回篇话卷]\s*"""),
+            Regex("""^\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*[章节回篇话]\s*"""),
+            Regex("""^\s*([0-9０-９]+)\s*[.、:：]\s*"""),
             Regex("""^\s*([0-9０-９]{1,5})\s+""")
         )
         private val CHINESE_ORDINAL_PATTERN =
-            Regex("""第\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*([章节回话卷])""")
+            Regex("""第\s*([0-9０-９]+|[零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+)\s*([章节回篇话卷])""")
         private val NUMERIC_PREFIX_PATTERN = Regex("""^\s*[0-9０-９]+\s*[.、]\s*""")
         private const val CHINESE_ORDINAL_CHARACTERS =
             "零〇一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟"

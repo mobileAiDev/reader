@@ -1,9 +1,9 @@
 {
-  "bundleStamp": "novel-guard-v10-dual-teacher-stage2c-l1011",
+  "bundleStamp": "novel-guard-v11-qwen4-35b-novelbase-stage2c-l1011",
   "fileName": "model_quantized.onnx",
-  "sizeBytes": 183224221,
-  "sha256": "5588f11164cae9bc10bbf519b9da919d5a48e0a96856c5336dfdb4a7ded212c5",
+  "sizeBytes": 183224159,
+  "sha256": "db2e32a4cdaef120361498cf385d38310634d57286d2485b26c70ae592a856d0",
   "repo": "mobileAiDev/reader",
-  "releaseTag": "v10-model-dual-teacher-stage2c-l1011",
-  "downloadUrl": "https://github.com/mobileAiDev/reader/releases/download/v10-model-dual-teacher-stage2c-l1011/model_quantized.onnx"
+  "releaseTag": "v11-model-qwen4-35b-novelbase-stage2c-l1011",
+  "downloadUrl": "https://github.com/mobileAiDev/reader/releases/download/v11-model-qwen4-35b-novelbase-stage2c-l1011/model_quantized.onnx"
 }

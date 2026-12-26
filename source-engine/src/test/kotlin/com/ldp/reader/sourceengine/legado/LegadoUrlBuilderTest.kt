@@ -53,6 +53,64 @@ class LegadoUrlBuilderTest {
         )
     }
 
+    @Test
+    fun supportsConditionalPaginationAndPageArithmeticTemplates() {
+        val page1 = builder.buildRequest(
+            source = source(),
+            rawSearchUrl = "/list<,_{{page}}>.html?offset={{(page-1)*20}}&prev={{page-1}}&next={{page+1}}&q={{key}}",
+            keyword = "凡人",
+            page = 1
+        )
+        val page3 = builder.buildRequest(
+            source = source(),
+            rawSearchUrl = "/list<,_{{page}}>.html?offset={{(page-1)*20}}&prev={{page-1}}&next={{page+1}}&q={{key}}",
+            keyword = "凡人",
+            page = 3
+        )
+
+        assertEquals("https://example.org/list.html?offset=0&prev=0&next=2&q=%E5%87%A1%E4%BA%BA", page1.url)
+        assertEquals("https://example.org/list_3.html?offset=40&prev=2&next=4&q=%E5%87%A1%E4%BA%BA", page3.url)
+    }
+
+    @Test
+    fun serializesJsonObjectBodyAndSetsJsonContentTypeAutomatically() {
+        val request = builder.buildRequest(
+            source = source(),
+            rawSearchUrl = """/api/search,{"method":"POST","body":{"key":"{{key}}","offset":{{(page-1)*20}}}}""",
+            keyword = "斗破苍穹",
+            page = 2
+        )
+
+        assertEquals("POST", request.method)
+        assertEquals("""{"key":"斗破苍穹","offset":20}""", request.body)
+        assertEquals("application/json; charset=UTF-8", request.headers["Content-Type"])
+    }
+
+    @Test
+    fun infersGb18030EncodingFromUrlHintAndPrioritizesResponseCharsetOverRequestCharset() {
+        val request = builder.buildRequest(
+            source = source(),
+            rawSearchUrl = "/modules/article/search.php?ie=gbk&searchkey={{key}}",
+            keyword = "我在",
+            page = 1
+        )
+        assertTrue(request.url.contains("searchkey=%CE%D2%D4%DA"))
+
+        val utf8HtmlBytes = """<html><head><meta charset="utf-8"></head><body>斗破苍穹</body></html>"""
+            .toByteArray(Charsets.UTF_8)
+        assertEquals(
+            """<html><head><meta charset="utf-8"></head><body>斗破苍穹</body></html>""",
+            HttpCharsetSupport.decodeBody(utf8HtmlBytes, contentTypeHeader = "text/html", requestCharset = "gbk")
+        )
+
+        val gbkBytes = "<html><body>第一章 陨落的天才</body></html>"
+            .toByteArray(java.nio.charset.Charset.forName("GB18030"))
+        assertEquals(
+            "<html><body>第一章 陨落的天才</body></html>",
+            HttpCharsetSupport.decodeBody(gbkBytes, contentTypeHeader = "text/html", requestCharset = null)
+        )
+    }
+
     private fun source(): BookSource {
         return BookSource(
             sourceName = "fixture",

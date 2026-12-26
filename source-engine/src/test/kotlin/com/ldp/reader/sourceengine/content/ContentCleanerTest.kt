@@ -1070,6 +1070,58 @@ class ContentCleanerTest {
         assertEquals("a<b && c>d <3 >_<", STRICT_HTML_TAG_REGEX.replace("a<b && c>d <3 >_<", ""))
     }
 
+    @Test
+    fun penalizesPuaFontGarbleMojibakeAntiPiracyPlaceholderAndShuffledDomMeta() {
+        val baseProse = "韩立沿着山道缓步前行，袖中青竹蜂云剑微微铮鸣，神识早已将四周风吹草动尽收眼底。\n".repeat(8)
+
+        val puaText = baseProse + "\uE801\uE802\uE803\uE804\uE805\uE806\uE807\uE808\uE809\uE80A\uE80B\uE80C"
+        val puaCleaned = ContentCleaner().clean(puaText, "第一章 山边小村")
+        assertTrue(puaCleaned.report.warnings.contains("custom-font-pua-garbled"))
+        assertTrue("severe PUA must drop score <= 15: ${puaCleaned.report}", puaCleaned.report.qualityScore <= 15)
+
+        val mojibakeText = baseProse + "锛Œ銆‚鈥滄锟斤拷烫烫烫"
+        val mojibakeCleaned = ContentCleaner().clean(mojibakeText, "第一章 山边小村")
+        assertTrue(mojibakeCleaned.report.warnings.contains("charset-mojibake-garbled"))
+        assertTrue(mojibakeCleaned.report.qualityScore <= 20)
+
+        val placeholderCleaned = ContentCleaner().clean(
+            "《凡人修仙传》第一章 正在手打中，请稍等片刻，内容更新后，请重新刷新页面，即可获取最新更新！",
+            "第一章 山边小村"
+        )
+        assertTrue(placeholderCleaned.report.warnings.contains("anti-piracy-placeholder"))
+        assertTrue(placeholderCleaned.report.qualityScore <= 15)
+
+        val shuffledDomHtml = """<meta name="client" content="YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4"/><p>$baseProse</p>"""
+        val shuffledCleaned = ContentCleaner().clean(shuffledDomHtml, "第一章 山边小村")
+        assertTrue(shuffledCleaned.report.pollutionMarkers.contains("shuffled-dom-antitheft"))
+        assertTrue(shuffledCleaned.report.warnings.contains("shuffled-dom-antitheft"))
+        assertTrue(shuffledCleaned.report.qualityScore <= 20)
+
+        val legacyScore = ContentQualityScorer().score(
+            rawLength = 500,
+            cleanedLength = 480,
+            paragraphCount = 6,
+            removedLineCount = 0,
+            duplicateLineCount = 0,
+            pollutionMarkers = emptyList()
+        )
+        assertEquals(100, legacyScore.qualityScore)
+    }
+
+    @Test
+    fun stripsZeroWidthInterferenceAndPagedChapterHeadingsAcrossPages() {
+        val cleaned = ContentCleaner().cleanPages(
+            rawPages = listOf(
+                "<p>第一章 山边小村（1/3）</p><p>第一页\u200B正\uFEFF文内容。</p>",
+                "<p>第一章 山边小村（2/3）</p><p>第二页\u200D正\u2060文内容。</p>",
+                "<p>第一章 山边小村 [第3页]</p><p>第三页正文内容。</p>"
+            ),
+            chapterTitle = "第一章 山边小村"
+        )
+
+        assertEquals("第一页正文内容。\n第二页正文内容。\n第三页正文内容。", cleaned.cleanedContent)
+    }
+
     private fun qingShanVerifiedTailSamples(): List<String> {
         val dir = Paths.get("build", "tmp", "manual-tail-check")
         if (!Files.isDirectory(dir)) return emptyList()

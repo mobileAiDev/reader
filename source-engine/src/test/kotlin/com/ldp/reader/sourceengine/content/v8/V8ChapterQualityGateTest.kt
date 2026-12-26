@@ -438,4 +438,21 @@ class V8ChapterQualityGateTest {
         )
         assertEquals(V8ChapterQualityType.NON_STORY, realBonusWithAppFree.type)
     }
+
+    @Test
+    fun rejectsCustomFontPuaAndReplacementCharGarbleAsBadExtraction() {
+        val story = "林渊推开石门踏入古殿，袖中长剑微颤，与沈墨交换眼神后沿着古阶缓缓前行。\n".repeat(10)
+        val puaCorrupted = story + "\uE801\uE802\uE803\uE804\uE805\uE806\uE807\uE808\uE809\uE80A\uE80B\uE80C"
+        val puaResult = gate.inspect(V8ChapterInput(15, "第15章 古殿", puaCorrupted))
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, puaResult.type)
+        assertFalse(puaResult.usableForStory)
+
+        val undecodedEntityPua = story + "&#xe801;&#xe802;&#xe803;&#xe804;&#xe805;&#xe806;&#xe807;&#xe808;&#xe809;&#xe80a;&#xe80b;&#xe80c;"
+        val entityPuaResult = gate.inspect(V8ChapterInput(16, "第16章 石阶", undecodedEntityPua))
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, entityPuaResult.type)
+
+        val replacementCorrupted = story + "\uFFFD\uFFFD\uFFFD\uFFFD"
+        val replacementResult = gate.inspect(V8ChapterInput(17, "第17章 剑鸣", replacementCorrupted))
+        assertEquals(V8ChapterQualityType.BAD_EXTRACTION, replacementResult.type)
+    }
 }

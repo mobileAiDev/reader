@@ -1,5 +1,6 @@
 package com.ldp.reader.sourceengine.content.v8
 
+import com.ldp.reader.sourceengine.content.ContentGarbleInspector
 import com.ldp.reader.sourceengine.content.STRICT_HTML_TAG_REGEX
 import kotlin.math.max
 
@@ -159,6 +160,15 @@ class V8ChapterQualityGate {
         metrics: V8QualityMetrics,
         reasons: MutableList<String>
     ): V8ChapterQualityType {
+        val puaInspection = ContentGarbleInspector.inspectPua(cleanText)
+        if (puaInspection.isSevere) {
+            reasons.add("custom font PUA garbled text detected (count=${puaInspection.puaCount})")
+            return V8ChapterQualityType.BAD_EXTRACTION
+        }
+        if (ContentGarbleInspector.hasMojibakeOrReplacementGarble(cleanText)) {
+            reasons.add("charset replacement or mojibake garbled text detected")
+            return V8ChapterQualityType.BAD_EXTRACTION
+        }
         val numberedTitle = isNumberedChapterTitle(title)
         val explicitNumberedBonus = numberedTitle &&
             explicitNumberedBonusPatterns.any { pattern -> pattern.containsMatchIn(title) }
@@ -278,7 +288,10 @@ class V8ChapterQualityGate {
         reasons: MutableList<String>
     ): V8ChapterQualityType {
         val warnings = signal?.warnings?.toSet().orEmpty()
-        if ("cleanup-ratio-unusable" in warnings) {
+        if ("cleanup-ratio-unusable" in warnings ||
+            "charset-mojibake-garbled" in warnings ||
+            "shuffled-dom-antitheft" in warnings
+        ) {
             reasons.add("content quality signal reports unusable extraction")
             return V8ChapterQualityType.BAD_EXTRACTION
         }

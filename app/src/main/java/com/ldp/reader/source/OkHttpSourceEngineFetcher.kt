@@ -1,5 +1,6 @@
 package com.ldp.reader.source
 
+import com.ldp.reader.sourceengine.legado.HttpCharsetSupport
 import com.ldp.reader.sourceengine.legado.HttpFetcher
 import com.ldp.reader.sourceengine.legado.HttpRequest
 import com.ldp.reader.sourceengine.legado.HttpResponse
@@ -15,7 +16,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.nio.charset.Charset
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -767,9 +767,24 @@ internal class OkHttpSourceEngineFetcher(
         }
 
         val method = request.method.uppercase(Locale.ROOT)
-        val body = request.body?.toRequestBody(
-            "application/x-www-form-urlencoded; charset=${request.charset ?: "UTF-8"}".toMediaType()
-        )
+        val explicitContentType = request.headers.entries
+            .firstOrNull { (name, value) -> name.equals("Content-Type", ignoreCase = true) && value.isNotBlank() }
+            ?.value
+        val body = request.body?.let { rawBody ->
+            val resolvedContentType = HttpCharsetSupport.resolveRequestContentType(
+                body = rawBody,
+                explicitContentType = explicitContentType,
+                requestCharset = request.charset
+            )
+            val bodyCharset = HttpCharsetSupport.resolveRequestBodyCharset(
+                body = rawBody,
+                explicitContentType = explicitContentType,
+                requestCharset = request.charset
+            )
+            val mediaType = runCatching { resolvedContentType.toMediaType() }
+                .getOrElse { "application/x-www-form-urlencoded; charset=UTF-8".toMediaType() }
+            rawBody.toByteArray(bodyCharset).toRequestBody(mediaType)
+        }
         if (body == null) {
             builder.method(method, null)
         } else {
@@ -876,12 +891,14 @@ internal class OkHttpSourceEngineFetcher(
                         error("HTTP ${response.code} ${response.request.url}")
                     }
                     recordHostSuccess(requestHost, responseHost)
-                    val charset = request.charset
-                        ?: responseBody.contentType()?.charset()?.name()
-                        ?: htmlCharset(bytes)
-                        ?: "UTF-8"
                     val decodeStartedAt = clockMillis()
-                    val text = String(bytes, Charset.forName(charset))
+                    val contentTypeHeader = response.header("Content-Type")
+                        ?: responseBody.contentType()?.toString()
+                    val text = HttpCharsetSupport.decodeBody(
+                        bytes = bytes,
+                        contentTypeHeader = contentTypeHeader,
+                        requestCharset = request.charset
+                    )
                     decodeMs = clockMillis() - decodeStartedAt
                     return HttpResponse(finalUrl, text)
                 }
@@ -1129,16 +1146,6 @@ internal class OkHttpSourceEngineFetcher(
         if (calls.isEmpty()) {
             activeCalls.remove(scope, calls)
         }
-    }
-
-    private fun htmlCharset(bytes: ByteArray): String? {
-        val head = String(bytes, 0, minOf(bytes.size, 4096), Charsets.ISO_8859_1)
-        return Regex("""(?i)<meta[^>]+charset=["']?\s*([A-Za-z0-9_\-]+)""")
-            .find(head)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.trim()
-            ?.ifBlank { null }
     }
 
     private class HostRateState {

@@ -339,11 +339,11 @@ class V9NovelGuardModelTest {
             cutParaIndex = null,
             cutProb = 0.02f
         )
-        assertTrue(V9NovelGuardModel.isHighConfidenceWholeChapterTerminal(highNonStoryTerminal, V9ModelThresholds.V10_CALIBRATED))
+        assertTrue(V9NovelGuardModel.isHighConfidenceWholeChapterTerminal(highNonStoryTerminal, V9ModelThresholds.V11_CALIBRATED))
         val bundledConfig = V9ModelThresholds.fromConfigFile(
             resolveRepoFile("app/src/main/assets/novel-guard-v9-onnx/config.json")
         )
-        assertEquals(bundledConfig, V9ModelThresholds.V10_CALIBRATED)
+        assertEquals(bundledConfig, V9ModelThresholds.V11_CALIBRATED)
 
         // 3. High-confidence whole-foreign terminal (no cut localization needed) skips retry.
         val highForeignTerminal = analysis(

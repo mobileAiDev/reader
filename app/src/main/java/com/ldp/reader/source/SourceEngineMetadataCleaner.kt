@@ -51,7 +51,7 @@ object SourceEngineMetadataCleaner {
     }
 
     fun cleanContent(value: String?): String {
-        return decodeEntities(value.orEmpty())
+        val deterministicCleaned = decodeEntities(value.orEmpty())
             .replace(brTagRegex, "\n")
             .replace(paragraphCloseTagRegex, "\n")
             .replace(paragraphOpenTagRegex, "\n")
@@ -62,6 +62,12 @@ object SourceEngineMetadataCleaner {
             .filter { line -> line.isNotBlank() }
             .filterNot { line -> isContentPollutionLine(line) }
             .joinToString("\n")
+        if (deterministicCleaned.length < 40 || !SourceEngineV8BgeModelProvider.isProofreadModelBundled()) {
+            return deterministicCleaned
+        }
+        return runCatching {
+            SourceEngineV8BgeModelProvider.proofreadChapterCached(deterministicCleaned).text
+        }.getOrDefault(deterministicCleaned)
     }
 
     private fun decodeEntities(value: String): String {

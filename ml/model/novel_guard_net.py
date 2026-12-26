@@ -396,36 +396,32 @@ class NovelGuardNet(nn.Module):
     def load_pretrained_backbone(
         self, ckpt_path: str | Path = DEFAULT_PRETRAINED_BIN
     ) -> Dict[str, object]:
-        """Load all 38 RoFormerV2 backbone weights and assert 0 missing/unexpected keys."""
-        raw_sd = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
-        mapped: Dict[str, torch.Tensor] = {}
-        ignored: List[str] = []
-        for k, v in raw_sd.items():
-            if k == "cls.predictions.decoder.weight":
-                ignored.append(k)
-                continue
-            if k == "roformer.embeddings.word_embeddings.weight":
-                mapped["word_embeddings.weight"] = v
-            elif k == "roformer.embeddings.token_type_embeddings.weight":
-                mapped["token_type_embeddings.weight"] = v
-            elif k.startswith("roformer.encoder.layer."):
-                parts = k.split(".")
-                layer_idx = parts[3]
-                tail = ".".join(parts[4:])
-                tail_map = {
-                    "attention.self.query.weight": f"layers.{layer_idx}.query.weight",
-                    "attention.self.key.weight": f"layers.{layer_idx}.key.weight",
-                    "attention.self.value.weight": f"layers.{layer_idx}.value.weight",
-                    "attention.output.dense.weight": f"layers.{layer_idx}.attn_output_dense.weight",
-                    "intermediate.dense.weight": f"layers.{layer_idx}.intermediate_dense.weight",
-                    "output.dense.weight": f"layers.{layer_idx}.output_dense.weight",
-                }
-                if tail not in tail_map:
-                    raise KeyError(f"Unexpected pretrained layer key: {k}")
-                mapped[tail_map[tail]] = v
+        """Load all 38 RoFormerV2 backbone weights (from raw HF `.bin`, auto-downloaded on Colab, or `NovelBase` CPT `.pt`)."""
+        p = Path(ckpt_path)
+        if not p.is_file():
+            if p not in (DEFAULT_PRETRAINED_BIN, DEFAULT_PRETRAINED_BASE_BIN):
+                raise FileNotFoundError(f"Explicit pretrained backbone checkpoint not found: {p}")
+            arch = "base" if self.config.num_hidden_layers >= 12 else "small"
+            hub_dir = (
+                Path.home()
+                / ".cache/huggingface/hub"
+                / f"models--junnyu--roformer_v2_chinese_char_{arch}"
+                / "snapshots"
+            )
+            cands = sorted(hub_dir.glob("*/pytorch_model.bin")) if hub_dir.is_dir() else []
+            if cands:
+                p = cands[-1]
             else:
-                raise KeyError(f"Unexpected pretrained key: {k}")
+                from huggingface_hub import hf_hub_download
 
+                p = Path(
+                    hf_hub_download(
+                        repo_id=f"junnyu/roformer_v2_chinese_char_{arch}",
+                        filename="pytorch_model.bin",
+                    )
+                )
+
+        raw_obj = torch.load(str(p), map_location="cpu", weights_only=True)
         backbone_targets = {
             "word_embeddings.weight",
             "token_type_embeddings.weight",
@@ -442,6 +438,52 @@ class NovelGuardNet(nn.Module):
                 }
             )
 
+        mapped: Dict[str, torch.Tensor] = {}
+        ignored: List[str] = []
+        source_kind = "roformer_v2_pretrained_bin"
+
+        if isinstance(raw_obj, dict) and ("backbone_state_dict" in raw_obj or "model_state_dict" in raw_obj):
+            if raw_obj.get("is_novel_base_cpt"):
+                tok_mode = str(raw_obj.get("tokenizer_mode") or "")
+                if tok_mode != "v9":
+                    raise RuntimeError(
+                        f"Refusing to load CPT checkpoint {p} with tokenizer_mode={tok_mode!r}; "
+                        "NovelGuardNet V11 strictly requires tokenizer_mode='v9' (Kotlin V9Tokenizer parity)!"
+                    )
+            source_kind = "novel_base_cpt" if raw_obj.get("is_novel_base_cpt") else "model_checkpoint"
+            cand_sd = raw_obj.get("backbone_state_dict") or raw_obj["model_state_dict"]
+            for k, v in cand_sd.items():
+                if k in backbone_targets:
+                    mapped[k] = v
+                else:
+                    ignored.append(k)
+        else:
+            for k, v in raw_obj.items():
+                if k == "cls.predictions.decoder.weight":
+                    ignored.append(k)
+                    continue
+                if k == "roformer.embeddings.word_embeddings.weight":
+                    mapped["word_embeddings.weight"] = v
+                elif k == "roformer.embeddings.token_type_embeddings.weight":
+                    mapped["token_type_embeddings.weight"] = v
+                elif k.startswith("roformer.encoder.layer."):
+                    parts = k.split(".")
+                    layer_idx = parts[3]
+                    tail = ".".join(parts[4:])
+                    tail_map = {
+                        "attention.self.query.weight": f"layers.{layer_idx}.query.weight",
+                        "attention.self.key.weight": f"layers.{layer_idx}.key.weight",
+                        "attention.self.value.weight": f"layers.{layer_idx}.value.weight",
+                        "attention.output.dense.weight": f"layers.{layer_idx}.attn_output_dense.weight",
+                        "intermediate.dense.weight": f"layers.{layer_idx}.intermediate_dense.weight",
+                        "output.dense.weight": f"layers.{layer_idx}.output_dense.weight",
+                    }
+                    if tail not in tail_map:
+                        raise KeyError(f"Unexpected pretrained layer key: {k}")
+                    mapped[tail_map[tail]] = v
+                else:
+                    raise KeyError(f"Unexpected pretrained key: {k}")
+
         missing = sorted(backbone_targets - set(mapped.keys()))
         unexpected = sorted(set(mapped.keys()) - backbone_targets)
         if missing or unexpected:
@@ -456,6 +498,8 @@ class NovelGuardNet(nn.Module):
             self.sink_embed.copy_(rms_norm(cls_emb, self.eps).unsqueeze(0))
 
         report = {
+            "source": source_kind,
+            "resolved_path": str(p),
             "num_loaded": len(mapped),
             "missing_keys": missing,
             "unexpected_keys": unexpected,

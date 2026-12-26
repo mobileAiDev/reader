@@ -67,12 +67,26 @@ class SourceEngineMaintenanceService : Service() {
             )
         }.isSuccess
         if (!promoted) {
+            synchronized(stateLock) {
+                startInFlight = false
+                pendingStopReason = null
+            }
             stopSelfAndCleanup("promote-failed")
             return START_NOT_STICKY
         }
 
-        inForeground.set(true)
-        activeInstance = this
+        val immediateStopReason: String?
+        synchronized(stateLock) {
+            inForeground.set(true)
+            activeInstance = this
+            startInFlight = false
+            immediateStopReason = pendingStopReason
+            pendingStopReason = null
+        }
+        if (immediateStopReason != null) {
+            stopSelfAndCleanup(immediateStopReason)
+            return START_NOT_STICKY
+        }
         acquireOrRefreshWakeLock()
         AiBridgeTrace.state(
             "source_catalog_v8_maintenance_fgs_active",
@@ -93,8 +107,11 @@ class SourceEngineMaintenanceService : Service() {
     }
 
     override fun onDestroy() {
-        if (activeInstance === this) {
-            activeInstance = null
+        synchronized(stateLock) {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            startInFlight = false
         }
         inForeground.set(false)
         releaseWakeLock()
@@ -108,8 +125,12 @@ class SourceEngineMaintenanceService : Service() {
     }
 
     private fun stopSelfAndCleanup(reason: String) {
-        if (activeInstance === this) {
-            activeInstance = null
+        synchronized(stateLock) {
+            if (activeInstance === this) {
+                activeInstance = null
+            }
+            startInFlight = false
+            pendingStopReason = null
         }
         val wasForeground = inForeground.getAndSet(false)
         releaseWakeLock()
@@ -170,8 +191,16 @@ class SourceEngineMaintenanceService : Service() {
         private const val WAKE_LOCK_TAG = "reader:SourceEngineMaintenance"
         private const val MAX_WAKE_LOCK_MS = 4 * 60 * 60 * 1000L
 
+        private val stateLock = Any()
+
         @Volatile
         private var activeInstance: SourceEngineMaintenanceService? = null
+
+        @Volatile
+        private var startInFlight: Boolean = false
+
+        @Volatile
+        private var pendingStopReason: String? = null
 
         internal val lifecycleListener: SourceEngineMaintenanceLifecycleListener =
             object : SourceEngineMaintenanceLifecycleListener {
@@ -195,10 +224,17 @@ class SourceEngineMaintenanceService : Service() {
         }
 
         internal fun ensureStarted(context: Context) {
-            val current = activeInstance
-            if (current != null && current.inForeground.get()) {
-                current.keepAliveIfRunning()
-                return
+            synchronized(stateLock) {
+                pendingStopReason = null
+                val current = activeInstance
+                if (current != null && current.inForeground.get()) {
+                    current.keepAliveIfRunning()
+                    return
+                }
+                if (startInFlight) {
+                    return
+                }
+                startInFlight = true
             }
             val intent = Intent(context, SourceEngineMaintenanceService::class.java).apply {
                 action = ACTION_START
@@ -206,6 +242,10 @@ class SourceEngineMaintenanceService : Service() {
             runCatching {
                 ContextCompat.startForegroundService(context, intent)
             }.onFailure { error ->
+                synchronized(stateLock) {
+                    startInFlight = false
+                    pendingStopReason = null
+                }
                 Log.w(TAG, "Unable to start foreground maintenance service", error)
                 AiBridgeTrace.event(
                     "source_catalog_v8_maintenance_fgs_start_blocked",
@@ -216,7 +256,15 @@ class SourceEngineMaintenanceService : Service() {
         }
 
         internal fun stop(context: Context, reason: String) {
-            val current = activeInstance
+            val current: SourceEngineMaintenanceService?
+            synchronized(stateLock) {
+                current = activeInstance
+                if (current == null && startInFlight) {
+                    // Android 12-16 contract: never call stopService while startForegroundService is in flight!
+                    pendingStopReason = reason
+                    return
+                }
+            }
             if (current != null) {
                 current.stopSelfAndCleanup(reason)
                 return

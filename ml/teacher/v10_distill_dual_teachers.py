@@ -272,17 +272,25 @@ def prepare_aligned_sample_tokens(
     elif len(sep_ids) > 1:
         sep_ids = [sep_ids[-1]]
 
-    full_ctx_str = ctx_text
-    if prev_tail:
-        full_ctx_str = f"{ctx_text}\n\n{prev_tail}" if ctx_text else prev_tail
+    anchor_ctx_ids = tokenizer.encode(ctx_text, add_special_tokens=False) if ctx_text else []
+    prev_tail_ids = tokenizer.encode(prev_tail, add_special_tokens=False) if prev_tail else []
+    sep_gap_ids = tokenizer.encode("\n\n", add_special_tokens=False) if (anchor_ctx_ids and prev_tail_ids) else []
 
-    ctx_ids = tokenizer.encode(full_ctx_str, add_special_tokens=False) if full_ctx_str else []
-    if max_ctx_tokens > 0 and len(ctx_ids) > max_ctx_tokens:
-        # Preserve front safe-zone opening + latest causal milestone/prev_tail
-        keep_front = int(max_ctx_tokens * 0.45)
-        keep_back = max_ctx_tokens - keep_front
-        ctx_ids = ctx_ids[:keep_front] + ctx_ids[-keep_back:]
+    # Exclude `prev_tail` from `ctx_span` so book-memory attention `r_book` measures TRUE anchor-book recall!
+    if max_ctx_tokens > 0:
+        tail_cap = min(len(prev_tail_ids), max(64, max_ctx_tokens // 4))
+        kept_tail_ids = prev_tail_ids[-tail_cap:] if tail_cap > 0 else []
+        anchor_budget = max(0, max_ctx_tokens - len(kept_tail_ids) - len(sep_gap_ids))
+        if len(anchor_ctx_ids) > anchor_budget:
+            keep_front = int(anchor_budget * 0.45)
+            keep_back = anchor_budget - keep_front
+            anchor_ctx_ids = (
+                anchor_ctx_ids[:keep_front] + (anchor_ctx_ids[-keep_back:] if keep_back > 0 else [])
+            )
+    else:
+        kept_tail_ids = prev_tail_ids
 
+    ctx_ids = list(anchor_ctx_ids) + list(sep_gap_ids) + list(kept_tail_ids)
     raw_para_ids = [tokenizer.encode(p, add_special_tokens=False) for p in paragraphs]
     kept_indices, para_ids_kept = truncate_paragraphs_to_budget(
         raw_para_ids=raw_para_ids,
@@ -290,8 +298,8 @@ def prepare_aligned_sample_tokens(
         max_test_tokens=max_test_tokens,
     )
 
-    prefix_ids = list(header_ids) + list(ctx_ids)
-    ctx_span = (len(header_ids), len(prefix_ids))
+    prefix_ids = list(header_ids) + ctx_ids
+    ctx_span = (len(header_ids), len(header_ids) + len(anchor_ctx_ids))
     sink_end = min(4, len(header_ids))
 
     test_ids: List[int] = []
@@ -1111,12 +1119,35 @@ def fuse_dual_teacher_labels(
         "para_r_prefix",
     )
 
+    # Compute per-teacher z-score stats on `para_g_total` / `para_g_book` so opposite-sign scales fuse cleanly!
+    def _teacher_stats(t_map: Dict[str, dict], fk: str) -> Tuple[float, float]:
+        vals: List[float] = []
+        for rec in t_map.values():
+            for idx in rec.get("kept_para_indices") or ():
+                vals.append(float(rec[fk][idx]))
+        if len(vals) < 10:
+            return 0.0, 1.0
+        arr = np.array(vals, dtype=np.float64)
+        return float(np.mean(arr)), max(1e-4, float(np.std(arr)))
+
+    g35_mu, g35_sd = _teacher_stats(map_35b, "para_g_total")
+    g27_mu, g27_sd = _teacher_stats(map_27b, "para_g_total")
+    gb35_mu, gb35_sd = _teacher_stats(map_35b, "para_g_book")
+    gb27_mu, gb27_sd = _teacher_stats(map_27b, "para_g_book")
+
     fused_rows: List[dict] = []
     arbitrated_n = 0
 
     for sid, r35 in map_35b.items():
         if sid not in map_27b:
-            fused_rows.append(r35)
+            n_orig = int(r35["num_orig_paras"])
+            z_arr = [0.0] * n_orig
+            for idx in r35["kept_para_indices"]:
+                z_val = 0.65 * ((float(r35["para_g_total"][idx]) - g35_mu) / g35_sd) + 0.35 * (
+                    (float(r35["para_g_book"][idx]) - gb35_mu) / gb35_sd
+                )
+                z_arr[idx] = round(float(1.0 / (1.0 + math.exp(max(-12.0, min(12.0, z_val))))), 6)
+            fused_rows.append({**r35, "para_z_teacher": z_arr})
             continue
 
         r27 = map_27b[sid]
@@ -1144,24 +1175,40 @@ def fuse_dual_teacher_labels(
                 arr[idx] = round(val, 6)
             merged_arrays[fk] = arr
 
-        gt_cut = int(src_by_id.get(sid, {}).get("cut_para_idx", -1))
+        # Calibrated logistic `para_z_teacher` (per-teacher standardized, higher = more anomalous!)
+        z_arr = [0.0] * n_orig
+        for idx in kept_union:
+            z_parts: List[Tuple[float, float]] = []
+            if idx in set35:
+                z35 = 0.65 * ((float(r35["para_g_total"][idx]) - g35_mu) / g35_sd) + 0.35 * (
+                    (float(r35["para_g_book"][idx]) - gb35_mu) / gb35_sd
+                )
+                z_parts.append((w_35b, z35))
+            if idx in set27:
+                z27 = 0.65 * ((float(r27["para_g_total"][idx]) - g27_mu) / g27_sd) + 0.35 * (
+                    (float(r27["para_g_book"][idx]) - gb27_mu) / gb27_sd
+                )
+                z_parts.append((w_27b, z27))
+            w_sum = sum(w for w, _ in z_parts)
+            z_mix = sum(w * z for w, z in z_parts) / max(1e-6, w_sum)
+            z_arr[idx] = round(float(1.0 / (1.0 + math.exp(max(-12.0, min(12.0, z_mix))))), 6)
+
+        # NO oracle `gt_cut` peek! Prefer 27B arbiter cut, falling back to 35B.
         c27 = int(r27.get("min_g_cut_idx", -1))
         c35 = int(r35.get("min_g_cut_idx", -1))
-        if gt_cut >= 0 and c27 >= 0 and c35 >= 0:
-            min_g_cut = c27 if abs(c27 - gt_cut) <= abs(c35 - gt_cut) else c35
-        else:
-            min_g_cut = c27 if c27 >= 0 else c35
+        min_g_cut = c27 if c27 >= 0 else c35
 
         cusum_cut = int(r27["cusum_cut_idx"]) if int(r27["cusum_cut_idx"]) >= 0 else int(r35["cusum_cut_idx"])
 
         fused_rows.append(
             {
                 "sample_id": sid,
-                "teacher_model": "Qwen3.5-35B-A3B+Qwen3.8-27B-Fused",
+                "teacher_model": "Qwen4-35B-A3B+Qwen3.8-27B-Fused",
                 "num_orig_paras": n_orig,
                 "kept_para_indices": kept_union,
                 "para_valid_mask": valid_mask,
                 **merged_arrays,
+                "para_z_teacher": z_arr,
                 "cusum_cut_idx": cusum_cut,
                 "min_g_cut_idx": min_g_cut,
             }

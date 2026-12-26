@@ -960,7 +960,7 @@ internal interface SourceQualityProbeEngine {
 }
 
 internal class LegadoSourceQualityProbeEngine(
-    private val engine: LegadoSourceEngine = LegadoSourceEngine(fetcher = JdkHttpFetcher(3000, 5000))
+    private val engine: LegadoSourceEngine = SourceEngineV8BgeModelProvider.createNeuralLegadoEngine(JdkHttpFetcher(3000, 5000))
 ) : SourceQualityProbeEngine {
     override fun search(source: BookSource, keyword: String): EngineResult<SourceSearchReport> {
         return engine.search(listOf(source), keyword, maxSources = 1)

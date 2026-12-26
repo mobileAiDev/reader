@@ -2,6 +2,10 @@ package com.ldp.reader.source
 
 import android.content.Context
 import com.ldp.reader.App
+import com.ldp.reader.sourceengine.content.ContentCleaner
+import com.ldp.reader.sourceengine.content.proofread.ChapterProofreadResult
+import com.ldp.reader.sourceengine.content.proofread.ChapterProofreader
+import com.ldp.reader.sourceengine.content.proofread.NovelProofreadOnnxModel
 import com.ldp.reader.sourceengine.content.v8.V8BgeSemanticModel
 import com.ldp.reader.sourceengine.content.v8.V8SourceChapterValidator
 import com.ldp.reader.sourceengine.content.v8.V8SparseSemanticModel
@@ -12,7 +16,16 @@ import com.ldp.reader.sourceengine.content.v9.V9ChapterAnalyzer
 import com.ldp.reader.sourceengine.content.v9.V9CognitiveChapterValidator
 import com.ldp.reader.sourceengine.content.v9.V9CognitiveRunResult
 import com.ldp.reader.sourceengine.content.v9.V9NovelGuardModel
+import com.ldp.reader.sourceengine.legado.HttpFetcher
+import com.ldp.reader.sourceengine.legado.LegadoSourceEngine
+import com.ldp.reader.sourceengine.legado.dom.DomTranscoderExtractor
+import com.ldp.reader.sourceengine.legado.dom.NeuralDomChapterExtraction
+import com.ldp.reader.sourceengine.legado.dom.NeuralDomSearchExtraction
+import com.ldp.reader.sourceengine.legado.dom.NeuralDomTocExtraction
+import com.ldp.reader.sourceengine.legado.dom.NovelDomTranscoderOnnxModel
 import java.io.File
+import java.security.MessageDigest
+import java.util.Collections
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -47,8 +60,42 @@ internal object SourceEngineV8BgeModelProvider {
         }
     )
 
+    private val proofreadSlot = ModelSlot(
+        createdEvent = "source_novel_proofread_6l_model_created",
+        releasedEvent = "source_novel_proofread_6l_model_released",
+        factory = ::createProofreadModel,
+        onRelease = { model ->
+            runCatching { model.close() }
+            AiBridgeTrace.fields("reason" to "idle")
+        }
+    )
+
+    private val domTranscoderSlot = ModelSlot(
+        createdEvent = "source_dom_transcoder_v3_model_created",
+        releasedEvent = "source_dom_transcoder_v3_model_released",
+        factory = ::createDomTranscoderModel,
+        onRelease = { model ->
+            runCatching { model.close() }
+            AiBridgeTrace.fields("reason" to "idle")
+        }
+    )
+
+    private val proofreadResultCache = Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(MAX_PROOFREAD_CACHE_ENTRIES, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+                return size > MAX_PROOFREAD_CACHE_ENTRIES
+            }
+        }
+    )
+
     @Volatile
     private var v9BundledCache: Boolean? = null
+
+    @Volatile
+    private var proofreadBundledCache: Boolean? = null
+
+    @Volatile
+    private var domTranscoderBundledCache: Boolean? = null
 
     internal fun appContextOrNull(): Context? {
         return try {
@@ -119,6 +166,189 @@ internal object SourceEngineV8BgeModelProvider {
         return v9Slot.use { holder -> block(holder.model) }
     }
 
+    /** Returns true when `assets/novel-proofread-6l-onnx/model_quantized.onnx` is bundled in the APK. */
+    fun isProofreadModelBundled(context: Context? = null): Boolean {
+        if (context == null) {
+            proofreadBundledCache?.let { return it }
+        }
+        val ctx = context ?: appContextOrNull() ?: return false
+        val entries = ctx.assets?.list(PROOFREAD_ASSET_DIR) ?: return false
+        val bundled = MODEL_FILE in entries && VOCAB_FILE in entries && CONFUSION_TABLES_FILE in entries
+        if (context == null) {
+            proofreadBundledCache = bundled
+        }
+        return bundled
+    }
+
+    /** Returns true when `assets/novel-dom-transcoder-onnx/model_quantized.onnx` is bundled in the APK. */
+    fun isDomTranscoderBundled(context: Context? = null): Boolean {
+        if (context == null) {
+            domTranscoderBundledCache?.let { return it }
+        }
+        val ctx = context ?: appContextOrNull() ?: return false
+        val entries = ctx.assets?.list(DOM_ASSET_DIR) ?: return false
+        val bundled = MODEL_FILE in entries
+        if (context == null) {
+            domTranscoderBundledCache = bundled
+        }
+        return bundled
+    }
+
+    fun <T> useProofreader(block: (NovelProofreadOnnxModel) -> T): T {
+        return proofreadSlot.use(block)
+    }
+
+    fun <T> useDomTranscoder(block: (NovelDomTranscoderOnnxModel) -> T): T {
+        return domTranscoderSlot.use(block)
+    }
+
+    /**
+     * Runs `NovelProofread-6L` with a fixed-point SHA-256 LRU cache (`sha(in) -> out` and `sha(out) -> out`),
+     * avoiding duplicate ONNX passes when a freshly cleaned chapter is immediately opened by `NetPageLoader`.
+     */
+    fun proofreadChapterCached(
+        rawText: String,
+        chapterTitle: String = "",
+        bookName: String = "",
+        author: String = ""
+    ): ChapterProofreadResult {
+        if (rawText.length < 40 || !isProofreadModelBundled()) {
+            return ChapterProofreadResult(rawText, false, 0, 0, 0, 0, 0, 0L)
+        }
+        val key = sha256Hex(rawText)
+        proofreadResultCache[key]?.let { cached ->
+            return ChapterProofreadResult(cached, cached != rawText, 0, 0, 0, 0, 0, 0L)
+        }
+        val res = useProofreader { model ->
+            model.proofreadChapter(
+                rawText = rawText,
+                chapterTitle = chapterTitle,
+                bookName = bookName,
+                author = author
+            )
+        }
+        val out = res.text.ifBlank { rawText }
+        proofreadResultCache[key] = out
+        proofreadResultCache[sha256Hex(out)] = out
+        AiBridgeTrace.event(
+            "source_novel_proofread_6l_applied",
+            bookName.ifBlank { "reader" },
+            AiBridgeTrace.fields(
+                "chapter" to chapterTitle.take(40),
+                "changed" to res.changed,
+                "windows" to res.windowCount,
+                "changedWindows" to res.changedWindowCount,
+                "charEdits" to res.charEditCount,
+                "bioDels" to res.bioDeleteTokenCount,
+                "bndEdits" to res.boundaryEditCount,
+                "latencyMs" to res.latencyMs
+            )
+        )
+        return if (out === res.text) res else res.copy(text = out, changed = out != rawText)
+    }
+
+    fun asChapterProofreader(enabled: () -> Boolean = { ReaderFeatureSwitches.isCleanContentEnabled() }): ChapterProofreader {
+        return object : ChapterProofreader {
+            override fun proofreadChapter(
+                rawText: String,
+                chapterTitle: String,
+                bookName: String,
+                author: String,
+                protectedTerms: Collection<String>
+            ): ChapterProofreadResult {
+                if (!enabled() || !isProofreadModelBundled()) {
+                    return ChapterProofreadResult(rawText, false, 0, 0, 0, 0, 0, 0L)
+                }
+                return proofreadChapterCached(
+                    rawText = rawText,
+                    chapterTitle = chapterTitle,
+                    bookName = bookName,
+                    author = author
+                )
+            }
+        }
+    }
+
+    fun createNeuralLegadoEngine(fetcher: HttpFetcher): LegadoSourceEngine {
+        return LegadoSourceEngine(
+            fetcher = fetcher,
+            contentCleaner = ContentCleaner(neuralProofreader = asChapterProofreader()),
+            domTranscoder = asDomTranscoderExtractor()
+        )
+    }
+
+    fun asDomTranscoderExtractor(): DomTranscoderExtractor {
+        return object : DomTranscoderExtractor {
+            override fun extractChapterFromHtml(htmlDoc: String, pageUrl: String): NeuralDomChapterExtraction {
+                if (!isDomTranscoderBundled()) {
+                    return NeuralDomChapterExtraction("", "", emptyList(), "", 0, null, null, "OTHER_OR_BLOCKED", 0L)
+                }
+                return useDomTranscoder { model ->
+                    model.extractChapterFromHtml(htmlDoc, pageUrl)
+                }.also { res ->
+                    AiBridgeTrace.event(
+                        "source_dom_transcoder_chapter_applied",
+                        pageUrl.take(80),
+                        AiBridgeTrace.fields(
+                            "selector" to res.selector,
+                            "cjkChars" to res.cjkChars,
+                            "confidence" to res.confidence,
+                            "verified" to res.verified,
+                            "topK" to res.topCandidates.size,
+                            "hasSubpage" to (res.sameChapterNextPageUrl != null),
+                            "pageType" to res.predictedPageType,
+                            "latencyMs" to res.latencyMs
+                        )
+                    )
+                }
+            }
+
+            override fun extractTocChaptersFromHtml(htmlDoc: String, tocUrl: String): NeuralDomTocExtraction {
+                if (!isDomTranscoderBundled()) {
+                    return NeuralDomTocExtraction(emptyList(), "", 0, "ANTI_BOT_OR_ERROR", 0L)
+                }
+                return useDomTranscoder { model ->
+                    model.extractTocChaptersFromHtml(htmlDoc, tocUrl)
+                }.also { res ->
+                    AiBridgeTrace.event(
+                        "source_dom_transcoder_toc_applied",
+                        tocUrl.take(80),
+                        AiBridgeTrace.fields(
+                            "selector" to res.mainContainerSelector,
+                            "chapters" to res.chapters.size,
+                            "confidence" to res.confidence,
+                            "verified" to res.verified,
+                            "decoysRejected" to res.decoyRejectedCount,
+                            "hopCandidates" to res.viewAllTocCandidates.size,
+                            "hasNextToc" to (res.nextTocPageUrl != null || res.selectPaginationUrls.isNotEmpty()),
+                            "pageType" to res.predictedPageType,
+                            "latencyMs" to res.latencyMs
+                        )
+                    )
+                }
+            }
+
+            override fun extractSearchBooksFromHtml(htmlDoc: String, pageUrl: String): NeuralDomSearchExtraction {
+                if (!isDomTranscoderBundled()) {
+                    return NeuralDomSearchExtraction(emptyList(), "ANTI_BOT_OR_ERROR", 0L)
+                }
+                return useDomTranscoder { model ->
+                    model.extractSearchBooksFromHtml(htmlDoc, pageUrl)
+                }.also { res ->
+                    AiBridgeTrace.event(
+                        "source_dom_transcoder_search_applied",
+                        pageUrl.take(80),
+                        AiBridgeTrace.fields(
+                            "books" to res.books.size,
+                            "pageType" to res.predictedPageType,
+                            "latencyMs" to res.latencyMs
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     private fun createV8Holder(): V8Holder {
         val context = requireNotNull(App.getContext()) {
             "App context is unavailable for V8 ONNX model initialization"
@@ -187,6 +417,60 @@ internal object SourceEngineV8BgeModelProvider {
                 memoryStore = memoryStore
             )
         )
+    }
+
+    private fun createProofreadModel(): NovelProofreadOnnxModel {
+        val context = requireNotNull(App.getContext()) {
+            "App context is unavailable for NovelProofread-6L ONNX initialization"
+        }
+        val modelDir = File(context.filesDir, PROOFREAD_CACHE_DIR_NAME).apply { mkdirs() }
+        ensureAssetsUpToDate(
+            context = context,
+            assetDir = PROOFREAD_ASSET_DIR,
+            modelDir = modelDir,
+            requiredFiles = PROOFREAD_REQUIRED_ASSET_FILES,
+            optionalFiles = emptyList(),
+            bundleStamp = PROOFREAD_ASSET_BUNDLE_STAMP
+        )
+        return NovelProofreadOnnxModel(
+            modelFile = File(modelDir, MODEL_FILE),
+            vocabFile = File(modelDir, VOCAB_FILE),
+            confusionTablesFile = File(modelDir, CONFUSION_TABLES_FILE),
+            configFile = File(modelDir, CONFIG_FILE),
+            intraOpNumThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+        )
+    }
+
+    private fun createDomTranscoderModel(): NovelDomTranscoderOnnxModel {
+        val context = requireNotNull(App.getContext()) {
+            "App context is unavailable for NovelDomTranscoder-v3 ONNX initialization"
+        }
+        val modelDir = File(context.filesDir, DOM_CACHE_DIR_NAME).apply { mkdirs() }
+        ensureAssetsUpToDate(
+            context = context,
+            assetDir = DOM_ASSET_DIR,
+            modelDir = modelDir,
+            requiredFiles = DOM_REQUIRED_ASSET_FILES,
+            optionalFiles = emptyList(),
+            bundleStamp = DOM_ASSET_BUNDLE_STAMP
+        )
+        return NovelDomTranscoderOnnxModel(
+            modelFile = File(modelDir, MODEL_FILE),
+            intraOpNumThreads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
+            configFile = File(modelDir, CONFIG_FILE)
+        )
+    }
+
+    private fun sha256Hex(text: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        val hex = CharArray(bytes.size * 2)
+        val digits = "0123456789abcdef"
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = digits[v ushr 4]
+            hex[i * 2 + 1] = digits[v and 0x0F]
+        }
+        return String(hex)
     }
 
     private fun ensureAssetsUpToDate(
@@ -306,7 +590,17 @@ internal object SourceEngineV8BgeModelProvider {
 
     private const val V9_ASSET_DIR = "novel-guard-v9-onnx"
     private const val V9_CACHE_DIR_NAME = "source_engine_novel_guard_v9"
-    private const val V9_ASSET_BUNDLE_STAMP = "novel-guard-v10-dual-teacher-stage2c-l1011"
+    private const val V9_ASSET_BUNDLE_STAMP = "novel-guard-v11-qwen4-35b-novelbase-stage2c-l1011"
+
+    private const val PROOFREAD_ASSET_DIR = "novel-proofread-6l-onnx"
+    private const val PROOFREAD_CACHE_DIR_NAME = "source_engine_novel_proofread_6l"
+    private const val PROOFREAD_ASSET_BUNDLE_STAMP = "novel-proofread-6l-v11-qwen4-35b-int8"
+    private const val CONFUSION_TABLES_FILE = "confusion_tables_compact.json"
+    private const val MAX_PROOFREAD_CACHE_ENTRIES = 128
+
+    private const val DOM_ASSET_DIR = "novel-dom-transcoder-onnx"
+    private const val DOM_CACHE_DIR_NAME = "source_engine_novel_dom_transcoder_v3"
+    private const val DOM_ASSET_BUNDLE_STAMP = "novel-dom-transcoder-v3-8l-384d-7in-topk-int8"
 
     private const val ASSET_STAMP_FILE = ".asset_stamp"
     private const val MODEL_FILE = "model_quantized.onnx"
@@ -317,6 +611,8 @@ internal object SourceEngineV8BgeModelProvider {
 
     private val V8_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
     private val V9_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE)
+    private val PROOFREAD_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, VOCAB_FILE, CONFIG_FILE, CONFUSION_TABLES_FILE)
+    private val DOM_REQUIRED_ASSET_FILES = listOf(MODEL_FILE, CONFIG_FILE)
 
     private data class V8Holder(
         val model: V8BgeSemanticModel?,

@@ -229,6 +229,7 @@ def _build_pred_record(
         "best_cut_all_idx": best_all_idx,
         "best_cut_all_prob": best_all_prob,
         "best_cut_orig_idx": best_slot_cut_orig,
+        "slot_starts": [int(a) for a, _ in spans],
         "num_slots": num_slots,
     }
 
@@ -615,7 +616,10 @@ def evaluate_validator_rule(
             else:
                 slot_probs = p["cut_probs"][: p["num_slots"]]
                 if len(slot_probs) > 0:
-                    cut_errs.append(abs(int(np.argmax(slot_probs)) - p["cut_para_idx"]))
+                    best_s = int(np.argmax(slot_probs))
+                    slot_starts = p.get("slot_starts")
+                    pred_para = int(slot_starts[best_s]) if (slot_starts is not None and best_s < len(slot_starts)) else best_s
+                    cut_errs.append(abs(pred_para - p["cut_para_idx"]))
 
         if p["is_soup"] == 1:
             soup_total += 1
@@ -1709,9 +1713,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     if not (args.skip_export and fp32_out.is_file() and int8_out.is_file()):
         export_fp32_onnx(model, fp32_out, opset_version=17)
+        n_layers = int(model.config.num_hidden_layers)
         n_excl = max(int(args.exclude_last_n_layers), 3 if args.exclude_probe_layers else 0)
-        exclude_prefs = tuple(f"/layers.{12 - k}/" for k in range(n_excl, 0, -1))
-        print(f"[QUANT] exclude_layer_prefixes={exclude_prefs}", flush=True)
+        exclude_prefs = tuple(f"/layers.{n_layers - k}/" for k in range(min(n_excl, n_layers), 0, -1))
+        print(f"[QUANT] n_layers={n_layers} exclude_layer_prefixes={exclude_prefs}", flush=True)
         quantize_int8_onnx(fp32_out, int8_out, per_channel=True, exclude_layer_prefixes=exclude_prefs)
     else:
         print(f"[SKIP-EXPORT] Reusing existing ONNX files: {fp32_out} & {int8_out}", flush=True)

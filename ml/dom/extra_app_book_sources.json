@@ -1,0 +1,1106 @@
+[
+  {
+    "root_domain": "badaoge.org",
+    "base_url": "http://www.badaoge.org",
+    "template_family_id": "fam_appsrc_badaoge.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "cxzz.com",
+    "base_url": "http://www.cxzz.com",
+    "template_family_id": "fam_appsrc_cxzz.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "cxzz958.com",
+    "base_url": "http://www.cxzz958.com",
+    "template_family_id": "fam_appsrc_cxzz958.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "mayitxt.org",
+    "base_url": "http://www.mayitxt.org",
+    "template_family_id": "fam_appsrc_mayitxt.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xmayitxt.com",
+    "base_url": "http://www.xmayitxt.com",
+    "template_family_id": "fam_appsrc_xmayitxt.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yruan.com",
+    "base_url": "http://www.yruan.com",
+    "template_family_id": "fam_appsrc_yruan.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "duwanjuan.com",
+    "base_url": "http://www.duwanjuan.com",
+    "template_family_id": "fam_appsrc_duwanjuan.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "101kanshu.net",
+    "base_url": "https://www.101kanshu.net",
+    "template_family_id": "fam_appsrc_101kanshu.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "77shuku.org",
+    "base_url": "http://www.77shuku.org",
+    "template_family_id": "fam_appsrc_77shuku.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yingsx.com",
+    "base_url": "https://www.yingsx.com",
+    "template_family_id": "fam_appsrc_yingsx.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xbiqugu.la",
+    "base_url": "http://www.xbiqugu.la",
+    "template_family_id": "fam_appsrc_xbiqugu.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ibiquzw.info",
+    "base_url": "http://m.ibiquzw.info",
+    "template_family_id": "fam_appsrc_ibiquzw.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "changduzw.com",
+    "base_url": "https://www.changduzw.com",
+    "template_family_id": "fam_appsrc_changduzw.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "anshuge.com",
+    "base_url": "http://www.anshuge.com",
+    "template_family_id": "fam_appsrc_anshuge.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "lengfengba.com",
+    "base_url": "https://www.lengfengba.com",
+    "template_family_id": "fam_appsrc_lengfengba.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "gdbzkz.com",
+    "base_url": "http://www.gdbzkz.com",
+    "template_family_id": "fam_appsrc_gdbzkz.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "92xs.info",
+    "base_url": "http://www.92xs.info",
+    "template_family_id": "fam_appsrc_92xs.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xbotaodz.com",
+    "base_url": "http://www.xbotaodz.com",
+    "template_family_id": "fam_appsrc_xbotaodz.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "uuwx.la",
+    "base_url": "http://www.uuwx.la",
+    "template_family_id": "fam_appsrc_uuwx.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shu.la",
+    "base_url": "https://www.shu.la",
+    "template_family_id": "fam_appsrc_shu.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "linuxgod.cn",
+    "base_url": "https://www.linuxgod.cn",
+    "template_family_id": "fam_appsrc_linuxgod.cn",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "3yt.la",
+    "base_url": "http://www.3yt.la",
+    "template_family_id": "fam_appsrc_3yt.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xuanyge.net",
+    "base_url": "http://www.xuanyge.net",
+    "template_family_id": "fam_appsrc_xuanyge.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yinyangdailiren.org",
+    "base_url": "http://www.yinyangdailiren.org",
+    "template_family_id": "fam_appsrc_yinyangdailiren.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xuanhuange.net",
+    "base_url": "http://www.xuanhuange.net",
+    "template_family_id": "fam_appsrc_xuanhuange.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "kk169.net",
+    "base_url": "http://www.kk169.net",
+    "template_family_id": "fam_appsrc_kk169.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "imayitxt.com",
+    "base_url": "http://www.imayitxt.com",
+    "template_family_id": "fam_appsrc_imayitxt.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "tycqxs.com",
+    "base_url": "http://www.tycqxs.com",
+    "template_family_id": "fam_appsrc_tycqxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "2kk.la",
+    "base_url": "http://m.2kk.la",
+    "template_family_id": "fam_appsrc_2kk.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "aixiashu.info",
+    "base_url": "http://www.aixiashu.info",
+    "template_family_id": "fam_appsrc_aixiashu.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shuhuanghuang.com",
+    "base_url": "http://m.shuhuanghuang.com",
+    "template_family_id": "fam_appsrc_shuhuanghuang.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xbiquwx.la",
+    "base_url": "http://www.xbiquwx.la",
+    "template_family_id": "fam_appsrc_xbiquwx.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ibiquzw.org",
+    "base_url": "http://m.ibiquzw.org",
+    "template_family_id": "fam_appsrc_ibiquzw.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ddxsku.com",
+    "base_url": "http://www.ddxsku.com",
+    "template_family_id": "fam_appsrc_ddxsku.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "cxbz958.com",
+    "base_url": "http://www.cxbz958.com",
+    "template_family_id": "fam_appsrc_cxbz958.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "heiyan.info",
+    "base_url": "http://www.heiyan.info",
+    "template_family_id": "fam_appsrc_heiyan.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "3uww.cc",
+    "base_url": "http://www.3uww.cc",
+    "template_family_id": "fam_appsrc_3uww.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "mhtwx.la",
+    "base_url": "http://www.mhtwx.la",
+    "template_family_id": "fam_appsrc_mhtwx.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "3yt.com",
+    "base_url": "http://www.3yt.com",
+    "template_family_id": "fam_appsrc_3yt.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xuanyge.com",
+    "base_url": "http://www.xuanyge.com",
+    "template_family_id": "fam_appsrc_xuanyge.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xuankuks.com",
+    "base_url": "http://www.xuankuks.com",
+    "template_family_id": "fam_appsrc_xuankuks.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "imaxreader.com",
+    "base_url": "http://www.imaxreader.com",
+    "template_family_id": "fam_appsrc_imaxreader.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "95shubao.la",
+    "base_url": "http://www.95shubao.la",
+    "template_family_id": "fam_appsrc_95shubao.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xfjxs.com",
+    "base_url": "http://www.xfjxs.com",
+    "template_family_id": "fam_appsrc_xfjxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "95shubao.cc",
+    "base_url": "http://www.95shubao.cc",
+    "template_family_id": "fam_appsrc_95shubao.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "95shubao.info",
+    "base_url": "http://www.95shubao.info",
+    "template_family_id": "fam_appsrc_95shubao.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xs.info",
+    "base_url": "http://m.xs.info",
+    "template_family_id": "fam_appsrc_xs.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "cxbz958.info",
+    "base_url": "http://www.cxbz958.info",
+    "template_family_id": "fam_appsrc_cxbz958.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "gebiqu.com",
+    "base_url": "http://www.gebiqu.com",
+    "template_family_id": "fam_appsrc_gebiqu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xiakexsw.com",
+    "base_url": "https://m.xiakexsw.com",
+    "template_family_id": "fam_appsrc_xiakexsw.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shukuge.com",
+    "base_url": "http://www.shukuge.com",
+    "template_family_id": "fam_appsrc_shukuge.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "wensang.net",
+    "base_url": "http://www.wensang.net",
+    "template_family_id": "fam_appsrc_wensang.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "kxwx.org",
+    "base_url": "https://www.kxwx.org",
+    "template_family_id": "fam_appsrc_kxwx.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "74txts.com",
+    "base_url": "https://www.74txts.com",
+    "template_family_id": "fam_appsrc_74txts.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yuzhaiwen.com",
+    "base_url": "https://m.yuzhaiwen.com",
+    "template_family_id": "fam_appsrc_yuzhaiwen.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shamoxs.com",
+    "base_url": "http://www.shamoxs.com",
+    "template_family_id": "fam_appsrc_shamoxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "booksky.cc",
+    "base_url": "http://www.booksky.cc",
+    "template_family_id": "fam_appsrc_booksky.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "77shuku.la",
+    "base_url": "http://www.77shuku.la",
+    "template_family_id": "fam_appsrc_77shuku.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "pfwx.com",
+    "base_url": "http://www.pfwx.com",
+    "template_family_id": "fam_appsrc_pfwx.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ikxsw.org",
+    "base_url": "https://www.ikxsw.org",
+    "template_family_id": "fam_appsrc_ikxsw.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "mhtxs.cc",
+    "base_url": "http://www.mhtxs.cc",
+    "template_family_id": "fam_appsrc_mhtxs.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xianqihaotianmi.org",
+    "base_url": "http://www.xianqihaotianmi.org",
+    "template_family_id": "fam_appsrc_xianqihaotianmi.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "miaobige.cc",
+    "base_url": "http://www.miaobige.cc",
+    "template_family_id": "fam_appsrc_miaobige.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xitongliu.cn",
+    "base_url": "https://xitongliu.cn",
+    "template_family_id": "fam_appsrc_xitongliu.cn",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ibiquge.la",
+    "base_url": "https://wap.ibiquge.la",
+    "template_family_id": "fam_appsrc_ibiquge.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "biquge.tv",
+    "base_url": "https://m.biquge.tv",
+    "template_family_id": "fam_appsrc_biquge.tv",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ybswa.com",
+    "base_url": "https://www.ybswa.com",
+    "template_family_id": "fam_appsrc_ybswa.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yeshuyuan.com",
+    "base_url": "https://www.yeshuyuan.com",
+    "template_family_id": "fam_appsrc_yeshuyuan.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "biquge99.cc",
+    "base_url": "https://www.biquge99.cc",
+    "template_family_id": "fam_appsrc_biquge99.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ybsw8.com",
+    "base_url": "https://www.ybsw8.com",
+    "template_family_id": "fam_appsrc_ybsw8.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ybsws.com",
+    "base_url": "https://www.ybsws.com",
+    "template_family_id": "fam_appsrc_ybsws.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "siluwu.com",
+    "base_url": "http://www.siluwu.com",
+    "template_family_id": "fam_appsrc_siluwu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xs177.com",
+    "base_url": "https://www.xs177.com",
+    "template_family_id": "fam_appsrc_xs177.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ymxshuwu.com",
+    "base_url": "https://www.ymxshuwu.com",
+    "template_family_id": "fam_appsrc_ymxshuwu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ailewx.com",
+    "base_url": "https://www.ailewx.com",
+    "template_family_id": "fam_appsrc_ailewx.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "4xiaoshuo.info",
+    "base_url": "http://www.4xiaoshuo.info",
+    "template_family_id": "fam_appsrc_4xiaoshuo.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "luoxiadushu.com",
+    "base_url": "https://luoxiadushu.com",
+    "template_family_id": "fam_appsrc_luoxiadushu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "bxsw7.com",
+    "base_url": "https://www.bxsw7.com",
+    "template_family_id": "fam_appsrc_bxsw7.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "haitangshufang.com",
+    "base_url": "https://www.haitangshufang.com",
+    "template_family_id": "fam_appsrc_haitangshufang.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "sangshixs.com",
+    "base_url": "https://www.sangshixs.com",
+    "template_family_id": "fam_appsrc_sangshixs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "lingdxsw.org",
+    "base_url": "https://www.lingdxsw.org",
+    "template_family_id": "fam_appsrc_lingdxsw.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "quanwenyuedu.io",
+    "base_url": "https://www.quanwenyuedu.io",
+    "template_family_id": "fam_appsrc_quanwenyuedu.io",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "wxscs.com",
+    "base_url": "https://www.wxscs.com",
+    "template_family_id": "fam_appsrc_wxscs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "paoshuzw.com",
+    "base_url": "http://www.paoshuzw.com",
+    "template_family_id": "fam_appsrc_paoshuzw.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xbiquge.laa",
+    "base_url": "http://www.xbiquge.laa",
+    "template_family_id": "fam_appsrc_xbiquge.laa",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "popofree.com",
+    "base_url": "https://m.popofree.com",
+    "template_family_id": "fam_appsrc_popofree.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xhytd.com",
+    "base_url": "http://m.xhytd.com",
+    "template_family_id": "fam_appsrc_xhytd.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shenhuazhihou.com",
+    "base_url": "https://www.shenhuazhihou.com",
+    "template_family_id": "fam_appsrc_shenhuazhihou.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qudushu.com",
+    "base_url": "http://www.qudushu.com",
+    "template_family_id": "fam_appsrc_qudushu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "jwdushu.com",
+    "base_url": "http://www.jwdushu.com",
+    "template_family_id": "fam_appsrc_jwdushu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "3wx9.com",
+    "base_url": "https://www.3wx9.com",
+    "template_family_id": "fam_appsrc_3wx9.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "roushuwu7.com",
+    "base_url": "https://m.roushuwu7.com",
+    "template_family_id": "fam_appsrc_roushuwu7.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "rourouwu.in",
+    "base_url": "https://www.rourouwu.in",
+    "template_family_id": "fam_appsrc_rourouwu.in",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "roushuwu.com",
+    "base_url": "https://www.roushuwu.com",
+    "template_family_id": "fam_appsrc_roushuwu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "haitangshuwu.info",
+    "base_url": "https://www.haitangshuwu.info",
+    "template_family_id": "fam_appsrc_haitangshuwu.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "blpopo.com",
+    "base_url": "https://m.blpopo.com",
+    "template_family_id": "fam_appsrc_blpopo.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "999shuba.com",
+    "base_url": "http://www.999shuba.com",
+    "template_family_id": "fam_appsrc_999shuba.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "samsbook.com",
+    "base_url": "http://www.samsbook.com",
+    "template_family_id": "fam_appsrc_samsbook.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "1616ys.com",
+    "base_url": "http://www.1616ys.com",
+    "template_family_id": "fam_appsrc_1616ys.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ayushuwu.com",
+    "base_url": "https://m.ayushuwu.com",
+    "template_family_id": "fam_appsrc_ayushuwu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "dingdianxiaoshuo.com",
+    "base_url": "http://www.dingdianxiaoshuo.com",
+    "template_family_id": "fam_appsrc_dingdianxiaoshuo.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yuzhaiwude.com",
+    "base_url": "https://m.yuzhaiwude.com",
+    "template_family_id": "fam_appsrc_yuzhaiwude.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yuwangshe.net",
+    "base_url": "https://m.yuwangshe.net",
+    "template_family_id": "fam_appsrc_yuwangshe.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "23zw.org",
+    "base_url": "http://www.23zw.org",
+    "template_family_id": "fam_appsrc_23zw.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "dtxsw.com",
+    "base_url": "https://www.dtxsw.com",
+    "template_family_id": "fam_appsrc_dtxsw.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yuwangshe.one",
+    "base_url": "https://m.yuwangshe.one",
+    "template_family_id": "fam_appsrc_yuwangshe.one",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "d9cn.cc",
+    "base_url": "http://www.d9cn.cc",
+    "template_family_id": "fam_appsrc_d9cn.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "19shuyuan.com",
+    "base_url": "https://m.19shuyuan.com",
+    "template_family_id": "fam_appsrc_19shuyuan.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "woo16.vip",
+    "base_url": "https://m.woo16.vip",
+    "template_family_id": "fam_appsrc_woo16.vip",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "kushuge.com",
+    "base_url": "https://www.kushuge.com",
+    "template_family_id": "fam_appsrc_kushuge.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "nprouwen.net",
+    "base_url": "https://m.nprouwen.net",
+    "template_family_id": "fam_appsrc_nprouwen.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "eyushuwu.com",
+    "base_url": "https://m.eyushuwu.com",
+    "template_family_id": "fam_appsrc_eyushuwu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qingrenyouxi.com",
+    "base_url": "https://m.qingrenyouxi.com",
+    "template_family_id": "fam_appsrc_qingrenyouxi.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "po.work",
+    "base_url": "https://wap.po.work",
+    "template_family_id": "fam_appsrc_po.work",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "7kbook.com",
+    "base_url": "http://www.7kbook.com",
+    "template_family_id": "fam_appsrc_7kbook.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "7wav.com",
+    "base_url": "https://m.7wav.com",
+    "template_family_id": "fam_appsrc_7wav.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shuqi.cc",
+    "base_url": "http://www.shuqi.cc",
+    "template_family_id": "fam_appsrc_shuqi.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "haitangwx.com",
+    "base_url": "https://m.haitangwx.com",
+    "template_family_id": "fam_appsrc_haitangwx.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "hzxsw.com",
+    "base_url": "https://www.hzxsw.com",
+    "template_family_id": "fam_appsrc_hzxsw.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "zhongtianwen.cn",
+    "base_url": "https://m.zhongtianwen.cn",
+    "template_family_id": "fam_appsrc_zhongtianwen.cn",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "lwxs.net",
+    "base_url": "http://www.lwxs.net",
+    "template_family_id": "fam_appsrc_lwxs.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ygzww.com",
+    "base_url": "http://www.ygzww.com",
+    "template_family_id": "fam_appsrc_ygzww.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "po18.work",
+    "base_url": "https://wap.po18.work",
+    "template_family_id": "fam_appsrc_po18.work",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "52blxs.com",
+    "base_url": "https://m.52blxs.com",
+    "template_family_id": "fam_appsrc_52blxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "mifengxs.com",
+    "base_url": "http://m.mifengxs.com",
+    "template_family_id": "fam_appsrc_mifengxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "powenwu3.com",
+    "base_url": "https://wap.powenwu3.com",
+    "template_family_id": "fam_appsrc_powenwu3.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "po18cx.com",
+    "base_url": "https://wap.po18cx.com",
+    "template_family_id": "fam_appsrc_po18cx.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "dmx5.cc",
+    "base_url": "https://m.dmx5.cc",
+    "template_family_id": "fam_appsrc_dmx5.cc",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "lamei2.com",
+    "base_url": "https://m.lamei2.com",
+    "template_family_id": "fam_appsrc_lamei2.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shoujixs.net",
+    "base_url": "https://www.shoujixs.net",
+    "template_family_id": "fam_appsrc_shoujixs.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "douxsw.com",
+    "base_url": "https://m.douxsw.com",
+    "template_family_id": "fam_appsrc_douxsw.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "tcmaoxin.org",
+    "base_url": "http://www.tcmaoxin.org",
+    "template_family_id": "fam_appsrc_tcmaoxin.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "23.225.143.232",
+    "base_url": "http://23.225.143.232",
+    "template_family_id": "fam_appsrc_23.225.143.232",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qbiqus.com",
+    "base_url": "https://m.qbiqus.com",
+    "template_family_id": "fam_appsrc_qbiqus.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qiqixs.net",
+    "base_url": "http://wap.qiqixs.net",
+    "template_family_id": "fam_appsrc_qiqixs.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "elkoparts.com",
+    "base_url": "http://m.elkoparts.com",
+    "template_family_id": "fam_appsrc_elkoparts.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xlaidudu.la",
+    "base_url": "http://m.xlaidudu.la",
+    "template_family_id": "fam_appsrc_xlaidudu.la",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shufahouse.com",
+    "base_url": "https://m.shufahouse.com",
+    "template_family_id": "fam_appsrc_shufahouse.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "duwanjuan.info",
+    "base_url": "http://wap.duwanjuan.info",
+    "template_family_id": "fam_appsrc_duwanjuan.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xuanyge.org",
+    "base_url": "http://wap.xuanyge.org",
+    "template_family_id": "fam_appsrc_xuanyge.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ishubao.org",
+    "base_url": "https://wap.ishubao.org",
+    "template_family_id": "fam_appsrc_ishubao.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xheiyan.info",
+    "base_url": "http://m.xheiyan.info",
+    "template_family_id": "fam_appsrc_xheiyan.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "bbiquge.net",
+    "base_url": "http://m.bbiquge.net",
+    "template_family_id": "fam_appsrc_bbiquge.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "bbiquge8.net",
+    "base_url": "http://m.bbiquge8.net",
+    "template_family_id": "fam_appsrc_bbiquge8.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "biqige.info",
+    "base_url": "http://wap.biqige.info",
+    "template_family_id": "fam_appsrc_biqige.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "dingdian888.com",
+    "base_url": "https://www.dingdian888.com",
+    "template_family_id": "fam_appsrc_dingdian888.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "myxzm.com",
+    "base_url": "https://m.myxzm.com",
+    "template_family_id": "fam_appsrc_myxzm.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shuhaige.net",
+    "base_url": "https://m.shuhaige.net",
+    "template_family_id": "fam_appsrc_shuhaige.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qq.com",
+    "base_url": "https://yunqi.qq.com",
+    "template_family_id": "fam_appsrc_qq.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "tjsyjjzs.com",
+    "base_url": "http://www.tjsyjjzs.com",
+    "template_family_id": "fam_appsrc_tjsyjjzs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "38wx.net",
+    "base_url": "http://www.38wx.net",
+    "template_family_id": "fam_appsrc_38wx.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "juzhishuwu.com",
+    "base_url": "https://m.juzhishuwu.com",
+    "template_family_id": "fam_appsrc_juzhishuwu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "douyinxs.com",
+    "base_url": "https://www.douyinxs.com",
+    "template_family_id": "fam_appsrc_douyinxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "haitang4.com",
+    "base_url": "https://m.haitang4.com",
+    "template_family_id": "fam_appsrc_haitang4.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "hongrenxs.com",
+    "base_url": "https://www.hongrenxs.com",
+    "template_family_id": "fam_appsrc_hongrenxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "x.com",
+    "base_url": "http://m.x.com",
+    "template_family_id": "fam_appsrc_x.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "x2552.com",
+    "base_url": "http://m.x2552.com",
+    "template_family_id": "fam_appsrc_x2552.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "20xs.org",
+    "base_url": "https://m.20xs.org",
+    "template_family_id": "fam_appsrc_20xs.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "52shuku.net",
+    "base_url": "https://www.52shuku.net",
+    "template_family_id": "fam_appsrc_52shuku.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "i7wx.net",
+    "base_url": "http://www.i7wx.net",
+    "template_family_id": "fam_appsrc_i7wx.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "69xsb.com",
+    "base_url": "https://www.69xsb.com",
+    "template_family_id": "fam_appsrc_69xsb.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qisexs.com",
+    "base_url": "http://m.qisexs.com",
+    "template_family_id": "fam_appsrc_qisexs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xbbxs.com",
+    "base_url": "http://m.xbbxs.com",
+    "template_family_id": "fam_appsrc_xbbxs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yiyechunxiao.com",
+    "base_url": "https://www.yiyechunxiao.com",
+    "template_family_id": "fam_appsrc_yiyechunxiao.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xyushuwu.me",
+    "base_url": "https://m.xyushuwu.me",
+    "template_family_id": "fam_appsrc_xyushuwu.me",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "sou78.com",
+    "base_url": "https://wap.sou78.com",
+    "template_family_id": "fam_appsrc_sou78.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "sou.com",
+    "base_url": "https://wap.sou.com",
+    "template_family_id": "fam_appsrc_sou.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "ltxswu.me",
+    "base_url": "http://m.ltxswu.me",
+    "template_family_id": "fam_appsrc_ltxswu.me",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "shuxianwo.com",
+    "base_url": "http://m.shuxianwo.com",
+    "template_family_id": "fam_appsrc_shuxianwo.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "yysk.net",
+    "base_url": "http://www.yysk.net",
+    "template_family_id": "fam_appsrc_yysk.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "tianmeixs.com",
+    "base_url": "https://m.tianmeixs.com",
+    "template_family_id": "fam_appsrc_tianmeixs.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "faloo.com",
+    "base_url": "https://wap.faloo.com",
+    "template_family_id": "fam_appsrc_faloo.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "jhsssd.com",
+    "base_url": "https://m.jhsssd.com",
+    "template_family_id": "fam_appsrc_jhsssd.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "rourouwu2.com",
+    "base_url": "https://m.rourouwu2.com",
+    "template_family_id": "fam_appsrc_rourouwu2.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "xyuzhaiwu10.com",
+    "base_url": "https://m.xyuzhaiwu10.com",
+    "template_family_id": "fam_appsrc_xyuzhaiwu10.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "po18yq.com",
+    "base_url": "https://m.po18yq.com",
+    "template_family_id": "fam_appsrc_po18yq.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "mhtxs.info",
+    "base_url": "http://wap.mhtxs.info",
+    "template_family_id": "fam_appsrc_mhtxs.info",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "jhssd.com",
+    "base_url": "https://m.jhssd.com",
+    "template_family_id": "fam_appsrc_jhssd.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "mxjtedu.com",
+    "base_url": "http://www.mxjtedu.com",
+    "template_family_id": "fam_appsrc_mxjtedu.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "elkoparts.net",
+    "base_url": "http://m.elkoparts.net",
+    "template_family_id": "fam_appsrc_elkoparts.net",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "qudushu.org",
+    "base_url": "http://m.qudushu.org",
+    "template_family_id": "fam_appsrc_qudushu.org",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "303wx.com",
+    "base_url": "http://z.303wx.com",
+    "template_family_id": "fam_appsrc_303wx.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "jiugangbi.com",
+    "base_url": "https://p.jiugangbi.com",
+    "template_family_id": "fam_appsrc_jiugangbi.com",
+    "manifest_split": ""
+  },
+  {
+    "root_domain": "genwohua.com",
+    "base_url": "https://www.genwohua.com",
+    "template_family_id": "fam_appsrc_genwohua.com",
+    "manifest_split": ""
+  }
+]

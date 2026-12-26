@@ -1,6 +1,7 @@
 package com.ldp.reader.sourceengine.content
 
 import com.ldp.reader.sourceengine.catalog.ChapterTitleCanonicalizer
+import com.ldp.reader.sourceengine.content.proofread.ChapterProofreader
 import com.ldp.reader.sourceengine.model.CleanContent
 import org.jsoup.parser.Parser
 
@@ -10,7 +11,8 @@ internal val STRICT_HTML_TAG_REGEX = Regex(
 
 class ContentCleaner(
     private val scorer: ContentQualityScorer = ContentQualityScorer(),
-    private val belongingChecker: ContentBelongingChecker = DeterministicContentBelongingChecker()
+    private val belongingChecker: ContentBelongingChecker = DeterministicContentBelongingChecker(),
+    private val neuralProofreader: ChapterProofreader? = null
 ) {
     fun clean(
         rawContent: String,
@@ -38,9 +40,12 @@ class ContentCleaner(
     ): CleanContent {
         val rawContent = rawPages.joinToString("\n")
         val normalizedPages = rawPages.map(::normalizeHtmlText)
-        val decodedChapterTitle = decodeHtmlEntities(chapterTitle)
+        val decodedChapterTitle = decodeHtmlEntities(chapterTitle).replace(ZERO_WIDTH_INTERFERENCE_REGEX, "")
         val keptLines = ArrayList<String>()
         val markers = ArrayList<String>()
+        if (rawPages.any { page -> SHUFFLED_DOM_ANTITHEFT_META_REGEX.containsMatchIn(page) }) {
+            markers.add("shuffled-dom-antitheft")
+        }
         var removedLineCount = 0
         var duplicateLineCount = 0
         normalizedPages.forEach { normalizedPage ->
@@ -69,7 +74,31 @@ class ContentCleaner(
                     keptLines.add(line)
                 }
         }
-        val cleaned = keptLines.joinToString("\n").trim()
+        val ruleCleaned = keptLines.joinToString("\n").trim()
+        val proofreader = neuralProofreader
+        val proofreadRes = if (proofreader != null && ruleCleaned.length >= 40) {
+            runCatching {
+                proofreader.proofreadChapter(
+                    rawText = ruleCleaned,
+                    chapterTitle = decodedChapterTitle,
+                    bookName = bookName,
+                    author = author
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        val cleaned = if (proofreadRes != null && proofreadRes.changed && proofreadRes.text.isNotBlank()) {
+            markers.add("neural-proofread")
+            proofreadRes.text.trim()
+        } else {
+            ruleCleaned
+        }
+        val finalParagraphCount = if (cleaned === ruleCleaned) {
+            keptLines.size
+        } else {
+            cleaned.lineSequence().count { it.isNotBlank() }
+        }
         val belongingReport = belongingChecker.inspect(
             ContentInspectionInput(
                 cleanedContent = cleaned,
@@ -86,12 +115,13 @@ class ContentCleaner(
             report = scorer.score(
                 rawLength = rawContent.length,
                 cleanedLength = cleaned.length,
-                paragraphCount = keptLines.size,
+                paragraphCount = finalParagraphCount,
                 removedLineCount = removedLineCount,
                 duplicateLineCount = duplicateLineCount,
                 pollutionMarkers = markers,
                 belongingReport = belongingReport,
-                cleanupRatioLength = normalizedPages.joinToString("\n").length
+                cleanupRatioLength = normalizedPages.joinToString("\n").length,
+                cleanedContent = cleaned
             )
         )
     }
@@ -106,6 +136,7 @@ class ContentCleaner(
             .replace('\u00a0', ' ')
             .replace("&nbsp;", " ")
         return decodeHtmlEntities(withLineBreaks)
+            .replace(ZERO_WIDTH_INTERFERENCE_REGEX, "")
             .replace("\r\n", "\n")
             .replace('\r', '\n')
             .replace(INLINE_CARET_MARKDOWN_ARTIFACT_REGEX, "")
@@ -118,8 +149,32 @@ class ContentCleaner(
     }
 
     private fun sameTitle(line: String, chapterTitle: String): Boolean {
-        return titleKey(ChapterTitleCanonicalizer.canonicalizeKnownUpdateDecoration(decodeHtmlEntities(line))) ==
-            titleKey(ChapterTitleCanonicalizer.canonicalizeKnownUpdateDecoration(decodeHtmlEntities(chapterTitle)))
+        val cleanLine = stripUnambiguousPageSuffix(
+            ChapterTitleCanonicalizer.canonicalizeKnownUpdateDecoration(
+                stripUnambiguousPageSuffix(decodeHtmlEntities(line).replace(ZERO_WIDTH_INTERFERENCE_REGEX, ""))
+            )
+        )
+        val cleanTitle = stripUnambiguousPageSuffix(
+            ChapterTitleCanonicalizer.canonicalizeKnownUpdateDecoration(
+                stripUnambiguousPageSuffix(decodeHtmlEntities(chapterTitle).replace(ZERO_WIDTH_INTERFERENCE_REGEX, ""))
+            )
+        )
+        val lineKey = titleKey(cleanLine)
+        val expectedKey = titleKey(cleanTitle)
+        if (lineKey == expectedKey) return true
+        if (!TRAILING_PAGE_SUFFIX_REGEX.containsMatchIn(cleanTitle) &&
+            TRAILING_PAGE_SUFFIX_REGEX.containsMatchIn(cleanLine)
+        ) {
+            val strippedLine = ChapterTitleCanonicalizer.canonicalizeKnownUpdateDecoration(
+                cleanLine.replace(TRAILING_PAGE_SUFFIX_REGEX, "").trimEnd()
+            )
+            return titleKey(strippedLine) == expectedKey
+        }
+        return false
+    }
+
+    private fun stripUnambiguousPageSuffix(value: String): String {
+        return value.replace(UNAMBIGUOUS_PAGE_SUFFIX_REGEX, "").trimEnd()
     }
 
     private fun decodeHtmlEntities(value: String): String {
@@ -147,6 +202,16 @@ class ContentCleaner(
     )
 
     companion object {
+        private val ZERO_WIDTH_INTERFERENCE_REGEX = Regex("""[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200D\uFEFF\u2060]+""")
+        private val SHUFFLED_DOM_ANTITHEFT_META_REGEX = Regex(
+            """(?is)<meta\b[^>]+(?:\bname\s*=\s*(?:"client"|'client'|client(?=[\s/>]))[^>]*\bcontent\s*=\s*["']?[A-Za-z0-9+/=]{16,}|\bcontent\s*=\s*["']?[A-Za-z0-9+/=]{16,}[^>]*\bname\s*=\s*(?:"client"|'client'|client(?=[\s/>])))|<img\b[^>]+(?:\bclass\s*=\s*["']?hz["'\s>]|/wzbodyimg/)|<script>\s*chapter_content\s*\(\s*\)\s*;?\s*</script>|\bdata-gcd\s*=\s*["']a["']|uni-ggs\.js|98wxtong/98\.js"""
+        )
+        private val TRAILING_PAGE_SUFFIX_REGEX = Regex(
+            """\s*[（(\[【]\s*(?:第\s*)?\d+\s*(?:/\s*\d+\s*)?[页頁节]?\s*[）)\]】]\s*$"""
+        )
+        private val UNAMBIGUOUS_PAGE_SUFFIX_REGEX = Regex(
+            """\s*[（(\[【]\s*(?:第\s*)?\d+\s*(?:/\s*\d+\s*[页頁节]?|[页頁])\s*[）)\]】]\s*$"""
+        )
         private val LEADING_EQUALS_ARTIFACT_REGEX = Regex("""^(?:=\s*){2,}""")
         private val LEADING_READ_CONTENT_ARTIFACT_REGEX =
             Regex("""^(?i:read_content(?:_[a-z0-9]+)?\s*\(\s*\)\s*;?\s*)+""")

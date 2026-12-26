@@ -15,9 +15,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 HF_SNAPSHOT_DIR = Path(
-    "/Users/macbook/.cache/huggingface/hub/"
-    "models--junnyu--roformer_v2_chinese_char_small/snapshots/"
-    "da2234d6aef756525bb9622d2e9be18c1f4b2130"
+    os.environ.get(
+        "ROFORMER_V2_SMALL_DIR",
+        str(
+            Path.home()
+            / ".cache/huggingface/hub/models--junnyu--roformer_v2_chinese_char_small/snapshots/da2234d6aef756525bb9622d2e9be18c1f4b2130"
+        ),
+    )
 )
 LOCAL_VOCAB_PATH = Path(__file__).resolve().parent / "vocab.txt"
 DEFAULT_VOCAB_PATH = LOCAL_VOCAB_PATH if LOCAL_VOCAB_PATH.exists() else HF_SNAPSHOT_DIR / "vocab.txt"
@@ -184,6 +188,11 @@ class V9Tokenizer:
 
         # Register custom special token slots deterministically.
         for tok, idx in SPECIAL_TOKENS.items():
+            prev = self.id_to_token[idx]
+            if idx not in (PAD_ID, UNK_ID, CLS_ID, SEP_ID, MASK_ID) and not prev.startswith("[unused"):
+                raise ValueError(f"Refusing to overwrite active vocab slot {idx} ({prev!r}) with {tok!r}")
+            if prev != tok:
+                self.vocab.pop(prev, None)
             self.vocab[tok] = idx
             self.id_to_token[idx] = tok
 
@@ -226,11 +235,15 @@ class V9Tokenizer:
             start = end
         return sub_tokens
 
-    def tokenize(self, text: str) -> List[str]:
-        """Tokenize text into WordPiece tokens, preserving atomic special tokens."""
+    def tokenize(self, text: str, allow_special_tokens: bool = False) -> List[str]:
+        """Tokenize text into WordPiece tokens, preserving atomic special tokens only when enabled."""
         if not text:
             return []
         tokens: List[str] = []
+        if not allow_special_tokens:
+            for basic_tok in self._basic_tokenize(text):
+                tokens.extend(self._wordpiece_tokenize(basic_tok))
+            return tokens
         pos = 0
         for m in _ATOMIC_SPECIAL_PATTERN.finditer(text):
             if m.start() > pos:
@@ -248,9 +261,9 @@ class V9Tokenizer:
     def convert_tokens_to_ids(self, tokens: Sequence[str]) -> List[int]:
         return [self.vocab.get(tok, UNK_ID) for tok in tokens]
 
-    def encode(self, text: str) -> List[int]:
+    def encode(self, text: str, allow_special_tokens: bool = False) -> List[int]:
         """Encode plain text (without CLS/SEP) into token IDs."""
-        return self.convert_tokens_to_ids(self.tokenize(text))
+        return self.convert_tokens_to_ids(self.tokenize(text, allow_special_tokens=allow_special_tokens))
 
     def pack_chapter(
         self,
@@ -313,7 +326,7 @@ class V9Tokenizer:
                 and raw_body_tokens > 2 * max(1, est_body_budget)
             )
             tokens_per_slot = TOKENS_PER_ADAPTIVE_SLOT_OMNIBUS if is_omnibus else TOKENS_PER_ADAPTIVE_SLOT
-            effective_max_paras = min(max_paras, max(12, est_body_budget // tokens_per_slot))
+            effective_max_paras = min(max_paras, max(1, max_seq_len - 2), max(12, est_body_budget // tokens_per_slot))
 
         # Step 2: Merge shortest consecutive short paragraphs iteratively until P <= effective_max_paras.
         while len(para_toks_list) > effective_max_paras:
@@ -511,14 +524,13 @@ def pack_chapter(
 
 
 def export_golden_cases(
-    corpus_path: str | os.PathLike[str] = (
-        "/Users/macbook/.gemini/antigravity/brain/"
-        "47b61b96-5187-4266-86c2-6f153c73a550/scratch/bge_eval/corpus_200.json"
-    ),
+    corpus_path: str | os.PathLike[str] = os.environ.get("GOLDEN_CORPUS_JSON", ""),
     out_path: str | os.PathLike[str] = Path(__file__).resolve().parent / "golden_tokenizer_cases.json",
     num_cases: int = 100,
 ) -> Path:
     """Export 100 diverse real chapters packed at 1280 and 4096 for Kotlin parity testing."""
+    if not corpus_path:
+        raise ValueError("Provide corpus_path or set GOLDEN_CORPUS_JSON env var")
     tok = get_default_tokenizer()
     with open(corpus_path, "r", encoding="utf-8") as f:
         books = json.load(f)["books"]
@@ -571,12 +583,16 @@ def export_golden_cases(
         add_idx(short_ch[(k * len(short_ch)) // min(10, len(short_ch))])
     # 3. Include high-paragraph-count chapters (> 96 paras) to test merging parity
     over_96 = [i for i, c in enumerate(candidates) if c["para_count"] > 96]
-    for k in range(min(20, len(over_96))):
-        add_idx(over_96[(k * len(over_96)) // 20])
+    if over_96:
+        n_o96 = min(20, len(over_96))
+        for k in range(n_o96):
+            add_idx(over_96[(k * len(over_96)) // n_o96])
     # 4. Include very long chapters (> 5000 chars) to test truncation parity at 4096 as well as 1280
     long_ch = [i for i, c in enumerate(candidates) if c["char_len"] > 5000]
-    for k in range(min(15, len(long_ch))):
-        add_idx(long_ch[(k * len(long_ch)) // 15])
+    if long_ch:
+        n_lng = min(15, len(long_ch))
+        for k in range(n_lng):
+            add_idx(long_ch[(k * len(long_ch)) // n_lng])
     # 5. Fill remaining slots evenly across the full candidate list
     step = max(1, len(candidates) // num_cases)
     pos = 0
